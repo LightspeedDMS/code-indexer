@@ -8,7 +8,6 @@ useDefault = true
 
 [[allowlists]]
 description = "Generated SHA-256 tool-doc fingerprints"
-targetRules = ["generic-api-key", "jfrog-identity-token"]
 # ^ security path AND digest shape => a non-digest value added to this file is still reported
 condition = "AND"
 paths = [
