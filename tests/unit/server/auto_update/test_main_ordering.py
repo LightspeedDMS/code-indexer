@@ -10,7 +10,6 @@ Validates that:
 """
 
 import json
-import sys
 from pathlib import Path
 from typing import cast
 from unittest.mock import MagicMock, patch
@@ -230,25 +229,34 @@ class TestSmokeTestGuard:
     def _make_subprocess_router(smoke_returncode: int, target_py: Path) -> tuple:
         """Return (router_fn, calls_list) for subprocess.run patching.
 
-        git pull side effect writes new content to target_py (driving hash change).
+        git merge side effect writes new content to target_py (driving hash change).
         Smoke test call returns smoke_returncode. All other calls succeed.
         """
         calls: list = []
+
+        sha = "a" * 40
 
         def router(cmd, **kwargs):
             calls.append(list(cmd) if isinstance(cmd, list) else cmd)
             result = MagicMock()
             result.returncode = 0
-            result.stdout = b"ok"
-            result.stderr = b""
+            text_mode = bool(kwargs.get("text"))
+            result.stdout = "" if text_mode else b"ok"
+            result.stderr = "" if text_mode else b""
             if not isinstance(cmd, list):
                 return result
-            if cmd[0] == sys.executable and len(cmd) >= 2 and cmd[1] == "-c":
+            if (
+                cmd[0] == "/example/bridge/bin/python"
+                and len(cmd) >= 2
+                and cmd[1] == "-c"
+            ):
                 result.returncode = smoke_returncode
-                result.stderr = b"SyntaxError: bad" if smoke_returncode != 0 else b""
+                result.stderr = "SyntaxError: bad" if smoke_returncode != 0 else ""
                 return result
-            if len(cmd) >= 2 and cmd[:2] == ["git", "pull"]:
-                target_py.write_text("# updated content after pull\n")
+            if cmd[:2] == ["git", "rev-parse"]:
+                result.stdout = sha
+            if cmd[:2] == ["git", "merge"]:
+                target_py.write_text("# updated content after merge\n")
             return result
 
         return router, calls
@@ -272,7 +280,7 @@ class TestSmokeTestGuard:
 
         Patches only true external boundaries: subprocess.run, AUTO_UPDATE_STATUS_FILE,
         PENDING_REDEPLOY_MARKER (both as real Paths in tmp_path). Hash change is
-        driven by the git-pull side effect writing new content to real .py files.
+        driven by the git-merge side effect writing new content to real .py files.
 
         Returns dict with "systemctl_called", "status", "execute_result", "marker_exists".
         """
@@ -288,7 +296,15 @@ class TestSmokeTestGuard:
         )
         executor = DeploymentExecutor(repo_path=repo_path)
 
+        def preflight(sha: str, release: Path, publishes: bool) -> bool:
+            assert sha == "a" * 40
+            assert release.name == "release.tar"
+            executor._release_updater_python = "/example/bridge/bin/python"
+            return True
+
         with (
+            patch.object(executor, "_deploy_tmpdir", return_value=str(tmp_path)),
+            patch.object(executor, "_release_gate", side_effect=preflight),
             patch("subprocess.run", side_effect=router),
             patch(
                 "code_indexer.server.auto_update.deployment_executor"
@@ -305,12 +321,15 @@ class TestSmokeTestGuard:
 
         systemctl_called = any(
             isinstance(cmd, list)
-            and len(cmd) >= 4
-            and cmd[:4] == ["sudo", "systemctl", "restart", "cidx-auto-update"]
+            and cmd
+            == ["sudo", "systemctl", "--no-block", "restart", "cidx-auto-update"]
             for cmd in calls
         )
         return {
             "systemctl_called": systemctl_called,
+            "smoke_called": any(
+                cmd[:2] == ["/example/bridge/bin/python", "-c"] for cmd in calls
+            ),
             "status": TestSmokeTestGuard._read_status_file(status_file).get("status"),
             "execute_result": execute_result,
             "marker_exists": marker_path.exists(),
@@ -327,6 +346,7 @@ class TestSmokeTestGuard:
             smoke_returncode=1, tmp_path=tmp_path
         )
 
+        assert result["smoke_called"] is True
         assert not result["systemctl_called"], (
             "systemctl restart must NOT be called when smoke test fails"
         )
@@ -347,6 +367,7 @@ class TestSmokeTestGuard:
             smoke_returncode=0, tmp_path=tmp_path
         )
 
+        assert result["smoke_called"] is True
         assert result["systemctl_called"], (
             "systemctl restart must be called when smoke test passes"
         )

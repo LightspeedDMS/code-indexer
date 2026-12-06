@@ -11,6 +11,8 @@ from typing import Iterator
 from unittest.mock import Mock, patch
 import pytest
 import sys
+import os
+import subprocess
 
 
 @pytest.fixture
@@ -22,281 +24,144 @@ def executor():
     )
 
 
+def _shown_unit(python: str, *, args: str = "-m uvicorn app:app") -> str:
+    return (
+        "LoadState=loaded\nFragmentPath=/etc/systemd/system/cidx-server.service\n"
+        f"User={os.geteuid()}\n"
+        f"ExecStart={{ path={python} ; argv[]={python} {args} ; ignore_errors=no ; pid=0 }}\n"
+    )
+
+
 class TestGetServerPython:
-    """Tests for _get_server_python() method."""
+    @pytest.mark.parametrize(
+        "args",
+        [
+            "-m uvicorn app:app",
+            "-m uvicorn code_indexer.server.app:app --host 0.0.0.0 --port 8000 --workers 1",
+        ],
+    )
+    def test_get_server_python_parses_effective_execstart(
+        self, executor, make_interpreter, args
+    ):
+        interpreter = make_interpreter("3.11.9")
+        shown = Mock(
+            returncode=0, stdout=_shown_unit(str(interpreter), args=args), stderr=""
+        )
+        with patch(
+            "subprocess.run", side_effect=[shown, Mock(returncode=0)]
+        ) as mock_run:
+            assert executor._get_server_python() == str(interpreter)
 
-    def test_get_server_python_parses_execstart_correctly(self, executor):
-        """Test that _get_server_python correctly parses ExecStart line."""
-        service_content = """
-[Unit]
-Description=CIDX Server
+        show, check = [call.args[0] for call in mock_run.call_args_list]
+        assert show[:2] == ["systemctl", "show"]
+        assert check[-1] == str(interpreter)
 
-[Service]
-User=code-indexer
-WorkingDirectory=/opt/code-indexer
-ExecStart=/opt/pipx/venvs/code-indexer/bin/python -m uvicorn code_indexer.server.app:app --host 0.0.0.0 --port 8000
-Restart=always
-
-[Install]
-WantedBy=multi-user.target
-"""
-
-        with patch("subprocess.run") as mock_run:
-            mock_run.return_value = Mock(
-                returncode=0, stdout=service_content, stderr=""
-            )
-
-            # Mock Path.exists to return True for Python path
-            with patch("pathlib.Path.exists", return_value=True):
-                result = executor._get_server_python()
-
-        assert result == "/opt/pipx/venvs/code-indexer/bin/python"
-        mock_run.assert_called_once()
-
-    def test_get_server_python_handles_missing_file(self, executor):
-        """Test that _get_server_python falls back to sys.executable when service file is missing."""
-        with patch("subprocess.run") as mock_run:
-            mock_run.return_value = Mock(
-                returncode=1,
-                stdout="",
-                stderr="cat: /etc/systemd/system/cidx-server.service: No such file or directory",
-            )
-
-            result = executor._get_server_python()
-
-        assert result == sys.executable
-        mock_run.assert_called_once()
-
-    def test_get_server_python_handles_malformed_service(self, executor):
-        """Test that _get_server_python falls back when ExecStart line is missing."""
-        service_content = """
-[Unit]
-Description=CIDX Server
-
-[Service]
-User=code-indexer
-WorkingDirectory=/opt/code-indexer
-Restart=always
-
-[Install]
-WantedBy=multi-user.target
-"""
-
-        with patch("subprocess.run") as mock_run:
-            mock_run.return_value = Mock(
-                returncode=0, stdout=service_content, stderr=""
-            )
-
-            result = executor._get_server_python()
-
-        assert result == sys.executable
-        mock_run.assert_called_once()
-
-    def test_get_server_python_handles_nonexistent_python_path(self, executor):
-        """Test that _get_server_python falls back when Python path doesn't exist."""
-        service_content = """
-[Unit]
-Description=CIDX Server
-
-[Service]
-ExecStart=/nonexistent/python -m uvicorn code_indexer.server.app:app
-Restart=always
-
-[Install]
-WantedBy=multi-user.target
-"""
-
-        with patch("subprocess.run") as mock_run:
-            mock_run.return_value = Mock(
-                returncode=0, stdout=service_content, stderr=""
-            )
-
-            # Mock Path.exists to return False for nonexistent Python path
-            with patch("pathlib.Path.exists", return_value=False):
-                result = executor._get_server_python()
-
-        assert result == sys.executable
-        mock_run.assert_called_once()
+    @pytest.mark.parametrize(
+        "result,reason",
+        [
+            (Mock(returncode=1, stdout="", stderr="unit missing"), "failed (rc=1)"),
+            (
+                Mock(
+                    returncode=0,
+                    stdout="LoadState=loaded\nFragmentPath=/etc/systemd/system/"
+                    "cidx-server.service\nExecStart=\n",
+                    stderr="",
+                ),
+                "must have one supported effective ExecStart",
+            ),
+            (
+                Mock(
+                    returncode=0, stdout=_shown_unit("/nonexistent/python"), stderr=""
+                ),
+                "is not executable",
+            ),
+        ],
+    )
+    def test_get_server_python_falls_back_when_effective_unit_is_unavailable(
+        self, executor, result, reason, caplog
+    ):
+        with patch(
+            "subprocess.run", side_effect=[result, Mock(returncode=1)]
+        ) as mock_run:
+            assert executor._get_server_python() == sys.executable
+        assert mock_run.call_count == (2 if reason == "is not executable" else 1)
+        assert reason in caplog.text
 
     def test_get_server_python_handles_subprocess_timeout(self, executor):
-        """Test that _get_server_python handles subprocess timeout gracefully."""
-        with patch("subprocess.run") as mock_run:
-            mock_run.side_effect = Exception("Timeout reading service file")
-
-            result = executor._get_server_python()
-
-        assert result == sys.executable
+        with patch(
+            "subprocess.run", side_effect=subprocess.TimeoutExpired("systemctl", 120)
+        ) as mock_run:
+            assert executor._get_server_python() == sys.executable
         mock_run.assert_called_once()
-
-    def test_get_server_python_with_complex_execstart(self, executor):
-        """Test parsing ExecStart with multiple flags and arguments."""
-        service_content = """
-[Service]
-ExecStart=/opt/pipx/venvs/code-indexer/bin/python -m uvicorn code_indexer.server.app:app --host 0.0.0.0 --port 8000 --workers 1
-"""
-
-        with patch("subprocess.run") as mock_run:
-            mock_run.return_value = Mock(
-                returncode=0, stdout=service_content, stderr=""
-            )
-
-            with patch("pathlib.Path.exists", return_value=True):
-                result = executor._get_server_python()
-
-        assert result == "/opt/pipx/venvs/code-indexer/bin/python"
 
 
 class TestEnsureAutoUpdaterUsesServerPython:
-    """Tests for _ensure_auto_updater_uses_server_python() method."""
+    @staticmethod
+    def _configure(executor, systemd_units, server_python, updater_python):
+        systemd_units.server_unit.write_text(
+            f"[Service]\nExecStart={server_python} -m uvicorn app:app\n"
+        )
+        systemd_units.updater_unit.write_text(
+            f"[Service]\nExecStart={updater_python} -m code_indexer.server.auto_update.run_once\n"
+        )
+        systemd_units.attach(executor)
 
-    def test_ensure_auto_updater_no_changes_needed(self, executor):
-        """Test that no changes are made when auto-updater already uses correct Python."""
-        server_python = "/opt/pipx/venvs/code-indexer/bin/python"
-        auto_update_service_content = f"""
-[Unit]
-Description=CIDX Auto-Update Service
+    def test_ensure_auto_updater_no_changes_needed(
+        self, executor, systemd_units, make_interpreter
+    ):
+        python = make_interpreter("3.11.9")
+        self._configure(executor, systemd_units, python, python)
 
-[Service]
-ExecStart={server_python} /opt/code-indexer/auto_update_script.py
-Restart=always
+        with patch("pathlib.Path.touch") as marker:
+            assert executor._ensure_auto_updater_uses_server_python() is True
+        marker.assert_not_called()
+        assert systemd_units.reloads == 0
 
-[Install]
-WantedBy=multi-user.target
-"""
+    def test_ensure_auto_updater_updates_and_creates_marker(
+        self, executor, systemd_units, make_interpreter
+    ):
+        server = make_interpreter("3.11.9")
+        wrong = make_interpreter("3.9.25")
+        self._configure(executor, systemd_units, server, wrong)
 
-        with patch.object(executor, "_get_server_python", return_value=server_python):
-            with patch("subprocess.run") as mock_run:
-                # First call: read auto-updater service file
-                mock_run.return_value = Mock(
-                    returncode=0, stdout=auto_update_service_content, stderr=""
-                )
+        with patch("pathlib.Path.touch") as marker:
+            assert executor._ensure_auto_updater_uses_server_python() is True
 
-                with patch("pathlib.Path.touch") as mock_touch:
-                    result = executor._ensure_auto_updater_uses_server_python()
+        marker.assert_called_once()
+        assert systemd_units.reloads == 1
+        assert systemd_units.updater_unit.read_text() == (
+            f"[Service]\nExecStart={server} -m code_indexer.server.auto_update.run_once\n"
+        )
 
-        assert result is True
-        # Should not create marker since no changes needed
-        mock_touch.assert_not_called()
+    def test_ensure_auto_updater_handles_missing_service_file(
+        self, executor, systemd_units, make_interpreter
+    ):
+        python = make_interpreter("3.11.9")
+        self._configure(executor, systemd_units, python, python)
+        systemd_units.updater_unit.unlink()
+        assert executor._ensure_auto_updater_uses_server_python() is False
 
-    def test_ensure_auto_updater_updates_and_creates_marker(self, executor):
-        """Test that auto-updater service is updated and marker is created."""
-        server_python = "/opt/pipx/venvs/code-indexer/bin/python"
-        wrong_python = "/usr/bin/python3"
-
-        old_service_content = f"""
-[Unit]
-Description=CIDX Auto-Update Service
-
-[Service]
-ExecStart={wrong_python} /opt/code-indexer/auto_update_script.py
-Restart=always
-
-[Install]
-WantedBy=multi-user.target
-"""
-
-        with patch.object(executor, "_get_server_python", return_value=server_python):
-            with patch("subprocess.run") as mock_run:
-                # Setup mock returns for: read, tee, daemon-reload
-                mock_run.side_effect = [
-                    Mock(returncode=0, stdout=old_service_content, stderr=""),  # cat
-                    Mock(returncode=0, stdout="", stderr=""),  # sudo tee
-                    Mock(returncode=0, stdout="", stderr=""),  # daemon-reload
-                ]
-
-                with patch("pathlib.Path.touch") as mock_touch:
-                    result = executor._ensure_auto_updater_uses_server_python()
-
-        assert result is True
-        # Verify marker was created
-        mock_touch.assert_called_once()
-
-        # Verify sudo tee was called with updated content
-        calls = mock_run.call_args_list
-        assert len(calls) == 3
-
-        # Check that tee was called with correct content
-        tee_call = calls[1]
-        assert "sudo" in tee_call[0][0]
-        assert "tee" in tee_call[0][0]
-
-        # Verify the Python path was updated correctly
-        actual_content = tee_call[1]["input"]
-        assert server_python in actual_content
-        assert wrong_python not in actual_content
-        assert "ExecStart" in actual_content
-
-    def test_ensure_auto_updater_handles_missing_service_file(self, executor):
-        """Test handling when auto-updater service file doesn't exist."""
-        with patch.object(
+    @pytest.mark.parametrize("failure", ["write", "reload"])
+    def test_ensure_auto_updater_restores_unit_on_failure(
+        self, executor, systemd_units, make_interpreter, failure
+    ):
+        self._configure(
             executor,
-            "_get_server_python",
-            return_value="/opt/pipx/venvs/code-indexer/bin/python",
-        ):
-            with patch("subprocess.run") as mock_run:
-                mock_run.return_value = Mock(
-                    returncode=1, stdout="", stderr="cat: cannot open file"
-                )
-
-                result = executor._ensure_auto_updater_uses_server_python()
-
-        assert result is False
-
-    def test_ensure_auto_updater_handles_tee_failure(self, executor):
-        """Test handling when sudo tee fails to write service file."""
-        server_python = "/opt/pipx/venvs/code-indexer/bin/python"
-        wrong_python = "/usr/bin/python3"
-
-        old_service_content = f"""
-[Service]
-ExecStart={wrong_python} /opt/code-indexer/auto_update_script.py
-"""
-
-        with patch.object(executor, "_get_server_python", return_value=server_python):
-            with patch("subprocess.run") as mock_run:
-                mock_run.side_effect = [
-                    Mock(returncode=0, stdout=old_service_content, stderr=""),  # cat
-                    Mock(
-                        returncode=1, stdout="", stderr="Permission denied"
-                    ),  # sudo tee fails
-                ]
-
-                result = executor._ensure_auto_updater_uses_server_python()
-
-        assert result is False
-
-    def test_ensure_auto_updater_handles_daemon_reload_failure(self, executor):
-        """Test handling when daemon-reload fails."""
-        server_python = "/opt/pipx/venvs/code-indexer/bin/python"
-        wrong_python = "/usr/bin/python3"
-
-        old_service_content = f"""
-[Service]
-ExecStart={wrong_python} /opt/code-indexer/auto_update_script.py
-"""
-
-        with patch.object(executor, "_get_server_python", return_value=server_python):
-            with patch("subprocess.run") as mock_run:
-                mock_run.side_effect = [
-                    Mock(returncode=0, stdout=old_service_content, stderr=""),  # cat
-                    Mock(returncode=0, stdout="", stderr=""),  # sudo tee
-                    Mock(
-                        returncode=1, stdout="", stderr="Failed to reload daemon"
-                    ),  # daemon-reload fails
-                ]
-
-                result = executor._ensure_auto_updater_uses_server_python()
-
-        assert result is False
+            systemd_units,
+            make_interpreter("3.11.9"),
+            make_interpreter("3.9.25"),
+        )
+        original = systemd_units.updater_unit.read_bytes()
+        systemd_units.fail_write = failure == "write"
+        systemd_units.fail_reload = failure == "reload"
+        assert executor._ensure_auto_updater_uses_server_python() is False
+        assert systemd_units.updater_unit.read_bytes() == original
 
     def test_ensure_auto_updater_handles_exception(self, executor):
-        """Test exception handling in _ensure_auto_updater_uses_server_python."""
         with patch.object(
-            executor, "_get_server_python", side_effect=Exception("Unexpected error")
+            executor, "_runtime_units", side_effect=OSError("systemctl failed")
         ):
-            result = executor._ensure_auto_updater_uses_server_python()
-
-        assert result is False
+            assert executor._ensure_auto_updater_uses_server_python() is False
 
 
 class TestPipInstallUsesServerPython:
@@ -407,6 +272,7 @@ def _all_steps_except_auto_updater_python(
 
 
 @pytest.mark.slow
+@pytest.mark.usefixtures("sudo_shim")
 class TestExecuteCallsEnsureAutoUpdater:
     """Tests for execute() calling _ensure_auto_updater_uses_server_python()."""
 
@@ -424,6 +290,101 @@ class TestExecuteCallsEnsureAutoUpdater:
 
         assert result is True
         mock_ensure_auto_updater.assert_called_once()
+
+    @pytest.mark.parametrize(
+        "layout,separate_cli",
+        [
+            ("shared", False),
+            ("separate", True),
+            ("system-alias", False),
+            ("separate-venv", True),
+        ],
+    )
+    def test_deploy_syncs_only_a_separate_cli_on_the_unit_path(
+        self, executor, systemd_units, make_interpreter, layout, separate_cli, sudo_shim
+    ):
+        server_python = make_interpreter("3.11.9", "server")
+        cli_python = server_python
+        if layout == "separate":
+            cli_python = make_interpreter("3.11.9", "cli")
+        elif layout in ("system-alias", "separate-venv"):
+            cli_python = systemd_units.directory / "cli" / "bin" / "python"
+            cli_python.parent.mkdir(parents=True)
+            cli_python.symlink_to(server_python)
+            if layout == "separate-venv":
+                for python in (server_python, cli_python):
+                    (python.parent.parent / "pyvenv.cfg").touch()
+        entrypoint = cli_python.with_name("cidx")
+        entrypoint.write_text(f"#!{cli_python}\n")
+        entrypoint.chmod(0o755)
+        unit = systemd_units.server_unit
+        unit.write_text(
+            f'[Service]\nEnvironment="PATH={cli_python.parent}"\n'
+            f"ExecStart={server_python} -m uvicorn x:app\n"
+        )
+
+        def pull() -> bool:
+            executor._release_server_unit = systemd_units.unit("cidx-server")
+            return True
+
+        sync_dependencies = executor._ensure_cli_dependencies_synced
+        with (
+            _all_steps_except_auto_updater_python(executor),
+            patch.multiple(
+                executor,
+                **{
+                    step: Mock(return_value=True)
+                    for step in (
+                        "_ensure_sudoers_restart",
+                        "_ensure_no_server_header",
+                        "_ensure_memory_overcommit",
+                        "_ensure_swap_file",
+                        "_ensure_data_dir_env_var",
+                        "_ensure_auto_update_service_has_cli_path",
+                        "_ensure_malloc_arena_max",
+                        "_ensure_service_limits",
+                        "_ensure_claude_cli_installed",
+                        "ensure_nodejs",
+                        "ensure_scip_python",
+                        "_is_npm_available",
+                    )
+                },
+            ),
+            patch.object(executor, "git_pull", side_effect=pull),
+            patch.object(executor, "_ensure_systemd_claude_path", return_value=True),
+            patch.object(
+                executor, "_ensure_auto_updater_uses_server_python", return_value=True
+            ),
+            patch.object(
+                executor,
+                "_ensure_cli_dependencies_synced",
+                side_effect=sync_dependencies,
+            ),
+            patch.object(
+                executor, "_hnswlib_has_full_capability", return_value=True
+            ) as hnswlib,
+            patch.object(
+                executor, "_deploy_tmpdir", return_value=str(systemd_units.directory)
+            ),
+            patch.object(
+                executor, "_build_pip_install_cmd", return_value=["pip install"]
+            ) as dependencies,
+            patch.object(
+                executor,
+                "_run_pip_install_cmd",
+                return_value=subprocess.CompletedProcess([], 0, "", ""),
+            ),
+        ):
+            assert executor.execute() is True
+        assert sudo_shim.read_text() == ""
+        if separate_cli:
+            hnswlib.assert_called_once_with(str(cli_python))
+            dependencies.assert_called_once_with(
+                str(cli_python), str(systemd_units.directory)
+            )
+        else:
+            hnswlib.assert_not_called()
+            dependencies.assert_not_called()
 
     def test_execute_continues_on_ensure_auto_updater_failure(self, executor):
         """Test that execute() continues even if _ensure_auto_updater_uses_server_python fails."""

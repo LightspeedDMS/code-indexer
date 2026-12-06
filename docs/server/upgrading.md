@@ -8,8 +8,9 @@ in detail, see [Auto-Update](auto-update.md).
 
 A node installed with `scripts/install-cidx-server.sh` has `cidx-auto-update.timer`. Every 60 seconds the
 auto-updater fetches the tracked branch (`CIDX_AUTO_UPDATE_BRANCH`, default `master`) and, when `origin/<branch>`
-differs from the checkout's `HEAD`, deploys it and restarts the server. Publishing a new version to the tracked
-branch is therefore the whole upgrade: each node picks it up within about a minute and deploys independently.
+differs from the checkout's `HEAD`, checks the fetched commit with the service interpreters' pip. After the
+[release checks](auto-update.md#publishing-a-release), the updater fast-forwards to that commit, deploys it and
+restarts the server. Nodes deploy independently.
 
 Check what a node tracks:
 
@@ -46,14 +47,17 @@ Do not upgrade by running `git pull` in the checkout by hand. The auto-updater t
 `origin/<branch>`, skips the deployment steps (pip install, hnswlib build, self-heals, restart), and the server keeps
 running the old code against new files.
 
-Re-running the installer also upgrades a node, but it rewrites the `cidx-server` unit from its own flags (port,
-workers, branch) and so can replace launch settings changed in the Web UI. Prefer the auto-updater.
+Re-running the installer requires the existing checkout to be on the requested branch. It checks the fetched
+export with each installed service interpreter's pip, as that service's account, before the fast-forward. The check uses the runtime helper of the
+outgoing checkout, so the checkout must already contain the bridge release. On an older checkout the installer
+refuses and asks you to let the auto-updater install the bridge first. The installer then renders the `cidx-server`
+unit using its port, worker and branch flags, which can replace launch settings changed in the Web UI.
 
 ## What a new version changes
 
 | Area | What happens | Operator action |
 |------|--------------|-----------------|
-| Code and dependencies | `git pull`, the hnswlib fork build, `pip install`, the Rust `xray-cli` build | None |
+| Code and dependencies | Fast-forward to the checked commit, the hnswlib fork build, `pip install`, the Rust `xray-cli` build | None |
 | Host provisioning | Every `_ensure_*` self-heal step re-runs and repairs units, `PATH`, symlinks, mount options and tools (see [Deployment steps](auto-update.md#deployment-steps)) | None |
 | PostgreSQL schema | Pending migrations apply at server startup under an advisory lock; the log shows `Applied N SQL schema migration(s)`; a failed migration stops startup | None |
 | SQLite schema | Tables and columns are created in place at startup | None |
@@ -82,7 +86,11 @@ journalctl -u cidx-server --since "15 min ago" | grep -E "schema migration|ERROR
 ```
 
 The authenticated `GET /health` response includes `version`; compare it with `CHANGELOG.md`. In a cluster, check
-every node: each upgrades on its own.
+every node because each upgrades independently. Before raising the Python floor, follow the per-node
+[Python runtime verification](auto-update.md#verify-the-bridge-on-each-node) for both services.
+Every node must run a bridge-containing release before the release that raises the Python floor: a node that
+skips the bridge deploys that release ungated on its old interpreter and its server no longer starts. A bridge host that has
+not healed yet keeps polling, and its gate refuses a release that its current interpreters cannot install.
 
 ## Rolling back
 

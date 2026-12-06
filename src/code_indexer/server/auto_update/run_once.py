@@ -138,6 +138,18 @@ def main():
             service_name="cidx-server",
         )
 
+        if not deployment_lock.acquire():
+            return
+        try:
+            # ^ invariant a failed heal never blocks deploys; the release gate refuses unsupported source
+            if not deployment_executor.prepare_python_runtime():
+                logger.warning(
+                    "Python runtime not healed this tick; deploying under the release gate",
+                    extra={"correlation_id": get_correlation_id()},
+                )
+        finally:
+            deployment_lock.release()
+
         # Check if we need to retry deployment from previous run — BEFORE
         # resolving the server URL so a missing/incomplete launch config cannot
         # prevent recovery from a pending_restart/failed status (Bug #884).
@@ -163,6 +175,8 @@ def main():
             marker_before = _redeploy_marker_identity()
             success = deployment_executor.execute()
 
+            if success and deployment_executor.awaiting_self_restart is True:
+                sys.exit(0)
             if success:
                 # Restart CIDX server after successful deployment.  Bug #2064:
                 # only a COMPLETED restart consumes the pending-redeploy

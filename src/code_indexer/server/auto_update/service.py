@@ -199,6 +199,8 @@ class AutoUpdateService:
                     "in_progress", "Deploying changes (forced redeploy)"
                 )
                 success = self.deployment_executor.execute()
+                if success and self.deployment_executor.awaiting_self_restart is True:
+                    return
 
                 if success:
                     self.transition_to(ServiceState.RESTARTING)
@@ -237,9 +239,9 @@ class AutoUpdateService:
                 self.last_error = e
 
             finally:
-                # Always remove marker to prevent infinite retry loops
                 try:
-                    PENDING_REDEPLOY_MARKER.unlink(missing_ok=True)
+                    if self.deployment_executor.awaiting_self_restart is not True:
+                        PENDING_REDEPLOY_MARKER.unlink(missing_ok=True)
                 except Exception as e:
                     logger.warning(
                         f"Could not remove redeploy marker: {e}",
@@ -297,6 +299,8 @@ class AutoUpdateService:
                     "in_progress", "Deploying changes"
                 )
                 success = self.deployment_executor.execute()
+                if success and self.deployment_executor.awaiting_self_restart is True:
+                    return
 
                 if success:
                     # Restart server after successful deployment

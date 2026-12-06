@@ -62,6 +62,8 @@ CONFIG_FILE="${DATA_DIR}/config.json"
 PORT=8000
 VOYAGE_KEY=""
 PYTHON="python3"
+PYTHON_PATH_PREFIX=""
+PYTHON_EXEC_START="python3"
 REPO_TOKEN=""
 
 NODE_ID=""
@@ -357,7 +359,7 @@ install_system_packages() {
     if [[ "${DRY_RUN}" == "true" ]]; then
         echo "  [dry-run] ${PYTHON} -m pip install --upgrade pip"
     else
-        $PYTHON -m pip install --upgrade pip 2>/dev/null || true
+        "${PYTHON}" -m pip install --upgrade pip 2>/dev/null || true
     fi
     info "System packages step complete."
 }
@@ -401,20 +403,64 @@ setup_git_auth() {
 # Step: clone or update repository
 # ---------------------------------------------------------------------------
 
+RUNTIME_HELPER_PATH="src/code_indexer/server/auto_update/python_runtime.py"
+RUNTIME_HELPER=""
+# ^ coupled python_runtime.RESTART_SERVER_EXIT: check-live asks for a server restart on the current checkout
+RUNTIME_RESTART_SERVER_EXIT=3
+
+# Copy the runtime helper out of a checkout before it moves; the copy decides for the rest of the run.
+keep_runtime_helper() {
+    local source="$1/${RUNTIME_HELPER_PATH}"
+    if [[ "${DRY_RUN}" != "true" || -d "$1/.git" ]]; then
+        [[ -f "${source}" ]] \
+            || die "${source} is missing: this checkout predates the Python bridge. Let the auto-updater install the bridge release first."
+    fi
+    if [[ "${DRY_RUN}" == "true" ]]; then
+        RUNTIME_HELPER="${source}"
+        return 0
+    fi
+    RUNTIME_HELPER="$(mktemp)" || die "Could not create a private copy of ${source}"
+    trap 'rm -f -- "${RUNTIME_HELPER}"' EXIT
+    cp -- "${source}" "${RUNTIME_HELPER}" || die "Could not copy ${source}"
+}
+
 clone_or_update_repo() {
     info "--- Clone/update repository ---"
     IS_FRESH_INSTALL=0
 
     if [[ -d "${INSTALL_DIR}/.git" ]]; then
-        info "Repository exists at ${INSTALL_DIR}, pulling latest..."
+        info "Repository exists at ${INSTALL_DIR}, checking the incoming release..."
+        keep_runtime_helper "${INSTALL_DIR}"
         if [[ "${DRY_RUN}" == "true" ]]; then
-            echo "  [dry-run] git -C ${INSTALL_DIR} fetch origin && checkout ${BRANCH} && pull origin ${BRANCH} && submodule update"
+            echo "  [dry-run] git -C ${INSTALL_DIR} fetch origin ${BRANCH}, check live interpreters and the running server with ${RUNTIME_HELPER}, fast-forward to verified commit"
         else
-            (cd "${INSTALL_DIR}" \
-                && git fetch origin \
-                && git checkout "${BRANCH}" \
-                && git pull origin "${BRANCH}" \
-                && git submodule update --init third_party/hnswlib)
+            (
+                cd "${INSTALL_DIR}"
+                local sha release_archive check_rc=0
+                local -a publishes=()
+                [[ "$(git branch --show-current)" == "${BRANCH}" ]] \
+                    || die "Existing checkout must be on ${BRANCH}"
+                git fetch origin "${BRANCH}" || exit 1
+                sha="$(git rev-parse --verify 'FETCH_HEAD^{commit}')" || exit 1
+                [[ "$(git rev-parse HEAD)" == "${sha}" ]] || publishes=(--publishes)
+                release_archive="$(mktemp)" || exit 1
+                trap 'rm -f -- "${release_archive}"' EXIT
+                git archive --format=tar --output="${release_archive}" "${sha}" || exit 1
+                python3 "${RUNTIME_HELPER}" check-live --archive "${release_archive}" \
+                    "${publishes[@]}" || check_rc=$?
+                if [[ "${check_rc}" -eq "${RUNTIME_RESTART_SERVER_EXIT}" ]]; then
+                    sudo systemctl restart cidx-server \
+                        || die "Could not restart cidx-server on the current checkout"
+                    die "Restarted cidx-server on the current checkout so it runs its unit's Python; re-run the installer to publish ${sha}."
+                fi
+                [[ "${check_rc}" -eq 0 ]] \
+                    || die "Existing services cannot run the fetched release. Upgrade through the Python bridge first."
+                git diff --quiet HEAD -- pyproject.toml &&
+                    git merge-base --is-ancestor HEAD "${sha}" &&
+                    git merge --ff-only "${sha}" &&
+                    [[ "$(git rev-parse HEAD)" == "${sha}" ]] &&
+                    git submodule update --init third_party/hnswlib
+            ) || die "Could not update the existing checkout"
         fi
     else
         IS_FRESH_INSTALL=1
@@ -425,7 +471,29 @@ clone_or_update_repo() {
             git clone --branch "${BRANCH}" "${REPO_URL}" "${INSTALL_DIR}"
             git -C "${INSTALL_DIR}" submodule update --init third_party/hnswlib
         fi
+        keep_runtime_helper "${INSTALL_DIR}"
     fi
+}
+
+select_python_runtime() {
+    info "--- Python runtime ---"
+    local selector="${RUNTIME_HELPER}"
+    if [[ "${DRY_RUN}" == "true" ]]; then
+        echo "  [dry-run] python3 ${selector} select --current ${PYTHON} --repo ${INSTALL_DIR} --pkg-mgr ${PKG_MGR}"
+        return 0
+    fi
+
+    local selected
+    selected="$(python3 "${selector}" select --current "${PYTHON}" \
+        --repo "${INSTALL_DIR}" --pkg-mgr "${PKG_MGR}")" \
+        || die "No supported Python interpreter could be provisioned (see the [python-runtime] messages above)"
+    if [[ -f "$(dirname "$(dirname "${selected}")")/pyvenv.cfg" ]]; then
+        PYTHON_PATH_PREFIX="$(dirname "${selected}"):"
+    fi
+    PYTHON="${selected}"
+    PYTHON_EXEC_START="$(python3 "${selector}" render-executable "${PYTHON}")" \
+        || die "Selected Python path cannot be used in systemd"
+    info "Server interpreter: ${PYTHON}"
 }
 
 # ---------------------------------------------------------------------------
@@ -440,13 +508,18 @@ install_python_deps() {
         return 0
     fi
 
+    # ^ why an older venv pip can reject --break-system-packages
+    local -a pip_flags=(--break-system-packages)
+    if [[ -n "${PYTHON_PATH_PREFIX}" ]]; then
+        pip_flags=()
+    fi
     cd "${INSTALL_DIR}"
-    $PYTHON -m pip install --break-system-packages -e . 2>&1 | tail -5
-    $PYTHON -m pip install --break-system-packages "psycopg[binary]" psycopg-pool requests numpy 2>&1 | tail -3
+    "${PYTHON}" -m pip install "${pip_flags[@]}" -e . 2>&1 | tail -5
+    "${PYTHON}" -m pip install "${pip_flags[@]}" "psycopg[binary]" psycopg-pool requests numpy 2>&1 | tail -3
 
-    $PYTHON -c "import code_indexer; print(f'code-indexer v{code_indexer.__version__} installed')"
-    $PYTHON -c "import psycopg; print(f'psycopg v{psycopg.__version__} installed')"
-    $PYTHON -c "import psycopg_pool; print('psycopg-pool installed')"
+    "${PYTHON}" -c "import code_indexer; print(f'code-indexer v{code_indexer.__version__} installed')"
+    "${PYTHON}" -c "import psycopg; print(f'psycopg v{psycopg.__version__} installed')"
+    "${PYTHON}" -c "import psycopg_pool; print('psycopg-pool installed')"
 }
 
 # ---------------------------------------------------------------------------
@@ -619,11 +692,12 @@ setup_cow_mount() {
 test_postgres_connectivity() {
     info "Testing PostgreSQL connectivity..."
     if [[ "${DRY_RUN}" == "true" ]]; then
-        echo "  [dry-run] python3 -c \"import psycopg; psycopg.connect('$(mask_secret_uri "${POSTGRES_DSN}")')\""
+        echo "  [dry-run] ${PYTHON} -c \"import psycopg; psycopg.connect('$(mask_secret_uri "${POSTGRES_DSN}")')\""
         return 0
     fi
 
-    python3 - <<PYEOF
+    CIDX_INSTALL_POSTGRES_DSN="${POSTGRES_DSN}" "${PYTHON}" - <<'PYEOF'
+import os
 import sys
 try:
     import psycopg
@@ -631,7 +705,7 @@ except ImportError:
     print("ERROR: psycopg (v3) not installed. Run: pip install \"psycopg[binary]\"", file=sys.stderr)
     sys.exit(1)
 try:
-    conn = psycopg.connect("${POSTGRES_DSN}", connect_timeout=10)
+    conn = psycopg.connect(os.environ["CIDX_INSTALL_POSTGRES_DSN"], connect_timeout=10)
     conn.close()
     print("PostgreSQL connectivity: OK")
 except Exception as e:
@@ -1023,7 +1097,7 @@ install_pace_maker() {
         fi
 
         if [[ -f "${CONFIG_FILE}" ]]; then
-            $PYTHON -c "
+            "${PYTHON}" -c "
 import json, sys
 config_path = '${CONFIG_FILE}'
 try:
@@ -1065,7 +1139,7 @@ Type=simple
 User=$(whoami)
 WorkingDirectory=${INSTALL_DIR}
 
-Environment="PATH=${HOME}/.cargo/bin:${HOME}/.local/bin:/usr/local/bin:/usr/bin:/usr/local/sbin:/usr/sbin"
+Environment="PATH=${PYTHON_PATH_PREFIX}${HOME}/.cargo/bin:${HOME}/.local/bin:/usr/local/bin:/usr/bin:/usr/local/sbin:/usr/sbin"
 Environment="PYTHONPATH=${INSTALL_DIR}/src"
 Environment="CIDX_SERVER_MODE=1"
 Environment="CIDX_ISSUER_URL=http://localhost:${PORT}"
@@ -1073,7 +1147,7 @@ Environment="CIDX_REPO_ROOT=${INSTALL_DIR}"
 Environment="CIDX_AUTO_UPDATE_BRANCH=${AUTO_UPDATE_BRANCH}"
 $(if [[ -n "${VOYAGE_KEY}" ]]; then echo "Environment=\"VOYAGE_API_KEY=${voyage_key_display}\""; fi)
 
-ExecStart=${PYTHON} -m uvicorn code_indexer.server.app:app --host 0.0.0.0 --port ${PORT} --log-level info --workers ${WORKERS} --no-server-header
+ExecStart=${PYTHON_EXEC_START} -m uvicorn code_indexer.server.app:app --host 0.0.0.0 --port ${PORT} --log-level info --workers ${WORKERS} --no-server-header
 
 Restart=always
 RestartSec=10
@@ -1341,6 +1415,7 @@ install_auto_update_service() {
     unit_content="${unit_content//\{HOME\}/${HOME}}"
     unit_content="${unit_content//\{REPO_PATH\}/${INSTALL_DIR}}"
     unit_content="${unit_content//\{BRANCH\}/${AUTO_UPDATE_BRANCH}}"
+    unit_content="${unit_content//\{PYTHON\}/${PYTHON_EXEC_START}}"
 
     echo "${unit_content}" | sudo tee "${service_file}" > /dev/null
     sudo cp "${timer_template}" "${timer_file}"
@@ -1422,9 +1497,10 @@ print_cluster_nodes() {
     fi
 
     info "Querying cluster_nodes from PostgreSQL..."
-    python3 - <<PYEOF || warn "Could not query cluster_nodes (non-fatal)"
+    CIDX_INSTALL_POSTGRES_DSN="${POSTGRES_DSN}" "${PYTHON}" - <<'PYEOF' || warn "Could not query cluster_nodes (non-fatal)"
+import os
 import psycopg
-conn = psycopg.connect("${POSTGRES_DSN}", connect_timeout=10)
+conn = psycopg.connect(os.environ["CIDX_INSTALL_POSTGRES_DSN"], connect_timeout=10)
 with conn.cursor() as cur:
     cur.execute("SELECT node_id, hostname, status, role, last_heartbeat FROM cluster_nodes ORDER BY registered_at")
     for row in cur.fetchall():
@@ -1500,6 +1576,7 @@ main() {
 
     setup_git_auth
     clone_or_update_repo
+    select_python_runtime
     install_python_deps
 
     if [[ "${CLUSTER_MODE}" == "true" ]]; then

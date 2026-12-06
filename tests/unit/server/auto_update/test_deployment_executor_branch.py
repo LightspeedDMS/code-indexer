@@ -6,7 +6,9 @@ variable for git pull operations, supporting three-tier branching (development/s
 """
 
 from pathlib import Path
-from unittest.mock import patch, MagicMock
+from unittest.mock import patch
+
+import pytest
 
 from code_indexer.server.auto_update.deployment_executor import DeploymentExecutor
 
@@ -29,65 +31,40 @@ class TestDeploymentExecutorBranchParameter:
         )
         assert executor.branch == "master"
 
-    def test_git_pull_uses_branch_parameter(self):
-        """git_pull() should use self.branch instead of hardcoded 'master'."""
-        executor = DeploymentExecutor(
-            repo_path=Path("/tmp/repo"),
-            branch="development",
-        )
+    @pytest.mark.parametrize(
+        "options,expected_branch",
+        [
+            ({"branch": "development"}, "development"),
+            ({}, "master"),
+            ({"branch": "staging"}, "staging"),
+        ],
+    )
+    def test_git_fetch_uses_configured_branch(self, tmp_path, options, expected_branch):
+        executor = DeploymentExecutor(repo_path=Path("/tmp/repo"), **options)
+        sha = "a" * 40
+        with (
+            patch.object(
+                executor,
+                "_run_release_git",
+                side_effect=["", sha, "b" * 40, "", "", "", ""],
+            ) as git,
+            patch.object(executor, "_release_gate", return_value=True) as preflight,
+        ):
+            assert executor.git_pull() is True
 
-        # Mock subprocess.run to capture the git pull command
-        mock_result = MagicMock()
-        mock_result.returncode = 0
-        mock_result.stdout = "Already up to date."
-
-        with patch("subprocess.run", return_value=mock_result) as mock_run:
-            result = executor.git_pull()
-
-        assert result is True
-        mock_run.assert_called_once()
-
-        # Verify the command uses 'development' not 'master'
-        call_args = mock_run.call_args[0][0]
-        assert call_args == ["git", "pull", "origin", "development"]
-
-    def test_git_pull_uses_master_by_default(self):
-        """git_pull() should use 'master' when no branch specified."""
-        executor = DeploymentExecutor(
-            repo_path=Path("/tmp/repo"),
-        )
-
-        # Mock subprocess.run
-        mock_result = MagicMock()
-        mock_result.returncode = 0
-        mock_result.stdout = "Already up to date."
-
-        with patch("subprocess.run", return_value=mock_result) as mock_run:
-            result = executor.git_pull()
-
-        assert result is True
-
-        # Verify the command uses 'master'
-        call_args = mock_run.call_args[0][0]
-        assert call_args == ["git", "pull", "origin", "master"]
-
-    def test_git_pull_with_staging_branch(self):
-        """git_pull() should work with 'staging' branch."""
-        executor = DeploymentExecutor(
-            repo_path=Path("/tmp/repo"),
-            branch="staging",
-        )
-
-        mock_result = MagicMock()
-        mock_result.returncode = 0
-        mock_result.stdout = "Already up to date."
-
-        with patch("subprocess.run", return_value=mock_result) as mock_run:
-            result = executor.git_pull()
-
-        assert result is True
-        call_args = mock_run.call_args[0][0]
-        assert call_args == ["git", "pull", "origin", "staging"]
+        exported = preflight.call_args.args[1]
+        assert exported.name == "release.tar"
+        assert not exported.parent.exists()
+        preflight.assert_called_once_with(sha, exported, True)
+        assert [call.args for call in git.call_args_list] == [
+            ("fetch", "origin", expected_branch, "--quiet"),
+            ("rev-parse", "--verify", "FETCH_HEAD^{commit}"),
+            ("rev-parse", "HEAD"),
+            ("archive", "--format=tar", f"--output={exported}", sha),
+            ("diff", "--quiet", "HEAD", "--", "pyproject.toml"),
+            ("merge-base", "--is-ancestor", "HEAD", sha),
+            ("merge", "--ff-only", sha),
+        ]
 
 
 class TestRunOnceIntegration:

@@ -49,6 +49,10 @@ class _RecordingExecutor:
         self.after_restart = after_restart
         self.events: List[str] = []
         self.server_url: Optional[str] = None
+        self.awaiting_self_restart = False
+
+    def prepare_python_runtime(self) -> bool:
+        return True
 
     def _should_retry_on_startup(self) -> bool:
         return True
@@ -215,4 +219,14 @@ def test_marker_recreated_during_retry_deploy_is_kept(
     )
 
     assert _run_retry(monkeypatch, executor) == 0
+    assert marker.exists()
+
+
+def test_pending_updater_restart_defers_server_restart(marker, monkeypatch):
+    executor = _RecordingExecutor(marker, deploy_ok=True)
+    executor.awaiting_self_restart = True
+
+    assert _run_retry(monkeypatch, executor) == 0
+    assert _restarts(executor) == 0
+    assert "status:success" not in executor.events
     assert marker.exists()

@@ -5,6 +5,8 @@ to its own code and restarts the service to load new code.
 """
 
 from pathlib import Path
+
+import pytest
 from unittest.mock import Mock, patch, mock_open
 import json
 
@@ -172,6 +174,10 @@ class TestAutoUpdateStatusFile:
 
 class TestAutoUpdateSelfRestartDetection:
     """Test self-restart detection in execute() method."""
+
+    @pytest.fixture(autouse=True)
+    def successful_checkout(self, monkeypatch):
+        monkeypatch.setattr(DeploymentExecutor, "git_pull", lambda self: True)
 
     @patch("subprocess.run")
     def test_execute_detects_auto_update_code_change(self, mock_run):
@@ -385,7 +391,13 @@ class TestAutoUpdateServiceRestart:
         assert result is True
         mock_run.assert_called_once()
         args = mock_run.call_args[0][0]
-        assert args == ["sudo", "systemctl", "restart", "cidx-auto-update"]
+        assert args == [
+            "sudo",
+            "systemctl",
+            "--no-block",
+            "restart",
+            "cidx-auto-update",
+        ]
 
     @patch("subprocess.run")
     def test_restart_auto_update_service_returns_false_on_failure(self, mock_run):

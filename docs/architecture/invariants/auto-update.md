@@ -18,6 +18,30 @@ requests and pace-maker modes: [Auto-Update](../../server/auto-update.md). Index
   with data untouched and logs the manual command), `_ensure_malloc_arena_max` (adds or removes
   `Environment=MALLOC_ARENA_MAX=2` according to the bootstrap flag).
 
+## Python runtime
+
+- Each tick reads the effective systemd units, including drop-ins. Bare `ExecStart` resolution uses
+  `ExecSearchPath=` or the compiled systemd default.
+- The installer and updater share Python 3.11 provisioning. They verify the venv as its service account before
+  unit publication. A failed heal is recorded separately from deployment status. The release gate still runs
+  when a deploy is due, and provisioning retries at most once an hour after failure.
+- The updater exports the exact fetched commit. Each unit account uses its own interpreter's pip in a
+  private temporary directory. An admission failure leaves HEAD and the installed environments intact.
+- The running updater's major and minor Python version must match its configured interpreter. Before a new
+  commit is published, a running server on a different major or minor version restarts on the current checkout
+  and publication waits for a later tick. The installer applies the same check
+  (`python_runtime.running_version` / `stale_running_version`) before its fast-forward: it restarts the server
+  on the current checkout and stops, so it never publishes past a stale server process.
+- After admission, Git fast-forwards to the exact fetched commit and the normal deployment handles dependency
+  installation, smoke checks and restarts.
+- The installer runs `python_runtime.py` from the outgoing checkout, copied before fetching. That file stays
+  parseable by Python 3.9 and uses only the standard library.
+- The unit worker stages and publishes or restores only the two managed units and their backups. A durable
+  commit marker follows daemon reload and verification so interrupted cleanup preserves the verified units.
+- Server children resolve bare `cidx` on the server's PATH. The updater switches a below-floor CLI to the
+  supported server runtime. A separate supported CLI is synced independently, and a shared environment
+  receives only the server build and install steps.
+
 ## Launch settings
 
 - `host`, `port`, `workers` and `log_level` are runtime settings in the database, not bootstrap keys.

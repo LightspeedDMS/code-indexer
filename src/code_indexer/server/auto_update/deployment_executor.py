@@ -8,7 +8,7 @@ from code_indexer.server.git.git_subprocess_env import build_non_interactive_git
 from code_indexer.server.utils.ripgrep_installer import RipgrepInstaller
 from datetime import datetime
 from pathlib import Path
-from typing import Any, Optional, cast
+from typing import Any, Optional, Union, cast
 import hashlib
 import json
 import subprocess
@@ -27,7 +27,7 @@ import requests
 from code_indexer.server.logging_utils import format_error_log
 from code_indexer.config import write_json_atomic
 from code_indexer.server.utils.host_validation import is_valid_server_host
-from code_indexer.server.auto_update import service_unit_limits
+from code_indexer.server.auto_update import python_runtime, service_unit_limits
 from code_indexer.server.auto_update.cow_daemon_service_group import (
     COW_DAEMON_SERVICE_NAME,
     account_name_for_uid,
@@ -83,6 +83,9 @@ COW_DAEMON_HOST_CONFIG_PATH = Path(
 # Note: Using ~/.cidx-server/ instead of /tmp/ because systemd PrivateTmp=yes isolates /tmp
 # and /var/lib/ is not writable by non-root service users
 AUTO_UPDATE_STATUS_FILE = _cidx_data_dir / "auto-update-status.json"
+# ^ why separate file: a "failed" deployment status re-runs a full deploy every tick
+PYTHON_RUNTIME_STATUS_FILE = _cidx_data_dir / "python-runtime-status.json"
+PYTHON_HEAL_RETRY_SECONDS = 3600
 # Timeout for ALL systemd/sudo control-plane operations: daemon-reload,
 # systemctl restart, sudoers cat/tee/chmod/rm/visudo, unit-file read/write.
 # 120s (not the previous 30s/10s) because the FIRST auto-update deploy on a
@@ -91,7 +94,7 @@ AUTO_UPDATE_STATUS_FILE = _cidx_data_dir / "auto-update-status.json"
 # (pam_systemd blocks on a busy PID 1). A tighter timeout here raised
 # subprocess.TimeoutExpired, which a broad `except Exception` swallowed,
 # silently skipping real config steps (DEPLOY-GENERAL-034, -056).
-SYSTEMD_OP_TIMEOUT_SECONDS = 120
+SYSTEMD_OP_TIMEOUT_SECONDS = python_runtime.SYSTEMD_OP_TIMEOUT_SECONDS
 
 # Story #355: Signal-based server restart via auto-updater
 # Server writes this file to request a restart; auto-updater detects and executes it.
@@ -231,9 +234,6 @@ PACE_MAKER_CMD_TIMEOUT = 10
 
 # Step 15: FHS-mandated standard system PATH components for Linux (POSIX).
 # These directories are identical across all supported distributions (RHEL, Ubuntu, Debian).
-# Mirrors the convention used for /usr/bin/systemctl elsewhere in this file.
-SYSTEMD_DEFAULT_PATH_SUFFIX = "/usr/local/bin:/usr/bin:/usr/local/sbin:/usr/sbin"
-
 # Step 16: Story #1024 - Rust toolchain + xray-cli build constants
 # M5: Two-step install: curl downloads the installer, sh runs it via stdin (no shell=True).
 RUSTUP_INSTALLER_URL = "https://sh.rustup.rs"
@@ -307,6 +307,9 @@ class DeploymentExecutor:
         self.server_url = server_url
         self.drain_timeout = drain_timeout
         self.drain_poll_interval = drain_poll_interval
+        self._release_server_unit: Optional[python_runtime.EffectiveUnit] = None
+        self._release_cli_python: Optional[str] = None
+        self.awaiting_self_restart = False
 
     def _resolve_jwt_postgres_dsn(self) -> Optional[str]:
         """Resolve the postgres_dsn to use for JWT secret storage.
@@ -732,42 +735,317 @@ class DeploymentExecutor:
             )
             return []
 
-    def git_pull(self) -> bool:
-        """Execute git pull to update repository.
-
-        Returns:
-            True if successful, False otherwise
-        """
-        try:
-            result = subprocess.run(
-                ["git", "pull", "origin", self.branch],
-                cwd=self.repo_path,
-                capture_output=True,
-                text=True,
-                env=build_non_interactive_git_env(),
+    def _run_release_git(self, *args: str) -> str:
+        result = subprocess.run(
+            ["git", *args],
+            cwd=self.repo_path,
+            capture_output=True,
+            text=True,
+            env=build_non_interactive_git_env(),
+        )
+        if result.returncode != 0:
+            raise python_runtime.RuntimeProvisionError(
+                f"git {args[0]} failed: {result.stderr.strip()}"
             )
+        return result.stdout.strip()
 
-            if result.returncode != 0:
-                logger.error(
+    def _effective_python_unit(self, name: str) -> python_runtime.EffectiveUnit:
+        return python_runtime.read_effective_unit(f"{name}.service")
+
+    def _runtime_units(
+        self,
+    ) -> tuple[python_runtime.EffectiveUnit, python_runtime.EffectiveUnit]:
+        return (
+            self._effective_python_unit(self.service_name),
+            self._effective_python_unit(AUTO_UPDATE_SERVICE_NAME),
+        )
+
+    def _unit_python_version(
+        self, unit: python_runtime.EffectiveUnit
+    ) -> tuple[int, ...]:
+        return python_runtime.probe_interpreter_version(
+            unit.executable, python_runtime.run_as_user(unit.user)
+        )
+
+    def _running_updater_version(self) -> tuple[int, ...]:
+        return tuple(sys.version_info[:3])
+
+    def _running_server_version(
+        self, unit: python_runtime.EffectiveUnit
+    ) -> Optional[tuple[int, ...]]:
+        return python_runtime.running_version(unit)
+
+    def _smoke_import_updater(self) -> "subprocess.CompletedProcess[str]":
+        code = "from code_indexer.server.auto_update.run_once import main"
+        return python_runtime.run_as_user(self._release_updater_user)(
+            [self._release_updater_python, "-c", code],
+            python_runtime.PROBE_TIMEOUT_SECONDS,
+        )
+
+    def _release_gate(self, sha: str, archive: Path, publishes: bool) -> bool:
+        server, updater = self._runtime_units()
+        server_version = self._unit_python_version(server)
+        updater_version = self._unit_python_version(updater)
+        running_updater = self._running_updater_version()
+        # ^ why major.minor: a patch upgrade of the same interpreter needs no restart before deploying
+        if running_updater[:2] != updater_version[:2]:
+            logger.error(
+                format_error_log(
+                    "DEPLOY-GENERAL-232",
+                    f"Release {sha} deferred: the running auto-updater uses Python "
+                    f"{python_runtime.format_version(running_updater)}, its unit uses "
+                    f"{python_runtime.format_version(updater_version)}. Checkout unchanged.",
+                )
+            )
+            return False
+        python_runtime.check_release_archive(archive, (server, updater))
+        if publishes:
+            stale = python_runtime.stale_running_version(
+                self._running_server_version(server), server_version
+            )
+            if stale is not None:
+                logger.warning(
                     format_error_log(
-                        "DEPLOY-GENERAL-011",
-                        f"Git pull failed: {result.stderr}",
+                        "DEPLOY-GENERAL-234",
+                        f"{self.service_name} still runs Python "
+                        f"{python_runtime.format_version(stale)}, its unit uses "
+                        f"{python_runtime.format_version(server_version)}; restarting it "
+                        f"on the current checkout before deploying {sha}",
                     )
                 )
+                if not self.restart_server():
+                    logger.error(
+                        format_error_log(
+                            "DEPLOY-GENERAL-234",
+                            f"Restart of {self.service_name} failed; will retry",
+                        )
+                    )
                 return False
+        self._release_server_unit = server
+        self._release_updater_python = updater.executable
+        self._release_updater_user = updater.user
+        return True
 
+    def git_pull(self) -> bool:
+        """Advance the checkout only to the exact compatible fetched commit."""
+        try:
+            self._run_release_git("fetch", "origin", self.branch, "--quiet")
+            sha = self._run_release_git("rev-parse", "--verify", "FETCH_HEAD^{commit}")
+            if not re.fullmatch(r"(?:[0-9a-f]{40}|[0-9a-f]{64})", sha):
+                raise ValueError("fetch did not identify a commit")
+            publishes = sha != self._run_release_git("rev-parse", "HEAD")
+            with tempfile.TemporaryDirectory(prefix="cidx-release-") as scratch:
+                archive = Path(scratch) / "release.tar"
+                self._run_release_git(
+                    "archive", "--format=tar", f"--output={archive}", sha
+                )
+                if not self._release_gate(sha, archive, publishes):
+                    return False
+            self._run_release_git("diff", "--quiet", "HEAD", "--", "pyproject.toml")
+            self._run_release_git("merge-base", "--is-ancestor", "HEAD", sha)
+            self._run_release_git("merge", "--ff-only", sha)
             logger.info(
-                f"Git pull successful: {result.stdout.strip()}",
+                f"Advanced checkout to verified release {sha}",
                 extra={"correlation_id": get_correlation_id()},
             )
             return True
-
-        except Exception as e:
-            logger.exception(
-                f"Git pull exception: {e}",
-                extra={"correlation_id": get_correlation_id()},
+        except (
+            ValueError,
+            KeyError,
+            OSError,
+            subprocess.TimeoutExpired,
+            python_runtime.RuntimeProvisionError,
+        ) as e:
+            logger.error(
+                format_error_log("DEPLOY-GENERAL-232", f"Release refused: {e}")
             )
             return False
+
+    def _editable_python_unit(
+        self, name: str, unit: python_runtime.EffectiveUnit
+    ) -> str:
+        expected = SYSTEMD_UNIT_DIR / f"{name}.service"
+        if unit.fragment != expected:
+            raise ValueError(f"expected {expected}, systemd loaded {unit.fragment}")
+        content = self._read_service_file(unit.fragment)
+        if content is None:
+            raise ValueError(f"cannot read {unit.fragment}")
+        python_runtime.verify_editable_exec(unit, content, self._read_service_file)
+        return content
+
+    @staticmethod
+    def _server_cli_search_path(unit: python_runtime.EffectiveUnit) -> str:
+        return (
+            unit.path if unit.path is not None else python_runtime.systemd_search_path()
+        )
+
+    def _server_cli_path_update(
+        self, server: python_runtime.EffectiveUnit
+    ) -> Optional[tuple[Path, str, str, str]]:
+        search_path = self._server_cli_search_path(server)
+        cli_python = self._get_cli_python_interpreter(search_path, user=server.user)
+        if cli_python is None or Path(cli_python) == Path(server.executable):
+            return None
+        run = python_runtime.run_as_user(server.user)
+        if python_runtime.is_bridge_ready(
+            python_runtime.probe_interpreter_version(cli_python, run)
+        ):
+            return None
+        if server.external_environment:
+            raise ValueError("server PATH can be overridden outside Environment=")
+        server_bin = Path(server.executable).parent
+        preferred_path = f"{server_bin}:{search_path}"
+        preferred_python = self._get_cli_python_interpreter(
+            preferred_path, user=server.user
+        )
+        if preferred_python is None or not python_runtime.is_bridge_ready(
+            python_runtime.probe_interpreter_version(preferred_python, run)
+        ):
+            raise ValueError(
+                f"{server_bin / 'cidx'} has no bridge-ready Python interpreter"
+            )
+        check = run(
+            [str(server_bin / "cidx"), "--version"],
+            python_runtime.PROBE_TIMEOUT_SECONDS,
+        )
+        if check.returncode != 0:
+            raise python_runtime.RuntimeProvisionError(
+                f"Cannot run {server_bin / 'cidx'} as {server.user}: {check.stderr.strip()}"
+            )
+        content = self._read_service_file(server.fragment)
+        if (
+            server.fragment != SYSTEMD_UNIT_DIR / f"{self.service_name}.service"
+            or content is None
+        ):
+            raise ValueError(f"cannot edit server PATH in {server.fragment}")
+        updated = python_runtime.prepend_unit_path(
+            content, str(server_bin), move_to_front=True, default_path=search_path
+        )
+        return server.fragment, updated, server.executable, server.user
+
+    def _ensure_python_runtime(self, allow_provision: bool = True) -> bool:
+        """Verify and move both below-floor services before deploying source."""
+        try:
+            self._restore_unfinished_python_units()
+            units = dict(
+                zip(
+                    (self.service_name, AUTO_UPDATE_SERVICE_NAME), self._runtime_units()
+                )
+            )
+            versions = {
+                name: self._unit_python_version(unit) for name, unit in units.items()
+            }
+            pending = [
+                name
+                for name, version in versions.items()
+                if not python_runtime.is_bridge_ready(version)
+            ]
+            if not allow_provision:
+                logger.warning(
+                    "Python runtime self-heal for %s waits %ss after its last failure",
+                    ", ".join(pending) or f"the {self.service_name} CLI PATH",
+                    PYTHON_HEAL_RETRY_SECONDS,
+                )
+                return False
+            contents = {
+                name: self._editable_python_unit(name, units[name]) for name in pending
+            }
+            if (
+                self.service_name in pending
+                and units[self.service_name].external_environment
+            ):
+                raise ValueError("server PATH can be overridden outside Environment=")
+            runtimes: dict[int, str] = {}
+            updates = {}
+            if self.service_name not in pending:
+                update = self._server_cli_path_update(units[self.service_name])
+                if update is not None:
+                    updates[self.service_name] = update
+            for name in pending:
+                unit = units[name]
+                account = python_runtime.service_account(unit.user)
+                if account.pw_uid not in runtimes:
+                    runtime_run = python_runtime.run_as_user(unit.user)
+                    venv = Path(account.pw_dir) / python_runtime.VENV_RELATIVE_DIR
+                    new_python = str(venv / "bin/python")
+                    active = any(
+                        other.executable == new_python and other_name not in pending
+                        for other_name, other in units.items()
+                    )
+                    new_python = python_runtime.provision_runtime(
+                        self.repo_path,
+                        venv,
+                        python_runtime.detect_package_manager(),
+                        runtime_run=runtime_run,
+                        reuse_live=active,
+                    )
+                    if not self._hnswlib_has_full_capability(new_python, runtime_run):
+                        raise python_runtime.RuntimeProvisionError(
+                            f"{new_python} lacks the custom hnswlib fork"
+                        )
+                    runtimes[account.pw_uid] = new_python
+                new_python = runtimes[account.pw_uid]
+                rewritten = (
+                    python_runtime.rewrite_server_unit(contents[name], new_python)
+                    if name == self.service_name
+                    else python_runtime.rewrite_exec_start(contents[name], new_python)
+                )
+                updates[name] = (unit.fragment, rewritten, new_python, unit.user)
+            if not updates:
+                logger.debug("Python runtime check passed: %s", versions)
+                return True
+            # ^ order a later tick must restart the server even if this process stops after publishing units
+            PENDING_REDEPLOY_MARKER.parent.mkdir(parents=True, exist_ok=True)
+            PENDING_REDEPLOY_MARKER.touch()
+            if not self._publish_python_units(updates):
+                return False
+            logger.info(
+                "Python runtime self-heal verified and updated %s",
+                ", ".join(pending),
+                extra={"correlation_id": get_correlation_id()},
+            )
+            return True
+        except (
+            ValueError,
+            KeyError,
+            OSError,
+            subprocess.TimeoutExpired,
+            python_runtime.RuntimeProvisionError,
+        ) as e:
+            logger.error(
+                format_error_log(
+                    "DEPLOY-GENERAL-231", f"Python runtime self-heal failed: {e}"
+                )
+            )
+            return False
+
+    def prepare_python_runtime(self) -> bool:
+        """Heal both runtimes when needed. The caller deploys either way."""
+        failed_at = 0.0
+        try:
+            failed_at = float(
+                json.loads(PYTHON_RUNTIME_STATUS_FILE.read_text()).get("failed_at", 0)
+            )
+        except FileNotFoundError:
+            pass
+        except (OSError, ValueError, TypeError, AttributeError) as e:
+            logger.warning(
+                "Unreadable %s (%s); attempting the heal now",
+                PYTHON_RUNTIME_STATUS_FILE,
+                e,
+            )
+        now = time.time()
+        allow = now - failed_at >= PYTHON_HEAL_RETRY_SECONDS
+        healed = self._ensure_python_runtime(allow_provision=allow)
+        if healed or allow:
+            state: dict[str, Union[str, float]] = (
+                {"status": "ok"} if healed else {"status": "failed", "failed_at": now}
+            )
+            try:
+                write_json_atomic(PYTHON_RUNTIME_STATUS_FILE, state)
+            except OSError as e:
+                logger.error("Could not record Python runtime status: %s", e)
+        return healed
 
     def _hnswlib_submodule_dir(self) -> Path:
         """The hnswlib submodule checkout whose safe.directory entry the
@@ -1350,7 +1628,9 @@ class DeploymentExecutor:
             )
             return False
 
-    def _get_cli_python_interpreter(self) -> Optional[str]:
+    def _get_cli_python_interpreter(
+        self, search_path: Optional[str] = None, *, user: Optional[str] = None
+    ) -> Optional[str]:
         """Resolve the Python interpreter the system-wide `cidx` CLI runs under.
 
         Bug #1392: the CLI's system-wide Python environment is SEPARATE from
@@ -1365,7 +1645,28 @@ class DeploymentExecutor:
             cannot be resolved (e.g. no system-wide `cidx` installed yet --
             a legitimate non-error state, not a failure).
         """
-        cidx_bin = shutil.which("cidx")
+        cross_account = user is not None and bool(
+            python_runtime.service_user_prefix(user)
+        )
+        run = (
+            python_runtime.run_as_user(user)
+            if user is not None
+            else python_runtime.run_command
+        )
+
+        def which(command: str) -> Optional[str]:
+            if cross_account:
+                return (
+                    python_runtime.resolve_bare_command(command, search_path or "", run)
+                    or None
+                )
+            return (
+                shutil.which(command)
+                if search_path is None
+                else shutil.which(command, path=search_path)
+            )
+
+        cidx_bin = which("cidx")
         if cidx_bin is None:
             logger.debug(
                 "No system-wide 'cidx' CLI entrypoint found on PATH",
@@ -1374,7 +1675,16 @@ class DeploymentExecutor:
             return None
 
         try:
-            first_line = Path(cidx_bin).read_text().splitlines()[0]
+            if cross_account:
+                result = run(
+                    ["/usr/bin/head", "-n", "1", "--", cidx_bin],
+                    python_runtime.PROBE_TIMEOUT_SECONDS,
+                )
+                if result.returncode != 0:
+                    return None
+                first_line = result.stdout
+            else:
+                first_line = Path(cidx_bin).read_text().splitlines()[0]
         except Exception as e:
             logger.debug(
                 f"Could not read cidx entrypoint {cidx_bin}: {e}",
@@ -1399,11 +1709,15 @@ class DeploymentExecutor:
             return None
 
         if Path(tokens[0]).name == "env" and len(tokens) > 1:
-            resolved = shutil.which(tokens[1])
+            resolved = which(tokens[1])
         else:
             resolved = tokens[0]
 
-        if resolved is None or not Path(resolved).exists():
+        if resolved is None or (
+            not python_runtime.executable_as(resolved, run)
+            if cross_account
+            else not Path(resolved).exists()
+        ):
             logger.debug(
                 f"cidx entrypoint {cidx_bin} shebang resolved to a "
                 f"nonexistent interpreter: {resolved}",
@@ -1413,7 +1727,9 @@ class DeploymentExecutor:
 
         return resolved
 
-    def _hnswlib_has_full_capability(self, python_path: str) -> bool:
+    def _hnswlib_has_full_capability(
+        self, python_path: str, run: Optional[python_runtime.Runner] = None
+    ) -> bool:
         """Return True if the given python's hnswlib has the custom fork's methods.
 
         Bug #1392: stricter than `_hnswlib_importable()` -- a stock PyPI
@@ -1432,18 +1748,16 @@ class DeploymentExecutor:
             (including on any probe exception, which is DEBUG-logged).
         """
         try:
-            result = subprocess.run(
-                [
-                    python_path,
-                    "-c",
-                    "import hnswlib, sys; sys.exit(0 if hasattr(hnswlib.Index, "
-                    "'check_integrity') and hasattr(hnswlib.Index, "
-                    "'repair_orphans') else 1)",
-                ],
-                capture_output=True,
-                text=True,
-                timeout=HNSWLIB_CAPABILITY_PROBE_TIMEOUT_SECONDS,
-            )
+            command = [python_path, "-c", python_runtime.HNSWLIB_PROBE]
+            if run is None:
+                result = subprocess.run(
+                    [*self._server_python_prefix(python_path), *command],
+                    capture_output=True,
+                    text=True,
+                    timeout=HNSWLIB_CAPABILITY_PROBE_TIMEOUT_SECONDS,
+                )
+            else:
+                result = run(command, HNSWLIB_CAPABILITY_PROBE_TIMEOUT_SECONDS)
             return result.returncode == 0
         except Exception as e:
             logger.debug(
@@ -1470,7 +1784,12 @@ class DeploymentExecutor:
         """
         try:
             result = subprocess.run(
-                [python_path, "-c", "import site; print(site.getsitepackages()[0])"],
+                [
+                    *self._server_python_prefix(python_path),
+                    python_path,
+                    "-c",
+                    "import site; print(site.getsitepackages()[0])",
+                ],
                 capture_output=True,
                 text=True,
                 timeout=HNSWLIB_CAPABILITY_PROBE_TIMEOUT_SECONDS,
@@ -1511,6 +1830,30 @@ class DeploymentExecutor:
             "docs/server/hnswlib-custom-build.md for the manual rebuild procedure."
         )
 
+    def _get_separate_cli_python(self) -> Optional[str]:
+        unit = self._release_server_unit
+        if unit is None:
+            return self._get_cli_python_interpreter()
+        try:
+            cli_python = self._get_cli_python_interpreter(
+                self._server_cli_search_path(unit), user=unit.user
+            )
+            if cli_python is not None and python_runtime.same_python_environment(
+                cli_python, unit.executable, python_runtime.run_as_user(unit.user)
+            ):
+                cli_python = None
+        except (
+            OSError,
+            KeyError,
+            ValueError,
+            subprocess.TimeoutExpired,
+            python_runtime.RuntimeProvisionError,
+        ) as e:
+            logger.warning("Cannot resolve cidx on the server PATH: %s", e)
+            cli_python = None
+        self._release_cli_python = cli_python
+        return cli_python
+
     def _ensure_cli_hnswlib_capability(self) -> bool:
         """Ensure the CLI's system-wide Python env has the custom hnswlib fork.
 
@@ -1526,11 +1869,10 @@ class DeploymentExecutor:
             True if synced, already capable, or nothing to sync; False if
             the build genuinely failed (non-fatal to the overall deploy).
         """
-        cli_python = self._get_cli_python_interpreter()
+        cli_python = self._get_separate_cli_python()
         if cli_python is None:
             logger.info(
-                "No system-wide 'cidx' CLI entrypoint found on PATH -- "
-                "skipping CLI hnswlib capability sync (nothing to sync yet)",
+                "No separate 'cidx' Python environment requires hnswlib sync",
                 extra={"correlation_id": get_correlation_id()},
             )
             return True
@@ -1730,10 +2072,11 @@ class DeploymentExecutor:
             # Bug #1245: Use sudo only for system installs. For a user-install layout
             # (code-indexer in ~/.local), sudo would target /root/.local — the wrong
             # site-packages and read-only on immutable hosts.
-            use_sudo = not self._is_user_install(python_path)
+            prefix = self._server_python_prefix(python_path)
+            use_sudo = not prefix and not self._is_user_install(python_path)
             # Bug #1234: Probe with use_sudo matching the install so we test the SAME
             # pip binary (system pip for sudo installs, user pip for user installs).
-            break_sys_pkg = self._pip_supports_break_system_packages(
+            break_sys_pkg = not prefix and self._pip_supports_break_system_packages(
                 python_path, use_sudo=use_sudo
             )
 
@@ -1751,7 +2094,7 @@ class DeploymentExecutor:
                     "install",
                 ]
                 if use_sudo
-                else [python_path, "-m", "pip", "install"]
+                else [*prefix, python_path, "-m", "pip", "install"]
             )
             if break_sys_pkg:
                 pybind11_cmd.append("--break-system-packages")
@@ -1807,7 +2150,7 @@ class DeploymentExecutor:
                     "install",
                 ]
                 if use_sudo
-                else [python_path, "-m", "pip", "install"]
+                else [*prefix, python_path, "-m", "pip", "install"]
             )
             if break_sys_pkg:
                 hnswlib_cmd.append("--break-system-packages")
@@ -1965,55 +2308,28 @@ class DeploymentExecutor:
         return True
 
     def _get_server_python(self) -> str:
-        """Extract Python interpreter from server's service file ExecStart line.
-
-        Issue #154: Reads cidx-server.service to find the actual Python being used,
-        so pip install targets the correct environment (e.g., pipx venv, not system Python).
-
-        Returns:
-            Python interpreter path from ExecStart, or sys.executable on error
-        """
-        service_path = Path(f"/etc/systemd/system/{self.service_name}.service")
+        """Use the same effective interpreter for deployment and preflight."""
+        if self._release_server_unit is not None:
+            return self._release_server_unit.executable
         try:
-            result = subprocess.run(
-                ["sudo", "cat", str(service_path)],
-                capture_output=True,
-                text=True,
-                timeout=SYSTEMD_OP_TIMEOUT_SECONDS,
-            )
-
-            if result.returncode != 0:
-                logger.warning(
-                    f"Could not read {service_path}, using sys.executable",
-                    extra={"correlation_id": get_correlation_id()},
-                )
-                return sys.executable
-
-            # Parse ExecStart line
-            for line in result.stdout.splitlines():
-                line = line.strip()
-                if line.startswith("ExecStart="):
-                    exec_command = line.split("=", 1)[1].strip()
-                    python_path = exec_command.split()[0]
-                    if Path(python_path).exists():
-                        logger.info(
-                            f"Using server Python: {python_path}",
-                            extra={"correlation_id": get_correlation_id()},
-                        )
-                        return python_path
-
-            logger.warning(
-                "Could not parse ExecStart, using sys.executable",
-                extra={"correlation_id": get_correlation_id()},
-            )
+            return self._effective_python_unit(self.service_name).executable
+        except (
+            ValueError,
+            KeyError,
+            OSError,
+            subprocess.TimeoutExpired,
+            python_runtime.RuntimeProvisionError,
+        ) as e:
+            logger.warning("Could not read effective server interpreter: %s", e)
             return sys.executable
 
-        except Exception as e:
-            logger.warning(
-                f"Error reading service file: {e}, using sys.executable",
-                extra={"correlation_id": get_correlation_id()},
-            )
-            return sys.executable
+    def _server_python_prefix(self, python: str) -> list[str]:
+        unit = self._release_server_unit
+        if unit is not None and (
+            self._release_cli_python == python or (unit.executable == python)
+        ):
+            return python_runtime.service_user_prefix(unit.user)
+        return []
 
     def _read_service_file(self, service_path: Path) -> Optional[str]:
         """Read systemd service file content.
@@ -2157,78 +2473,146 @@ class DeploymentExecutor:
             )
             return False
 
-    def _ensure_auto_updater_uses_server_python(self) -> bool:
-        """Ensure auto-updater service uses same Python as main server.
+    def _unit_file_operation(self, action: str, files: dict[str, str]) -> None:
+        result = self._run_systemd_op_with_retry(
+            [
+                "sudo",
+                "/usr/bin/python3",
+                "-I",
+                "-c",
+                python_runtime.unit_file_transaction(SYSTEMD_UNIT_DIR),
+                action,
+            ],
+            input=json.dumps(files),
+            max_attempts=1,
+        )
+        if result.returncode != 0:
+            raise python_runtime.RuntimeProvisionError(result.stderr.strip())
 
-        Issue #154: Self-healing mechanism to fix Python environment mismatches.
-        If auto-updater uses different Python than server (e.g., /usr/bin/python3
-        vs /opt/pipx/venvs/code-indexer/bin/python), updates the auto-updater
-        service file and creates pending-redeploy marker.
+    def _restore_python_units(self, files: dict[str, str]) -> None:
+        if not any(
+            python_runtime.unit_backup_path(Path(path)).exists() for path in files
+        ):
+            return
+        self._unit_file_operation("restore", files)
+        if not self._reload_systemd_daemon():
+            raise python_runtime.RuntimeProvisionError("restore daemon-reload failed")
+        self._unit_file_operation("commit", files)
+        self._unit_file_operation("accept", files)
 
-        Returns:
-            True if config is correct or was updated, False on error
-        """
-        try:
-            server_python = self._get_server_python()
-            auto_update_service = Path(
-                f"/etc/systemd/system/{AUTO_UPDATE_SERVICE_NAME}.service"
-            )
+    def _restore_unfinished_python_units(self) -> None:
+        files = {
+            str(SYSTEMD_UNIT_DIR / name): ""
+            for name in python_runtime.MANAGED_UNIT_NAMES
+        }
+        if python_runtime.unit_commit_path(SYSTEMD_UNIT_DIR).exists():
+            self._unit_file_operation("accept", files)
+        else:
+            self._restore_python_units(files)
 
-            # Read current service file
-            current_content = self._read_service_file(auto_update_service)
-            if current_content is None:
-                return False
-
-            # Check and update ExecStart line
-            new_lines = []
-            needs_update = False
-
-            for line in current_content.splitlines():
-                if line.strip().startswith("ExecStart="):
-                    exec_part = line.split("=", 1)[1].strip()
-                    current_python = exec_part.split()[0]
-
-                    if current_python != server_python:
-                        new_exec = exec_part.replace(current_python, server_python, 1)
-                        new_lines.append(f"ExecStart={new_exec}")
-                        needs_update = True
-                        logger.info(
-                            f"Updating auto-updater Python: {current_python} -> {server_python}",
-                            extra={"correlation_id": get_correlation_id()},
-                        )
-                    else:
-                        new_lines.append(line)
-                else:
-                    new_lines.append(line)
-
-            if not needs_update:
-                logger.info(
-                    "Auto-updater already uses correct Python",
-                    extra={"correlation_id": get_correlation_id()},
+    def _publish_python_units(
+        self, updates: dict[str, tuple[Path, str, str, str]]
+    ) -> bool:
+        files = {str(path): content for path, content, _, _ in updates.values()}
+        if python_runtime.unit_commit_path(SYSTEMD_UNIT_DIR).exists() or any(
+            python_runtime.unit_backup_path(SYSTEMD_UNIT_DIR / name).exists()
+            for name in python_runtime.MANAGED_UNIT_NAMES
+        ):
+            logger.error(
+                format_error_log(
+                    "DEPLOY-GENERAL-231", "A unit transaction is pending recovery"
                 )
-                return True
+            )
+            return False
+        try:
+            self._unit_file_operation("publish", files)
+            if not self._reload_systemd_daemon():
+                raise python_runtime.RuntimeProvisionError("daemon-reload failed")
+            for name, (path, _, executable, user) in updates.items():
+                unit = self._effective_python_unit(name)
+                if (unit.fragment, unit.executable, unit.user) != (
+                    path,
+                    executable,
+                    user,
+                ):
+                    raise ValueError(f"{name} did not load the verified interpreter")
+                if name == self.service_name and (
+                    unit.external_environment
+                    or not unit.path
+                    or unit.path.split(":")[0] != str(Path(executable).parent)
+                ):
+                    raise ValueError(
+                        f"{name} effective PATH did not retain the runtime"
+                    )
+            self._unit_file_operation("commit", files)
+        except (
+            OSError,
+            ValueError,
+            subprocess.TimeoutExpired,
+            python_runtime.RuntimeProvisionError,
+        ) as e:
+            try:
+                self._restore_unfinished_python_units()
+            except (
+                OSError,
+                subprocess.TimeoutExpired,
+                python_runtime.RuntimeProvisionError,
+            ) as restore_error:
+                logger.error(
+                    format_error_log(
+                        "DEPLOY-GENERAL-231",
+                        f"Unit restoration failed: {restore_error}",
+                    )
+                )
+            logger.error(
+                format_error_log("DEPLOY-GENERAL-231", f"Unit publication failed: {e}")
+            )
+            return False
+        try:
+            self._unit_file_operation("accept", files)
+        except (
+            OSError,
+            subprocess.TimeoutExpired,
+            python_runtime.RuntimeProvisionError,
+        ) as e:
+            logger.error(
+                format_error_log(
+                    "DEPLOY-GENERAL-231", f"Unit backup cleanup failed: {e}"
+                )
+            )
+        return True
 
-            # Write updated service file
-            new_content = "\n".join(new_lines) + "\n"
-            if not self._write_service_file_and_reload(
-                auto_update_service, new_content
+    def _ensure_auto_updater_uses_server_python(self) -> bool:
+        """Keep the original same-account updater/server alignment."""
+        try:
+            server, updater = self._runtime_units()
+            if server.user != updater.user or server.executable == updater.executable:
+                return True
+            content = self._editable_python_unit(AUTO_UPDATE_SERVICE_NAME, updater)
+            if not self._publish_python_units(
+                {
+                    AUTO_UPDATE_SERVICE_NAME: (
+                        updater.fragment,
+                        python_runtime.rewrite_exec_start(content, server.executable),
+                        server.executable,
+                        updater.user,
+                    )
+                }
             ):
                 return False
-
-            # Create pending-redeploy marker
             PENDING_REDEPLOY_MARKER.parent.mkdir(parents=True, exist_ok=True)
             PENDING_REDEPLOY_MARKER.touch()
-            logger.info(
-                f"Created pending-redeploy marker: {PENDING_REDEPLOY_MARKER}",
-                extra={"correlation_id": get_correlation_id()},
-            )
-
             return True
-
-        except Exception as e:
-            logger.exception(
-                f"Error ensuring auto-updater Python: {e}",
-                extra={"correlation_id": get_correlation_id()},
+        except (
+            OSError,
+            ValueError,
+            subprocess.TimeoutExpired,
+            python_runtime.RuntimeProvisionError,
+        ) as e:
+            logger.error(
+                format_error_log(
+                    "DEPLOY-GENERAL-231", f"Updater interpreter alignment failed: {e}"
+                )
             )
             return False
 
@@ -2687,7 +3071,8 @@ class DeploymentExecutor:
         Returns:
             The full pip install command as a list of argv tokens.
         """
-        use_sudo = not self._is_user_install(python_path)
+        prefix = self._server_python_prefix(python_path)
+        use_sudo = not prefix and not self._is_user_install(python_path)
         pip_cmd = (
             [
                 "sudo",
@@ -2699,9 +3084,11 @@ class DeploymentExecutor:
                 "install",
             ]
             if use_sudo
-            else [python_path, "-m", "pip", "install"]
+            else [*prefix, python_path, "-m", "pip", "install"]
         )
-        if self._pip_supports_break_system_packages(python_path, use_sudo=use_sudo):
+        if not prefix and self._pip_supports_break_system_packages(
+            python_path, use_sudo=use_sudo
+        ):
             pip_cmd.append("--break-system-packages")
         pip_cmd.extend(["-e", ".[cluster]"])
         return pip_cmd
@@ -2809,11 +3196,10 @@ class DeploymentExecutor:
             genuinely failed or raised (non-fatal to the overall deploy --
             never raises).
         """
-        cli_python = self._get_cli_python_interpreter()
+        cli_python = self._get_separate_cli_python()
         if cli_python is None:
             logger.info(
-                "No system-wide 'cidx' CLI entrypoint found on PATH -- "
-                "skipping CLI dependency sync (nothing to sync yet)",
+                "No separate 'cidx' Python environment requires dependency sync",
                 extra={"correlation_id": get_correlation_id()},
             )
             return True
@@ -3933,7 +4319,13 @@ class DeploymentExecutor:
         """
         try:
             result = subprocess.run(
-                ["sudo", "systemctl", "restart", AUTO_UPDATE_SERVICE_NAME],
+                [
+                    "sudo",
+                    "systemctl",
+                    "--no-block",
+                    "restart",
+                    AUTO_UPDATE_SERVICE_NAME,
+                ],
                 capture_output=True,
                 text=True,
                 timeout=SYSTEMD_OP_TIMEOUT_SECONDS,
@@ -4203,6 +4595,11 @@ class DeploymentExecutor:
         hash_before = self._calculate_auto_update_hash()
 
         # Step 1: Git pull
+        self.awaiting_self_restart = False
+        self._release_server_unit = None
+        self._release_cli_python = None
+        self._release_updater_python = sys.executable
+        self._release_updater_user = pwd.getpwuid(os.geteuid()).pw_name
         if not self.git_pull():
             logger.error(
                 format_error_log(
@@ -4223,16 +4620,7 @@ class DeploymentExecutor:
             # If the updated run_once.py has an import-time error, restarting the
             # service would crash-loop it.  Run a quick import check first.
             try:
-                smoke = subprocess.run(
-                    [
-                        sys.executable,
-                        "-c",
-                        "from code_indexer.server.auto_update.run_once import main",
-                    ],
-                    timeout=10,
-                    capture_output=True,
-                    env=os.environ.copy(),
-                )
+                smoke = self._smoke_import_updater()
             except subprocess.TimeoutExpired:
                 logger.error(
                     format_error_log(
@@ -4249,7 +4637,7 @@ class DeploymentExecutor:
                         "DEPLOY-GENERAL-142",
                         f"Self-restart smoke-test failed (rc={smoke.returncode}) — aborting "
                         f"self-restart (Bug #884). stderr: "
-                        f"{smoke.stderr.decode('utf-8', errors='replace')}",
+                        f"{smoke.stderr}",
                     )
                 )
                 self._write_status_file(
@@ -4275,7 +4663,10 @@ class DeploymentExecutor:
                     f"Could not create redeploy marker: {e}",
                     extra={"correlation_id": get_correlation_id()},
                 )
-            self._restart_auto_update_service()
+            self.awaiting_self_restart = True
+            if not self._restart_auto_update_service():
+                self._write_status_file("failed", "Could not restart auto-updater")
+                return False
             # Return True - deployment will continue after restart
             return True
 
@@ -4298,58 +4689,14 @@ class DeploymentExecutor:
             )
             return False
 
-        # Step 1.7 (Bug #1392): Ensure the CLI's SEPARATE system-wide Python
-        # environment also has the custom hnswlib fork -- every real cidx CLI
-        # indexing subprocess runs under that interpreter, not the server's
-        # own pipx venv, and the two have been observed to drift apart in
-        # production (Bug #1392: AttributeError: 'hnswlib.Index' object has
-        # no attribute 'check_integrity' on every fleet-wide refresh).
-        #
-        # Non-fatal (unlike Step 1.6): this targets a wholly INDEPENDENT
-        # Python environment from the one cidx-server itself runs under, so a
-        # failure here (e.g. missing compiler, transient clone failure) must
-        # not block the server's own restart/config steps, which are
-        # unaffected by it. The runtime capability check added in
-        # storage/hnsw_index_manager.py is the actual last-line-of-defense:
-        # it fails loudly and immediately the moment real indexing is
-        # attempted post-deploy, so this step is preventative, not the sole
-        # safety net. Hard-aborting the ENTIRE deploy over an unrelated
-        # environment's compile failure would repeat the exact "deploy
-        # dead-loop over one unrelated environment" failure class this file
-        # has already fixed multiple times (Bug #1243/#1245/#1234) -- just
-        # relocated to a second Python environment.
         if not self._ensure_cli_hnswlib_capability():
             logger.warning(
-                format_error_log(
-                    "DEPLOY-GENERAL-209",
-                    "CLI system-wide hnswlib capability sync failed -- "
-                    "indexing subprocesses may still fail with AttributeError "
-                    "on check_integrity()/repair_orphans(). See "
-                    "docs/server/hnswlib-custom-build.md.",
-                )
+                format_error_log("DEPLOY-GENERAL-209", "Server CLI hnswlib sync failed")
             )
-
-        # Step 1.8 (Bug #1442): Ensure the CLI's SEPARATE system-wide Python
-        # environment has ALL current dependencies, not just hnswlib. Step 2
-        # below (pip_install()) only ever targets _get_server_python() (the
-        # server's own pipx venv) -- the CLI's system-wide interpreter is an
-        # editable install against this SAME live repo checkout, but was
-        # never re-synced after its one-time cidx-first-boot.sh install, so
-        # it drifts to whatever was installed long ago (confirmed on
-        # production via live ModuleNotFoundError reproduction for openpyxl,
-        # PIL, pyotp, frontmatter, qrcode, tree_sitter_languages, langfuse).
-        #
-        # Non-fatal (same rationale as Step 1.7): this targets a wholly
-        # INDEPENDENT Python environment from the one cidx-server itself
-        # runs under, so a failure here must not block the server's own
-        # restart/config steps, which are unaffected by it.
         if not self._ensure_cli_dependencies_synced():
             logger.warning(
                 format_error_log(
-                    "DEPLOY-GENERAL-211",
-                    "CLI system-wide dependency sync failed -- indexing "
-                    "subprocesses may still fail with ModuleNotFoundError for "
-                    "dependencies added since the CLI's last install.",
+                    "DEPLOY-GENERAL-211", "Server CLI dependency sync failed"
                 )
             )
 
@@ -6517,42 +6864,14 @@ class DeploymentExecutor:
         return None
 
     @staticmethod
-    def _build_updated_service_content(content: str, local_bin: str) -> str:
-        """Return updated systemd service content with local_bin prepended to PATH.
-
-        Scans for an Environment="PATH=..." line:
-          - Already has local_bin as an exact segment: returns content unchanged.
-          - Has PATH line but missing local_bin: replaces that line in-place,
-            preserving the original line's indentation and line ending.
-          - No PATH line: appends a full default PATH line at end.
-
-        Raises TypeError if either argument is not a str.
-        Raises ValueError if local_bin is empty.
-        """
-        if not isinstance(content, str) or not isinstance(local_bin, str):
-            raise TypeError("content and local_bin must be str")
-        if not local_bin:
-            raise ValueError("local_bin must not be empty")
-
-        lines = content.splitlines(keepends=True)
-        for i, line in enumerate(lines):
-            stripped = line.strip()
-            if not stripped.startswith('Environment="PATH='):
-                continue
-            path_value = stripped[len('Environment="PATH=') : -1]
-            if local_bin in path_value.split(":"):
-                return content
-            # Preserve original leading whitespace and trailing line ending
-            indent = line[: len(line) - len(line.lstrip())]
-            ending = line[len(line.rstrip("\r\n")) :]
-            lines[i] = f'{indent}Environment="PATH={local_bin}:{path_value}"{ending}'
-            return "".join(lines)
-
-        if not content.endswith("\n"):
-            content += "\n"
-        return (
-            content + f'Environment="PATH={local_bin}:{SYSTEMD_DEFAULT_PATH_SUFFIX}"\n'
-        )
+    def _build_updated_service_content(content: str, local_bin: str) -> Optional[str]:
+        try:
+            return python_runtime.prepend_unit_path(content, local_bin)
+        except ValueError as e:
+            logger.warning(
+                "Could not safely prepend %s to the service PATH: %s", local_bin, e
+            )
+            return None
 
     @staticmethod
     def _remove_path_segment(content: str, segment: str) -> str:
@@ -6657,8 +6976,9 @@ class DeploymentExecutor:
                 ["sudo", "systemctl", "daemon-reload"],
                 capture_output=True,
                 text=True,
+                timeout=SYSTEMD_OP_TIMEOUT_SECONDS,
             )
-        except OSError as e:
+        except (OSError, subprocess.TimeoutExpired) as e:
             logger.warning(
                 format_error_log(
                     "DEPLOY-GENERAL-170",
@@ -6696,6 +7016,8 @@ class DeploymentExecutor:
         local_bin = str(Path.home() / ".local" / "bin")
         original = service_file.read_text()
         updated = self._build_updated_service_content(original, local_bin)
+        if updated is None:
+            return False
 
         if updated == original:
             logger.debug(
@@ -6742,11 +7064,13 @@ class DeploymentExecutor:
         )
 
         # Step 2: Prepend /opt/rust/bin if not already present
-        updated = self._build_updated_service_content(updated, rust_bin)
+        with_rust_path = self._build_updated_service_content(updated, rust_bin)
+        if with_rust_path is None:
+            return False
 
         # Step 3: Ensure RUSTUP_HOME so rustup proxy finds the toolchain
         updated = self._ensure_systemd_env_var(
-            updated, "RUSTUP_HOME", str(RUST_SYSTEM_DIR)
+            with_rust_path, "RUSTUP_HOME", str(RUST_SYSTEM_DIR)
         )
 
         # Step 4: Ensure CARGO_HOME for cargo binaries
@@ -6794,6 +7118,8 @@ class DeploymentExecutor:
         node_bin = str(NODEJS_INSTALL_DIR / "bin")
         original = service_file.read_text()
         updated = self._build_updated_service_content(original, node_bin)
+        if updated is None:
+            return False
 
         if updated == original:
             logger.debug(

@@ -530,6 +530,7 @@ class TestBuildUpdatedServiceContentUnchangedWhenRustBinPresent:
             "ExecStart=/bin/app\n"
         )
         result = DeploymentExecutor._build_updated_service_content(original, RUST_BIN)
+        assert result is not None
         assert RUST_BIN in result
         # Must appear before other PATH segments
         path_line = [

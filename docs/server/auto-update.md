@@ -20,9 +20,13 @@ User={USER}
 Environment="PATH={HOME}/.local/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin"
 Environment="CIDX_SERVER_REPO_PATH={REPO_PATH}"
 Environment="CIDX_AUTO_UPDATE_BRANCH={BRANCH}"
-ExecStart=/usr/bin/python3 -m code_indexer.server.auto_update.run_once
+ExecStart={PYTHON} -m code_indexer.server.auto_update.run_once
 PrivateTmp=yes
 ```
+
+The CLI uses the effective `cidx-server` unit's interpreter, service account and that account's home. It probes
+the interpreter as that account before writing the units. The installer renders both services with its selected
+interpreter. Deployment step 6 aligns existing units that share a service account. See [Python runtime](#python-runtime).
 
 `cidx-auto-update.timer`: `OnBootSec=60`, `OnUnitActiveSec=60`. One run of the service is one polling iteration;
 the timer starts the next one 60 seconds after the previous run.
@@ -38,7 +42,7 @@ the timer starts the next one 60 seconds after the previous run.
 - `scripts/install-cidx-server.sh` renders the service template (install user, home, checkout path,
   `--auto-update-branch` or `--branch`), copies the timer, and enables and starts the timer.
 - On a node that has `cidx-server` but no auto-update units, run from inside the repository checkout (the command
-  takes the checkout path from `git rev-parse --show-toplevel` in the current directory and the user from `$USER`):
+  takes the checkout path from `git rev-parse --show-toplevel` in the current directory):
 
   ```bash
   cd ~/code-indexer
@@ -52,7 +56,8 @@ Install a node with the branch its environment tracks. A node installed with the
 
 ## What one run does
 
-`run_once.main()` evaluates these cases in order and handles the first that applies:
+Each timer tick begins with the [Python runtime check](#python-runtime). The tick continues after a heal
+failure. `run_once.main()` evaluates these cases in order and handles the first that applies.
 
 1. **Retry.** If `~/.cidx-server/auto-update-status.json` says `pending_restart` or `failed`, run a full deployment
    (below) and restart the server. A run that fails writes `failed` again, so a failing deployment is retried every
@@ -68,27 +73,28 @@ Install a node with the branch its environment tracks. A node installed with the
 
 ## Deployment steps
 
-`DeploymentExecutor.execute()` runs these steps in order. "Fatal" means the deployment stops, the status file says
-`failed`, and the server is not restarted. Every other step logs a WARNING or ERROR and the deployment continues.
+`DeploymentExecutor.execute()` runs these steps in order. A fatal error stops the deployment and records
+`failed`. The runtime gate can restart the current checkout to complete a Python transition. Every other
+step logs a WARNING or ERROR and the deployment continues.
 Each self-heal step is idempotent: it checks the current state and changes it only when it differs, so it repairs
 nodes provisioned by older installers.
 
 | # | Step (method) | What it ensures | Fatal |
 |---|---------------|-----------------|-------|
 | 0 | `TMPDIR` | Sets `TMPDIR` for all child processes (the unit runs with `PrivateTmp=yes`) | - |
-| 1 | `git_pull()` | `git pull origin <branch>` in the checkout | yes |
+| 1 | `git_pull()` | Fetch the exact commit, check it with each unit's pip, check the running interpreters, then fast-forward to the verified commit (see [Publishing a release](#publishing-a-release)) | yes |
 | 1.1 | self-restart | If the pull changed the auto-updater's own code: import-tests the new `run_once`, writes status `pending_restart` and the `pending-redeploy` marker, restarts `cidx-auto-update`, and returns. The next run (case 1) finishes the deployment on the new code. If the import test fails, the status becomes `failed` and nothing restarts | - |
 | 1.5 | `git_submodule_update()` | `third_party/hnswlib` submodule is initialized (falls back to a standalone clone under `/var/tmp/cidx-hnswlib`) | no |
 | 1.6 | `_build_hnswlib_with_fallback()` | The custom hnswlib fork is built into the server's Python (skipped when the submodule commit equals the last built one) | yes |
-| 1.7 | `_ensure_cli_hnswlib_capability()` | The CLI's separate Python environment also has the fork (see [Custom hnswlib Build](hnswlib-custom-build.md)) | no |
-| 1.8 | `_ensure_cli_dependencies_synced()` | The CLI's Python environment has all current dependencies | no |
+| 1.7 | `_ensure_cli_hnswlib_capability()` | Verifies or repairs the custom fork in a separate Python environment used by bare `cidx` on the server's PATH (see [Custom hnswlib Build](hnswlib-custom-build.md)) | no |
+| 1.8 | `_ensure_cli_dependencies_synced()` | Synchronizes dependencies in that separate CLI environment. Step 2 handles a shared server and CLI environment | no |
 | 2 | `pip_install()` | The package and its dependencies are installed into the server's Python | yes |
 | 3 | `_ensure_launch_config("DEPLOY")` | `cidx-server` `ExecStart` `--host/--port/--workers` match `applied_launch.json`; when that file is missing the live `ExecStart` is preserved | no |
 | 4 | `_ensure_cidx_repo_root()` | `CIDX_REPO_ROOT` in the `cidx-server` unit | no |
 | 5 | `_ensure_git_safe_directory()` | git `safe.directory` entry for the `cidx-server` unit's `WorkingDirectory` (the checkout), for the unit's `User=` | no |
 | 5.5 | `_ensure_git_safe_directory_wildcard()` | `safe.directory = *` for the service user | no |
 | 5.6 | `_ensure_safe_directory_entries_deduplicated()` | Duplicate `safe.directory` entries collapsed | no |
-| 6 | `_ensure_auto_updater_uses_server_python()` | `cidx-auto-update` runs the same Python as `cidx-server` | no |
+| 6 | `_ensure_auto_updater_uses_server_python()` | Align the updater with the server interpreter when both units use the same account | no |
 | 6.5 | `_ensure_data_dir_env_var()` | `CIDX_DATA_DIR` in `cidx-auto-update`, so both units use the same signal and marker paths | no |
 | 6.55 | `_ensure_auto_update_service_has_cli_path()` | `Environment="PATH=..."` in `cidx-auto-update` | no |
 | 6.6 | `_ensure_malloc_arena_max()` | `MALLOC_ARENA_MAX=2` present in `cidx-server` when bootstrap `enable_malloc_arena_max` is true (default), removed when false | no |
@@ -152,10 +158,81 @@ Several sudo calls run without a timeout, among them: the final `sudo systemctl 
 self-heals (launch settings, `CIDX_REPO_ROOT`, the `PATH` entries); and the `sudo mkdir` / `sudo chown` that prepare
 `/opt/node` and `/opt/rust`. A host where sudo or systemd hangs can therefore hold a deployment indefinitely.
 
-After a deployment that changed the auto-updater's own code (step 1.1), the server can be restarted twice: the
-retry run (case 1) deploys and restarts but does not delete the `pending-redeploy` marker, so the next run
-(case 3) deploys and restarts again. The second restart is redundant but harmless apart from interrupting jobs
-again.
+When the auto-updater queues its own restart in step 1.1, the next run finishes the deployment and restarts the
+server. A successful server restart consumes the retried marker. A marker created during the retry remains for
+the next tick.
+
+## Python runtime
+
+The bridge runs on Python 3.9. The following integration release requires Python 3.10 through 3.12.
+At the start of each tick, systemd reports the two units' effective `ExecStart`, including drop-ins. For a
+bare command, resolution uses `ExecSearchPath=` when configured, otherwise `systemd-path search-binaries-default`.
+`Environment=PATH` controls lookup of commands that the server launches, including bare `cidx`.
+
+If either unit's interpreter is below 3.10, the updater uses the installer's Python provisioner.
+
+1. Install the complete Python 3.11 package set. Rocky and RHEL use `python3.11` and `python3.11-devel`.
+   Debian and Ubuntu use `python3.11`, `python3.11-venv` and `python3.11-dev`.
+2. Build or reuse `~/.cidx-python/venv-3.11` under the affected unit's service account and install
+   `<checkout>[cluster]`. That account imports the server app with temporary data, runs `cidx --version`,
+   and checks the interpreter version. The updater also checks the custom hnswlib fork.
+3. Atomically replace the managed unit files and retain their backups through daemon reload and verification of
+   the effective interpreter, account and server PATH. An interrupted unverified publication is restored. Once
+   verification is recorded, any remaining backup cleanup can be retried. The next timer invocation starts on
+   its configured interpreter.
+
+The updater logs a heal failure with `DEPLOY-GENERAL-231` and records it in
+`python-runtime-status.json` in the updater data directory. It still checks the runtimes and runs the normal
+retry and polling logic each tick. After a failure it waits an hour before trying expensive provisioning again.
+For an ExecStart drop-in override or an unsupported PATH override, the journal identifies the setting to review.
+
+The updater also checks the `cidx` selected by the server's PATH. When an already-supported server still
+launches a below-floor CLI, the updater verifies the CLI in the server's Python bin directory and prepends
+that directory to the service PATH. The update schedules a redeploy so the running server picks up the new PATH.
+This PATH update follows the same one-hour wait after a heal failure as provisioning.
+A separate CLI on a supported interpreter keeps its hnswlib and dependency sync in steps 1.7 and 1.8. A CLI
+sharing the server environment uses the server's build and install steps. For interactive use on a migrated
+host, use the `cidx` in the server venv.
+
+### Publishing a release
+
+The updater fetches the branch and exports the exact fetched commit with `git archive`. Each unit account
+runs its interpreter's `python -m pip wheel --no-deps` on a private temporary copy. Pip evaluates the
+project's package metadata, including `Requires-Python`. When both units use the same account and
+interpreter, they share one check. A pip error refuses the release with `DEPLOY-GENERAL-232`. The checkout
+and installed Python environments stay on the current release.
+
+The process running the timer must match the updater unit's Python major and minor version. Before publishing
+a new commit, the updater and the installer alike probe `/proc/<MainPID>/exe` as the server account when
+systemd reports a main PID, through the same check in `python_runtime.py`. When the running server's major or
+minor version differs from its unit, neither publishes. The updater restarts the server on the current
+checkout and defers publication to a later tick (`DEPLOY-GENERAL-234`). The installer runs
+`sudo systemctl restart cidx-server` on the current checkout and stops; run it again once the server is up.
+
+After admission, Git fast-forwards to the fetched commit and the normal deployment steps handle the dependency
+install, smoke check, and restarts. The integration release's updater entry point imports independently of the
+new in-tree packages, and its executor installs those packages as dependencies of
+`pip install -e '.[cluster]'`.
+
+### Verify the bridge on each node
+
+The pre-bridge updater loads its own code before it deploys the bridge. The next tick running bridge code can
+heal the runtimes. Every node must take the bridge release before the release that raises the Python floor:
+a pre-bridge updater has no gate, so a node that skips the bridge fast-forwards to the higher-floor release on
+its old interpreter and its server fails to start. Publish the bridge first and keep it the branch tip until
+both checks below pass on every node.
+
+- Query authenticated `GET /api/system/health` directly on each node and check `system.python_version`.
+- Check `systemctl show --property=ExecStart cidx-auto-update.service` for the timer's configured Python,
+  and confirm a successful tick in its journal.
+
+When the installer updates an existing checkout, it requires the requested branch to be checked out and runs
+the configured live units' pip checks and, for a new commit, the running-server check against an export before
+fast-forwarding. Before fetching, it copies
+`python_runtime.py` from the outgoing checkout to a private temporary file. It runs that copy for both the check
+and the later interpreter selection, so a release that no longer ships the helper can still be checked. A
+checkout without the helper predates the bridge, so the installer refuses it: let the auto-updater install the
+bridge release first.
 
 ## Restart and drain
 
@@ -236,8 +313,7 @@ Do:
 
 Do not:
 
-- Commit or leave uncommitted changes in the server checkout; `git pull` fails and the deployment is retried
-  every minute.
+- Commit or leave uncommitted changes in the server checkout. Keep it eligible for a fast-forward to the verified commit.
 - Edit the `ExecStart` flags, managed `Environment=` lines or `MALLOC_ARENA_MAX` of `cidx-server` by hand, or edit
   `launch.json`/`applied_launch.json`; the next run rewrites them.
 - Rely on the drain step to protect long-running jobs (see [Restart and drain](#restart-and-drain)).
@@ -252,6 +328,10 @@ Do not:
 | `Could not obtain auth token for maintenance mode` | The JWT secret is not readable by the unit's user, or (cluster) `postgres_dsn` is missing; the restart still happens |
 | `cannot resolve cidx-server URL` | Neither `applied_launch.json` nor a `cidx-server` unit with `--host/--port` exists; re-run the installer |
 | Web UI restart does nothing | The timer is not running, or the signal aged past 120 seconds before a run picked it up |
+| `DEPLOY-GENERAL-231` | Read the journal for the failed provisioning, verification or unit operation. Check `python-runtime-status.json` for the last heal result. |
+| `DEPLOY-GENERAL-232` | The checkout stayed at its current revision. Read the Git, pip or interpreter error in the journal. |
+| `DEPLOY-GENERAL-234` | The running server needs to restart on the current checkout before a new commit can be published. |
 
-Confirm the applied version after a deployment: `GET /health` (authenticated) returns a `version` field, and
-`cidx --version` prints the installed CLI version.
+Confirm the applied version with authenticated `GET /health` and its `version` field. Authenticated
+`GET /api/system/health` reports the server interpreter in `system.python_version`. The server environment's
+`cidx --version` prints its installed CLI version.

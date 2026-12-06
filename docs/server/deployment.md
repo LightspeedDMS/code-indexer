@@ -16,7 +16,9 @@ Related guides:
 - Linux with systemd. The installer detects `dnf`, `yum` or `apt-get` (Rocky Linux, RHEL, Ubuntu).
 - A regular user account with `sudo` rights. The installer refuses to run as root and calls `sudo` only for
   package installs, `/etc/systemd/system` writes and `systemctl`.
-- Python 3.9 to 3.12 (`requires-python = ">=3.9,<3.13"` in `pyproject.toml`).
+- Python 3.9 to 3.12 (`requires-python = ">=3.9,<3.13"` in `pyproject.toml`). The server itself runs on 3.10 or
+  newer: on a host whose `python3` is older the installer installs `python3.11` with the package manager and runs
+  the server from `~/.cidx-python/venv-3.11` (see [Auto-Update](auto-update.md#python-runtime)).
 - A C/C++ compiler (`gcc`, `g++`): the custom hnswlib fork is compiled at install time. The installer installs it.
 - Outbound HTTPS to:
   - your embedding provider (VoyageAI or Cohere);
@@ -31,7 +33,8 @@ Related guides:
 ## Install
 
 The installer is `scripts/install-cidx-server.sh` in this repository. It is idempotent: re-running it on an
-installed node pulls the tracked branch and re-applies each step.
+installed node checks the fetched release with each service account's interpreter and pip, fast-forwards to the verified
+commit and re-applies each step. See [Python runtime](auto-update.md#python-runtime).
 
 Preview every action first. `--dry-run` prints the package installs, clone, pip commands, `config.json`, systemd
 units and service restart without executing any of them:
@@ -67,9 +70,13 @@ In order, as printed by `--dry-run`:
 
 1. Installs system packages: `git nfs-utils gcc gcc-c++ python3-pip python3-devel jq` (dnf/yum, after enabling
    EPEL and CRB) or `git nfs-common gcc g++ python3-pip python3-dev libpq-dev jq` (apt).
-2. Clones the repository into `--install-dir` (or fetches, checks out and pulls the branch if already cloned) and
-   initializes the `third_party/hnswlib` submodule.
-3. Runs `python3 -m pip install --break-system-packages -e .` and installs `psycopg[binary] psycopg-pool requests numpy`.
+2. Clones the repository into `--install-dir`. For an existing clone on the requested branch, it exports the
+   exact fetched commit and checks it with each service account's interpreter and pip before fast-forwarding.
+   The check runs the runtime helper copied from the checkout before fetching; a checkout without it is refused.
+   It initializes the `third_party/hnswlib` submodule.
+3. Selects a compatible interpreter with pip or provisions the Python 3.11 venv. Runs `pip install -e .` and
+   installs `psycopg[binary] psycopg-pool requests numpy` with the selected Python. PostgreSQL checks and the
+   cluster summary use that Python too.
 4. Creates `~/.cidx-server/data/golden-repos`, `~/.cidx-server/logs` and `~/.cidx-server/locks`, and writes a
    default `~/.cidx-server/config.json` only if none exists.
 5. Clones and installs pace-maker into `~/claude-pace-maker`; on a fresh install it switches pace-maker's master
@@ -116,19 +123,23 @@ The server data directory is `~/.cidx-server` unless the `CIDX_SERVER_DATA_DIR` 
 Type=simple
 User=<install user>
 WorkingDirectory=<install dir>
-Environment="PATH=<home>/.cargo/bin:<home>/.local/bin:/usr/local/bin:/usr/bin:/usr/local/sbin:/usr/sbin"
+Environment="PATH=<selected venv bin if applicable><home>/.cargo/bin:<home>/.local/bin:/usr/local/bin:/usr/bin:/usr/local/sbin:/usr/sbin"
 Environment="PYTHONPATH=<install dir>/src"
 Environment="CIDX_SERVER_MODE=1"
 Environment="CIDX_ISSUER_URL=http://localhost:8000"
 Environment="CIDX_REPO_ROOT=<install dir>"
 Environment="CIDX_AUTO_UPDATE_BRANCH=master"
-ExecStart=python3 -m uvicorn code_indexer.server.app:app --host 0.0.0.0 --port 8000 --log-level info --workers 1
+ExecStart=<absolute selected Python> -m uvicorn code_indexer.server.app:app --host 0.0.0.0 --port 8000 --log-level info --workers 1 --no-server-header
 Restart=always
 RestartSec=10
 StandardOutput=journal
 StandardError=journal
 SyslogIdentifier=cidx-server
 ```
+
+The installer puts the selected venv's `bin` directory followed by `:` at the start of PATH when it uses a venv.
+The auto-update service starts with the same absolute interpreter. On subsequent ticks the updater checks both
+effective units and the Python behind bare `cidx` on the server PATH.
 
 `CIDX_ISSUER_URL` is the OAuth issuer the server advertises in its discovery documents
 (`/.well-known/oauth-authorization-server`, `/.well-known/oauth-protected-resource`). If MCP or OAuth clients reach

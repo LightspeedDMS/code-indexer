@@ -5,6 +5,7 @@ Provides Pydantic models for new endpoint requests and responses.
 Following CLAUDE.md Foundation #1: No mocks - these represent real data structures.
 """
 
+import platform
 from typing import Dict, List, Optional, Any
 from datetime import datetime
 from pydantic import BaseModel, Field, SerializerFunctionWrapHandler, model_serializer
@@ -91,6 +92,10 @@ class SystemHealthInfo(BaseModel):
     cpu_usage_percent: float = Field(..., description="CPU usage as percentage")
     active_jobs: int = Field(..., description="Number of active background jobs")
     disk_free_space_gb: float = Field(..., description="Free disk space in GB")
+    python_version: str = Field(
+        default_factory=platform.python_version,
+        description="Python version of the server process (see docs/server/auto-update.md)",
+    )
     disk_used_space_gb: float = Field(
         default=0.0, description="Used disk space in GB (Story #712 AC5)"
     )

@@ -1,53 +1,27 @@
-"""A throwaway global git config for a test (Bug #2028).
+"""A throwaway HOME and global git config for a test (Bug #2028).
 
 ``DeploymentExecutor.execute()`` runs the real ``git config --global``
 safe.directory self-heal, so any test reaching it unpatched would rewrite the
-developer's ``~/.gitconfig``.  The auto-update test directories point
-``GIT_CONFIG_GLOBAL`` at a fresh file per test through an autouse fixture
-built on these helpers.  The file carries the developer's identity
-(``user.name`` / ``user.email`` only), so tests that commit keep working.
+developer's ``~/.gitconfig``.  The auto-update test directories bind both
+``HOME`` and ``GIT_CONFIG_GLOBAL`` to a fresh directory per test through an
+autouse fixture built on this helper.  The config carries a synthetic
+identity, so tests that commit keep working without reading the real one.
 """
 
 from __future__ import annotations
 
-import subprocess
 from pathlib import Path
-from typing import List, Tuple
 
 import pytest
 
-IDENTITY_KEYS = ("user.name", "user.email")
+SYNTHETIC_IDENTITY = "[user]\n  name = Test User\n  email = test@example.invalid\n"
 
 
-def git_identity() -> List[Tuple[str, str]]:
-    """The caller's global identity keys that are set (read-only)."""
-    identity = []
-    for key in IDENTITY_KEYS:
-        result = subprocess.run(
-            ["git", "config", "--global", "--get", key],
-            capture_output=True,
-            text=True,
-            check=False,
-        )
-        if result.returncode == 0:
-            identity.append((key, result.stdout.strip()))
-    return identity
-
-
-def point_global_git_config_at_scratch(
-    directory: Path,
-    monkeypatch: pytest.MonkeyPatch,
-    identity: List[Tuple[str, str]],
-) -> Path:
-    """Write a fresh global config holding *identity* under *directory* and
-    point ``GIT_CONFIG_GLOBAL`` at it (restored by *monkeypatch*)."""
-    config = directory / "global-gitconfig"
-    config.write_text("")
-    for key, value in identity:
-        subprocess.run(
-            ["git", "config", "--file", str(config), key, value],
-            check=True,
-            capture_output=True,
-        )
+def bind_scratch_git_home(directory: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
+    """Point ``HOME`` at *directory* and ``GIT_CONFIG_GLOBAL`` at a fresh
+    config inside it (both restored by *monkeypatch*); returns the config."""
+    config = directory / ".gitconfig"
+    config.write_text(SYNTHETIC_IDENTITY)
+    monkeypatch.setenv("HOME", str(directory))
     monkeypatch.setenv("GIT_CONFIG_GLOBAL", str(config))
     return config

@@ -12293,9 +12293,17 @@ def server_install_auto_update(ctx, branch):
     """
     try:
         import subprocess
-        import os
         import tempfile
         from pathlib import Path
+
+        from code_indexer.server.auto_update.python_runtime import (
+            RuntimeProvisionError,
+            probe_interpreter_version,
+            read_effective_unit,
+            render_executable,
+            run_as_user,
+            service_account,
+        )
 
         # Get template directory
         template_dir = Path(__file__).parent / "server" / "auto_update" / "templates"
@@ -12313,17 +12321,17 @@ def server_install_auto_update(ctx, branch):
             console.print("❌ Error: Service/timer templates not found", style="red")
             sys.exit(1)
 
-        # Detect current user and repository path
-        current_user = os.getenv("USER") or os.getenv("LOGNAME")
-        if not current_user:
-            console.print("❌ Error: Cannot detect current user", style="red")
-            sys.exit(1)
-
-        # Bug #1440: resolve current_user's home directory for the unit's
-        # PATH= environment line (must include ~/.local/bin so the systemd
-        # unit's PATH search can find a pip/pipx `cidx` entrypoint there --
-        # systemd's compiled-in default PATH never includes it).
-        home_dir = os.path.expanduser(f"~{current_user}")
+        server_unit = read_effective_unit("cidx-server.service")
+        try:
+            account = service_account(server_unit.user)
+            probe_interpreter_version(
+                server_unit.executable, run_as_user(account.pw_name)
+            )
+        except (KeyError, RuntimeProvisionError) as e:
+            raise ValueError(
+                f"Cannot execute {server_unit.executable} as cidx-server user "
+                f"{server_unit.user}: {e}"
+            ) from e
 
         # Get absolute path to current git repository
         try:
@@ -12339,10 +12347,13 @@ def server_install_auto_update(ctx, branch):
 
         # Read service template and substitute placeholders
         service_content = service_template.read_text()
-        service_content = service_content.replace("{USER}", current_user)
-        service_content = service_content.replace("{HOME}", home_dir)
+        service_content = service_content.replace("{USER}", account.pw_name)
+        service_content = service_content.replace("{HOME}", account.pw_dir)
         service_content = service_content.replace("{REPO_PATH}", repo_path)
         service_content = service_content.replace("{BRANCH}", branch)
+        service_content = service_content.replace(
+            "{PYTHON}", render_executable(server_unit.executable)
+        )
 
         # Write substituted service file to temp location
         with tempfile.NamedTemporaryFile(

@@ -9,7 +9,7 @@ User={USER}
 Environment="PATH={HOME}/.local/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin"
 Environment="CIDX_SERVER_REPO_PATH={REPO_PATH}"
 Environment="CIDX_AUTO_UPDATE_BRANCH={BRANCH}"
-ExecStart=/usr/bin/python3 -m code_indexer.server.auto_update.run_once
+ExecStart={PYTHON} -m code_indexer.server.auto_update.run_once
 StandardOutput=journal
 StandardError=journal
 SyslogIdentifier=cidx-auto-update

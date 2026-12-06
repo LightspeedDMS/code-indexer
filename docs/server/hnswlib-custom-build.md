@@ -45,11 +45,14 @@ e03aa23 fix: release GIL during Index save_index()/load_index() native calls
 A server host can have two separate Python environments:
 
 - The server's own interpreter (the one in the `cidx-server` unit).
-- The interpreter behind the `cidx` command, which runs every indexing subprocess.
+- The interpreter behind bare `cidx` on the server unit's PATH, used by indexing subprocesses.
 
-The auto-updater builds the fork into both on each deployment: into the server's interpreter (step 1.6, fatal on
-failure, skipped when the submodule commit equals the last build) and into the CLI's interpreter, found through the
-`cidx` script's shebang (step 1.7, non-fatal). See [Auto-Update](auto-update.md#deployment-steps).
+Step 1.6 builds the fork for the server interpreter. It skips rebuilding when the fork is already available
+and the submodule commit matches the last build. Steps 1.7 and 1.8 maintain the fork and dependencies in a
+separate CLI interpreter resolved from the `cidx` entry point. When the server and CLI share an environment,
+steps 1.6 and 2 cover the fork and dependency install. If the CLI still uses Python below 3.10, the runtime heal
+verifies the server's CLI and places the server's bin directory first on the unit PATH.
+See [Auto-Update](auto-update.md#deployment-steps).
 
 ## Check an environment
 

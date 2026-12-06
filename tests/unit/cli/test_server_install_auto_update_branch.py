@@ -15,89 +15,55 @@ is made; they capture the actual temp-file content written by the command
 before it is copied+deleted.
 """
 
-from pathlib import Path
-from unittest.mock import patch, MagicMock
+import sys
 
 from click.testing import CliRunner
 
 from code_indexer.cli import cli
 
 
-def _fake_subprocess_run_capturing(captured: dict):
-    """Return a subprocess.run stand-in that captures rendered unit content.
-
-    Intercepts the `sudo cp <tmp_service_path> /etc/systemd/system/...` call
-    and reads the temp file's content (still on disk at that point, since
-    it is only unlinked in the caller's `finally` block after this returns).
-    """
-
-    def _fake_run(cmd, *args, **kwargs):
-        if (
-            isinstance(cmd, list)
-            and len(cmd) >= 3
-            and cmd[0] == "sudo"
-            and cmd[1] == "cp"
-            and str(cmd[2]).endswith(".service")
-        ):
-            captured["content"] = Path(cmd[2]).read_text()
-        return MagicMock(returncode=0)
-
-    return _fake_run
-
-
 class TestServerInstallAutoUpdateBranch:
     """Test suite for the --branch option on `cidx server install-auto-update`."""
 
-    def test_branch_option_substitutes_cidx_auto_update_branch(self):
+    def test_branch_option_substitutes_cidx_auto_update_branch(
+        self, tmp_path, auto_update_systemd
+    ):
         """--branch staging renders CIDX_AUTO_UPDATE_BRANCH=staging, no placeholder leak."""
-        captured: dict = {}
+        bin_dir = tmp_path / "server runtime"
+        bin_dir.mkdir()
+        interpreter = bin_dir / "python"
+        interpreter.symlink_to(sys.executable)
+        auto_update_systemd.interpreter = str(interpreter)
         runner = CliRunner()
 
-        with (
-            patch(
-                "code_indexer.cli.subprocess.run",
-                side_effect=_fake_subprocess_run_capturing(captured),
-            ),
-            patch(
-                "code_indexer.cli.subprocess.check_output",
-                return_value="/fake/repo/path\n",
-            ),
-        ):
-            result = runner.invoke(
-                cli, ["server", "install-auto-update", "--branch", "staging"]
-            )
+        result = runner.invoke(
+            cli, ["server", "install-auto-update", "--branch", "staging"]
+        )
 
         assert result.exit_code == 0, (
             f"exit_code={result.exit_code}, output={result.output}, "
             f"exception={result.exception}"
         )
-        assert "content" in captured, (
+        assert auto_update_systemd.content, (
             "sudo cp of the rendered .service was never observed"
         )
-        assert "CIDX_AUTO_UPDATE_BRANCH=staging" in captured["content"]
-        assert "{BRANCH}" not in captured["content"]
+        assert "CIDX_AUTO_UPDATE_BRANCH=staging" in auto_update_systemd.content
+        assert "{BRANCH}" not in auto_update_systemd.content
+        assert (
+            f'ExecStart="{interpreter}" -m code_indexer.server.auto_update.run_once'
+            in auto_update_systemd.content
+        )
 
-    def test_default_branch_is_master_when_not_specified(self):
+    def test_default_branch_is_master_when_not_specified(self, auto_update_systemd):
         """Omitting --branch preserves existing default behavior: master."""
-        captured: dict = {}
         runner = CliRunner()
 
-        with (
-            patch(
-                "code_indexer.cli.subprocess.run",
-                side_effect=_fake_subprocess_run_capturing(captured),
-            ),
-            patch(
-                "code_indexer.cli.subprocess.check_output",
-                return_value="/fake/repo/path\n",
-            ),
-        ):
-            result = runner.invoke(cli, ["server", "install-auto-update"])
+        result = runner.invoke(cli, ["server", "install-auto-update"])
 
         assert result.exit_code == 0, (
             f"exit_code={result.exit_code}, output={result.output}, "
             f"exception={result.exception}"
         )
-        assert "content" in captured
-        assert "CIDX_AUTO_UPDATE_BRANCH=master" in captured["content"]
-        assert "{BRANCH}" not in captured["content"]
+        assert auto_update_systemd.content
+        assert "CIDX_AUTO_UPDATE_BRANCH=master" in auto_update_systemd.content
+        assert "{BRANCH}" not in auto_update_systemd.content
