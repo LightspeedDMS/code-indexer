@@ -11,8 +11,9 @@ Index of all invariant groups: [README](README.md).
   protected routes run with no elevation check. Only `POST /auth/elevate` answers 503
   `elevation_enforcement_disabled` (`src/code_indexer/server/auth/elevation_routes.py`). Protected routes do not
   return 503.
-- Recovery codes (10 per user by default, stored as HMAC-SHA256 digests, `src/code_indexer/server/auth/totp_service.py`)
-  grant only the narrow `totp_repair` scope, never full scope.
+- Recovery codes (10 per user by default) grant only the narrow `totp_repair` scope, never full scope.
+  `src/code_indexer/server/auth/totp_service.py` stores HMAC-SHA256 digests keyed with the first 16 bytes of the
+  base64url-decoded MFA key, the signing half defined by the [Fernet key format](https://github.com/fernet/spec/blob/master/Spec.md#key-format).
 - TOTP replay is prevented by an atomic compare-and-set on `last_used_otp_counter`.
 
 ## CLI elevation retry

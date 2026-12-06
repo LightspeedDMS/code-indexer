@@ -8,6 +8,7 @@ recovery codes, QR code generation, and MFA lifecycle.
 import os
 import sqlite3
 import tempfile
+from pathlib import Path
 
 import pyotp
 import pytest
@@ -350,6 +351,59 @@ def totp_service_with_pool(pg_pool):
     yield service
     if os.path.exists(db_path):
         os.unlink(db_path)
+
+
+_LEGACY_VECTOR_KEY = "AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8="  # betterleaks:allow
+_LEGACY_VECTOR_DIGEST = (
+    "216f5622978498a274da2aff875fa039d8c8c9c02eb1900cc8d4f7bbb92b255b"
+)
+
+
+@pytest.mark.parametrize("key_form", ["padded", "unpadded"])
+@pytest.mark.parametrize("key_source", ["explicit", "key_file", "cluster"])
+def test_recovery_code_hash_matches_legacy_digest(
+    tmp_path: Path, pg_pool: _PgStyleSqlitePool, key_source: str, key_form: str
+) -> None:
+    """Keep existing recovery code hashes valid across Fernet releases."""
+    key = _LEGACY_VECTOR_KEY if key_form == "padded" else _LEGACY_VECTOR_KEY.rstrip("=")
+    db_path = str(tmp_path / "mfa.db")
+    if key_source == "key_file":
+        (tmp_path / "mfa_key.dat").write_text(key)
+    service = TOTPService(
+        db_path=db_path, mfa_encryption_key=key if key_source == "explicit" else None
+    )
+    if key_source == "cluster":
+        with pg_pool.connection() as conn:
+            conn.execute(
+                "INSERT INTO cluster_secrets (key_name, key_value) VALUES (%s, %s)",
+                ("mfa_encryption_key", key),
+            )
+            conn.commit()
+        service.set_connection_pool(pg_pool)
+
+    assert service._hash_recovery_code("ABCD-EFGH-IJKL-MNOP") == _LEGACY_VECTOR_DIGEST
+
+
+def test_rejected_cluster_key_keeps_previous_key(
+    tmp_path: Path, pg_pool: _PgStyleSqlitePool
+) -> None:
+    """A cluster key that cannot load leaves the node's working key in place."""
+    service = TOTPService(
+        db_path=str(tmp_path / "mfa.db"), mfa_encryption_key=_LEGACY_VECTOR_KEY
+    )
+    fernet_before = service._fernet
+    with pg_pool.connection() as conn:
+        conn.execute(
+            "INSERT INTO cluster_secrets (key_name, key_value) VALUES (%s, %s)",
+            ("mfa_encryption_key", "not-a-fernet-key"),
+        )
+        conn.commit()
+
+    with pytest.raises(ValueError):
+        service.set_connection_pool(pg_pool)
+
+    assert service._fernet is fernet_before
+    assert service._hash_recovery_code("ABCD-EFGH-IJKL-MNOP") == _LEGACY_VECTOR_DIGEST
 
 
 class TestSetConnectionPool:

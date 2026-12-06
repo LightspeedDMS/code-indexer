@@ -6,6 +6,7 @@ recovery code management with HMAC-SHA256, QR code generation, and
 Fernet encryption for secrets at rest.
 """
 
+import base64
 import hashlib
 import hmac
 import io
@@ -91,19 +92,16 @@ class TOTPService:
         # Initialize or load encryption key.
         # Priority: explicit param > key file > auto-generate + persist
         if mfa_encryption_key:
-            self._fernet = Fernet(mfa_encryption_key.encode())
-            self._key_id = 1
+            self._set_fernet_key(mfa_encryption_key.encode())
         else:
             key_file = Path(db_path).parent / "mfa_key.dat"
             if key_file.exists():
                 stored_key = key_file.read_text().strip()
-                self._fernet = Fernet(stored_key.encode())
-                self._key_id = 1
+                self._set_fernet_key(stored_key.encode())
                 logger.info("TOTPService: loaded MFA encryption key from %s", key_file)
             else:
                 key = Fernet.generate_key()
-                self._fernet = Fernet(key)
-                self._key_id = 1
+                self._set_fernet_key(key)
                 key_file.write_text(key.decode())
                 os.chmod(str(key_file), 0o600)
                 logger.info(
@@ -115,6 +113,20 @@ class TOTPService:
         self._pool: Optional[Any] = None
 
         self._ensure_tables()
+
+    def _set_fernet_key(self, key: bytes) -> None:
+        """Load Fernet and keep its first 16 decoded bytes for recovery digests."""
+        fernet = Fernet(key)
+        # ^ why re-pad, not decode as given; Fernet accepts unpadded keys, urlsafe_b64decode does not
+        compact = b"".join(key.split())
+        decoded = base64.urlsafe_b64decode(compact + b"=" * (-len(compact) % 4))
+        if len(decoded) != 32:
+            raise ValueError("MFA encryption key must decode to 32 bytes")
+        self._fernet, self._recovery_code_signing_key, self._key_id = (
+            fernet,
+            decoded[:16],
+            1,
+        )
 
     def _get_conn(self) -> sqlite3.Connection:
         # Bug #1766: explicit busy-wait timeout, see module-level constant comment.
@@ -149,8 +161,7 @@ class TOTPService:
                 ).fetchone()
             if row:
                 key = row["key_value"]
-                self._fernet = Fernet(key.encode())
-                self._key_id = 1
+                self._set_fernet_key(key.encode())
                 logger.info(
                     "TOTPService: loaded MFA encryption key from cluster_secrets"
                 )
@@ -175,8 +186,7 @@ class TOTPService:
                     ("mfa_encryption_key",),
                 ).fetchone()
             key = row["key_value"]
-            self._fernet = Fernet(key.encode())
-            self._key_id = 1
+            self._set_fernet_key(key.encode())
             logger.info(
                 "TOTPService: generated and stored MFA encryption key in cluster_secrets"
             )
@@ -709,9 +719,10 @@ class TOTPService:
             return bool(cursor.rowcount > 0)
 
     def _hash_recovery_code(self, code: str) -> str:
-        """HMAC-SHA256 hash of a recovery code using the encryption key as pepper."""
-        key_bytes = self._fernet._signing_key  # type: ignore[attr-defined]
-        return hmac.new(key_bytes, code.encode(), hashlib.sha256).hexdigest()
+        """HMAC-SHA256 hash of a recovery code using the Fernet signing key."""
+        return hmac.new(
+            self._recovery_code_signing_key, code.encode(), hashlib.sha256
+        ).hexdigest()
 
     # ------------------------------------------------------------------
     # MFA Lifecycle
