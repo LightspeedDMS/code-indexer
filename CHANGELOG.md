@@ -5,6 +5,21 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [12.104.0] - 2026-12-06
+
+### Upgrade notes
+
+- Python runtime bridge: every node must take this release before any release that requires Python 3.10 or newer. On a host whose `cidx-server` or `cidx-auto-update` unit runs Python below 3.10, the auto-updater installs Python 3.11 with the package manager, builds `~/.cidx-python/venv-3.11` for the unit's service account, verifies it as that account, and switches both units to it. Before publishing a new commit, the updater checks the fetched release with each unit's interpreter and refuses a release that interpreter cannot install, leaving the checkout and environments unchanged. Verify each node with authenticated `GET /api/system/health` (`system.python_version`). See `docs/server/auto-update.md#python-runtime`.
+- The installer refuses to update a checkout that predates this release; let the auto-updater install it first.
+
+### Added
+
+- System health reports the server's Python version (`system.python_version`).
+
+### Fixed
+
+- MFA: hashing a recovery code failed with current `cryptography` releases (51 and later), which removed the private attribute the digest key was read from. The key is now taken from the documented Fernet key format; digests are byte-identical, so existing recovery codes keep working.
+
 ## [12.103.0] - 2026-10-30
 
 ### Upgrade notes
