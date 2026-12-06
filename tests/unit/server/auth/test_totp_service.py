@@ -353,7 +353,7 @@ def totp_service_with_pool(pg_pool):
         os.unlink(db_path)
 
 
-_LEGACY_VECTOR_KEY = "AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8="  # betterleaks:allow
+_LEGACY_VECTOR_KEY = "AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8="  # betterleaks:allow gitleaks:allow
 _LEGACY_VECTOR_DIGEST = (
     "216f5622978498a274da2aff875fa039d8c8c9c02eb1900cc8d4f7bbb92b255b"
 )
