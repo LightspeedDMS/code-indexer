@@ -196,7 +196,10 @@ no SCIP tools, `/scip` routes or query-page mode and builds no SCIP indexes (`ci
 (a node upgraded from a release without add-ons, or a fresh install: both `scripts/install-cidx-server.sh` and
 `cidx install-server` write `config.json` without it), the server, once at startup and before it loads features,
 records every installed add-on (the `code_indexer.features` entry points, sorted) as `enabled_features` in
-`config.json` and logs one INFO line naming them. Nothing to do on upgrade. An explicit value is never changed: `[]`
+`config.json` and logs one INFO line naming them. With several uvicorn workers only one of them writes: the check and
+the write run under an exclusive advisory lock on `.config.json.lock` next to `config.json`, and every other worker
+re-reads the file under that lock and finds the key. Every worker then reloads its configuration from the file, so
+each one loads the recorded add-ons and none writes an older copy back. Nothing to do on upgrade. An explicit value is never changed: `[]`
 keeps every add-on off, and a list keeps exactly those on. `cidx install-server --force` rewrites `config.json`
 without the key too, so it replaces an explicit value and the next start records every installed add-on again. If
 the server cannot write `config.json`, or the file is not valid JSON or not a JSON object, startup stops with an

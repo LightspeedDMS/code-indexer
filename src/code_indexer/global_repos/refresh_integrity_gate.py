@@ -76,6 +76,7 @@ from typing import (
 )
 
 from code_indexer.storage.shared.chunk_layout import (
+    COLLECTION_META_FILENAME,
     ChunkLayout,
     descend_multimodal_container,
     resolve_chunk_layout,
@@ -204,6 +205,14 @@ def discover_chunks_db_collection_dirs(
                 if children is not None:
                     entries.extend(reversed(children))
                     continue
+            # ^ invariant collection = directory with collection_meta.json; see FilesystemVectorStore.list_collections
+            # ^ invariant strict: meta-less dir holding chunks.db => discovery unknown, never skipped; see chunk_migration_cli.py:enumerate_migration_targets; test:TestMissingPublishedMetadataFailsClosed
+            try:
+                (entry / COLLECTION_META_FILENAME).stat()
+            except FileNotFoundError:
+                if unavailable is None or not _holds_chunks_db(entry):
+                    continue
+                raise
             layout = resolve_chunk_layout(
                 entry, require_readable=unavailable is not None
             )
@@ -219,6 +228,14 @@ def discover_chunks_db_collection_dirs(
                 "Could not determine collection layout for %s: %s", entry, exc
             )
     return collections
+
+
+def _holds_chunks_db(collection_dir: Path) -> bool:
+    try:
+        (collection_dir / _CHUNKS_DB_FILENAME).stat()
+    except FileNotFoundError:
+        return False
+    return True
 
 
 @overload
@@ -314,6 +331,13 @@ def _repository_is_verified_empty(
     return not finder.has_indexable_local_file()
 
 
+# ^ invariant collapse = before > 0 and after == 0; before=None => possibly > 0; after=None => possibly 0; test:TestOnlyLostPointsAreACollapse
+def _may_have_lost_every_point(before: Optional[int], after: Optional[int]) -> bool:
+    if after is not None and after > 0:
+        return False
+    return before is None or before > 0
+
+
 def _apply_publication_rule(
     source_index_dir: Path,
     previous_points: Optional[Mapping[str, Optional[int]]],
@@ -332,8 +356,14 @@ def _apply_publication_rule(
         include_unreadable=True,
     )
     names = (previous_points.keys() | refreshed_points.keys()) - {_INDEX_DISCOVERY}
+    # ^ invariant absent from baseline = known empty only when baseline discovery completed; test:test_absent_from_an_incomplete_baseline_is_not_known_empty
+    absent_before = None if _INDEX_DISCOVERY in previous_points else 0
     possible_collapses = {
-        name for name in names if (refreshed_points.get(name) or 0) <= 0
+        name
+        for name in names
+        if _may_have_lost_every_point(
+            previous_points.get(name, absent_before), refreshed_points.get(name)
+        )
     }
     if _INDEX_DISCOVERY in previous_points and not any(
         (count or 0) > 0 for count in refreshed_points.values()

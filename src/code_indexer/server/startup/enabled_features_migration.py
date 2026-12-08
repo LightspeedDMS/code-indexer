@@ -4,15 +4,18 @@
 
 from __future__ import annotations
 
+import fcntl
 import json
 import logging
-from typing import Any, Callable, Dict, List, Optional
+from pathlib import Path
+from typing import IO, Any, Callable, Dict, List, Optional, Tuple
 
 from code_indexer.server.features.loader import (
     FeatureCandidate,
     discover_installed_features,
     normalize_enabled_features,
 )
+from code_indexer.utils.file_locking import nfs_safe_flock, nfs_safe_funlock
 
 logger = logging.getLogger(__name__)
 
@@ -23,12 +26,7 @@ class EnabledFeaturesMigrationError(RuntimeError):
     pass
 
 
-# ^ hazard calling from async def => sync config.json I/O blocks the event loop; caller initialize_services is sync
-def record_installed_features_if_absent(
-    config_manager: Any,
-    *,
-    discover: Callable[[], Dict[str, FeatureCandidate]] = discover_installed_features,
-) -> Optional[List[str]]:
+def _read_config(config_manager: Any) -> Optional[Dict[str, Any]]:
     path = config_manager.config_file_path
     try:
         raw = config_manager.read_config_file()
@@ -36,15 +34,57 @@ def record_installed_features_if_absent(
         raise EnabledFeaturesMigrationError(
             f"{path} is not valid JSON: {exc}. Fix the file and start again."
         ) from exc
-    if raw is None:
-        return None
-    if not isinstance(raw, dict):
+    if raw is not None and not isinstance(raw, dict):
         raise EnabledFeaturesMigrationError(
             f"{path} must hold a JSON object, not a {type(raw).__name__}. "
             f"Fix the file and start again."
         )
-    if ENABLED_FEATURES_KEY in raw:
+    return raw
+
+
+def _lock_beside(path: Path) -> Tuple[IO[str], bool]:
+    lock_path = path.with_name(f".{path.name}.lock")
+    lock: Optional[IO[str]] = None
+    try:
+        lock = open(lock_path, "a")
+        return lock, nfs_safe_flock(lock.fileno(), fcntl.LOCK_EX)
+    except OSError as exc:
+        if lock is not None:
+            lock.close()
+        raise EnabledFeaturesMigrationError(
+            f"could not lock {lock_path} to record enabled_features in {path}: "
+            f"{exc}. Make the directory writable by the server, or set "
+            f"enabled_features in config.json explicitly ([] for none)."
+        ) from exc
+
+
+# ^ hazard calling from async def => sync config.json I/O blocks the event loop; caller initialize_services is sync
+def record_installed_features_if_absent(
+    config_manager: Any,
+    *,
+    discover: Callable[[], Dict[str, FeatureCandidate]] = discover_installed_features,
+) -> Optional[List[str]]:
+    raw = _read_config(config_manager)
+    if raw is None or ENABLED_FEATURES_KEY in raw:
         return None
+    lock, used_lockf = _lock_beside(config_manager.config_file_path)
+    # ^ invariant re-read under the lock; every uvicorn worker runs this, only the first may write
+    with lock:
+        try:
+            raw = _read_config(config_manager)
+            if raw is None or ENABLED_FEATURES_KEY in raw:
+                return None
+            return _record_names(config_manager, raw, discover)
+        finally:
+            nfs_safe_funlock(lock.fileno(), used_lockf)
+
+
+def _record_names(
+    config_manager: Any,
+    raw: Dict[str, Any],
+    discover: Callable[[], Dict[str, FeatureCandidate]],
+) -> List[str]:
+    path = config_manager.config_file_path
     # ^ why sorted, not entry-point order; concurrent workers of one node write identical bytes
     names = normalize_enabled_features(sorted(discover()))
     raw[ENABLED_FEATURES_KEY] = names
@@ -70,9 +110,8 @@ def record_installed_features_at_startup(
     *,
     discover: Callable[[], Dict[str, FeatureCandidate]] = discover_installed_features,
 ) -> None:
-    recorded = record_installed_features_if_absent(
+    record_installed_features_if_absent(
         config_service.config_manager, discover=discover
     )
-    # ^ hazard skipping reload => config cached earlier in process keeps [] => wire_features loads none
-    if recorded is not None:
-        config_service.load_config()
+    # ^ hazard reload only in the recording worker => other workers keep a pre-migration [] (MemoryGovernor sampler cached it) => no features, bootstrap strip writes [] back; test:test_every_worker_serves_the_recorded_features
+    config_service.load_config()

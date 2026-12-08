@@ -80,7 +80,7 @@ from code_indexer.utils.file_locking import nfs_safe_fsync
 CHUNK_LAYOUT_DISCRIMINATOR_VERSION = 1
 MULTIMODAL_CONTAINER_DIRNAME = "multimodal_index"
 
-_COLLECTION_META_FILENAME = "collection_meta.json"
+COLLECTION_META_FILENAME = "collection_meta.json"
 _DISCRIMINATOR_KEY = "chunks_db"
 
 #: Sentinel meaning "caller did not supply cached_meta" -- distinct from an
@@ -102,7 +102,7 @@ def descend_multimodal_container(directory: Path) -> Optional[list[Path]]:
     if directory.name != MULTIMODAL_CONTAINER_DIRNAME:
         return None
 
-    for marker in (_COLLECTION_META_FILENAME, "chunks.db"):
+    for marker in (COLLECTION_META_FILENAME, "chunks.db"):
         try:
             (directory / marker).stat(follow_symlinks=False)
         except FileNotFoundError:
@@ -143,7 +143,7 @@ def resolve_chunk_layout(
             to every pre-existing caller: read+parse the real file.
     """
     if cached_meta is _NOT_PROVIDED:
-        meta_path = Path(collection_dir) / _COLLECTION_META_FILENAME
+        meta_path = Path(collection_dir) / COLLECTION_META_FILENAME
 
         try:
             content = meta_path.read_text()
@@ -243,7 +243,7 @@ def write_chunks_db_discriminator(collection_dir: Union[str, Path]) -> None:
     invokes it out of order (before the base metadata write) fails loudly
     instead of masking the ordering bug.
     """
-    meta_path = Path(collection_dir) / _COLLECTION_META_FILENAME
+    meta_path = Path(collection_dir) / COLLECTION_META_FILENAME
     if not meta_path.exists():
         raise FileNotFoundError(
             f"Cannot write chunks_db discriminator: {meta_path} does not "

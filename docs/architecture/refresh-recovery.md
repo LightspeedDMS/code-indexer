@@ -98,12 +98,18 @@ The restoring cycle itself stays failed; the strike makes the next cycle re-gate
    stores use the restore and strike rules above. Single-file restores use `_restore_file_atomically`.
 2. **A positive refreshed count settles the collection.** This holds even when the published count is
    unreadable. A positive count below half the known published count still logs a shrink warning.
-3. **Prove emptiness for a possible collapse.** A known collection on either side with a zero, unreadable, or
-   missing refreshed count requires the authoritative proof. So does a non-positive refreshed total when
-   published discovery is unknown. Verified emptiness permits publication. Otherwise the gate records failure
-   backoff and a health reason, keeps any versioned snapshot serving, and records zero strikes for the collapse.
-4. **Published discovery is unknown when a read fails.** This includes listing and layout I/O failures, missing
-   collection metadata, and malformed metadata or discriminators. Readable metadata that identifies SHARDED_JSON
+3. **Prove emptiness for a possible collapse.** Only a collection that may have lost every point is a possible
+   collapse: its published count is positive or unreadable, and its refreshed count is zero, unreadable or
+   missing. A collection that was already empty in the published index publishes with no proof, and so does one
+   absent from it when published discovery completed; when discovery is unknown, an absent collection counts as
+   unreadable. A non-positive refreshed total when published discovery is unknown also requires the proof.
+   Verified emptiness permits publication. Otherwise the gate records failure backoff and a health reason, keeps
+   any versioned snapshot serving, and records zero strikes for the collapse.
+4. **A collection is a directory with `collection_meta.json`**, the rule `FilesystemVectorStore.list_collections`
+   uses. Other directories in the index that hold no `chunks.db` (`.dedup-quarantine`, temporal bookkeeping) are
+   skipped. Discovery is unknown when a read fails: listing and layout I/O failures, malformed metadata or
+   discriminators, and a directory that holds a `chunks.db` but whose `collection_meta.json` is missing or cannot
+   be found, so missing published metadata stays fail-closed. Readable metadata that identifies SHARDED_JSON
    retains the legacy behavior.
 
 Trigger-only aliases get a retry when backoff expires. Git aliases follow their regular schedule.

@@ -980,7 +980,7 @@ def register_repo_routes(
             cleaned_input_alias = input_alias.strip()
             if not cleaned_input_alias:
                 raise HTTPException(
-                    status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+                    status_code=422,
                     detail="Repository alias cannot be empty",
                 )
 

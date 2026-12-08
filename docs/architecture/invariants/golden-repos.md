@@ -84,6 +84,10 @@ A `golden_repos` row must never exist without its on-disk clone and alias pointe
   - Global registry entries whose `golden_repos` row is gone are deactivated (`_reconcile_global_registry_orphans`),
     each re-confirmed with an authoritative read; a zero-row registry read suppresses this pass, and aliases the
     first pass saw with a row are skipped so it never races removals already in flight.
+- `GoldenRepoManager.reconcile_registry_from_filesystem` (startup backfill of rows for clones found on disk) never
+  backfills a removal quarantine `<alias>.corrupt-<timestamp>`; it counts it as `skipped_quarantined`. It deletes
+  nothing. An alias an earlier release already backfilled from such a directory is removed through the front door:
+  REST `DELETE /api/admin/golden-repos/{alias}` or MCP `remove_golden_repo` (admin).
 - `reconcile_versioned_snapshots` reclaims a `.versioned/{alias}` namespace whose pointer is missing only when the
   alias is also absent from the registry and its base clone is absent by an explicit `os.stat()`.
 

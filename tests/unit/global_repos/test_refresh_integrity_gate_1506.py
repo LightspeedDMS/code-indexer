@@ -570,11 +570,11 @@ class TestCollapseRefusal:
             ("published", "count", 20, 1, "publish", False),
             ("published", "count", 20, 0, "proof", False),
             ("refreshed", "count", 20, 0, "proof", False),
-            ("refreshed", "count", 0, 0, "proof", False),
-            ("refreshed", "count", None, 1, "proof", False),
-            ("refreshed", "none", None, 0, "proof", False),
-            ("refreshed", "none", 0, 0, "proof", False),
-            ("refreshed", "none", 0, None, "proof", False),
+            ("refreshed", "count", 0, 0, "publish", False),
+            ("refreshed", "count", None, 1, "publish", False),
+            ("refreshed", "none", None, 0, "publish", False),
+            ("refreshed", "none", 0, 0, "publish", False),
+            ("refreshed", "none", 0, None, "publish", False),
             ("refreshed", "none", None, None, "publish", False),
             ("published", "none", 20, None, "proof", True),
         ],
@@ -1068,3 +1068,140 @@ class TestCollapseRefusal:
             f"Refresh shrank coll from 100 to 3 points in {index} -- publishing, "
             "but verify the repository really lost that much."
         )
+
+
+def _make_bookkeeping_dirs(index: Path) -> None:
+    quarantine = index / ".dedup-quarantine"
+    quarantine.mkdir(parents=True)
+    (quarantine / "vector_0001.json.quarantined").write_text("{}")
+    temporal = index / "code-indexer-temporal"
+    temporal.mkdir()
+    (temporal / "temporal_meta.json").write_text("{}")
+
+
+class TestOnlyLostPointsAreACollapse:
+    @pytest.mark.parametrize(
+        ("code_after", "passes"), [(21, True), (0, False)], ids=["code-kept", "N->0"]
+    )
+    def test_an_already_empty_collection_beside_a_populated_one(
+        self, tmp_path: Path, code_after: int, passes: bool
+    ) -> None:
+        published = tmp_path / "published" / ".code-indexer" / "index"
+        refreshed = tmp_path / "refreshed" / ".code-indexer" / "index"
+        _make_chunks_db_collection(published / "voyage-code-3", _real_records(20))
+        _make_chunks_db_collection(published / "voyage-multimodal-3", [])
+        _make_chunks_db_collection(
+            refreshed / "voyage-code-3", _real_records(code_after)
+        )
+        _make_chunks_db_collection(refreshed / "voyage-multimodal-3", [])
+        proof_calls: list[Path] = []
+
+        def repository_has_files(root: Path) -> bool:
+            proof_calls.append(root)
+            return False
+
+        result = run_refresh_integrity_gate(
+            source_index_dir=refreshed,
+            healthy_index_dir=published,
+            previous_points=count_collection_points(published, include_unreadable=True),
+            delegated_source_is_empty=repository_has_files,
+        )
+
+        assert result.passed is passes
+        assert not result.failures
+        assert list(result.collapse_refusals) == ([] if passes else ["voyage-code-3"])
+        assert proof_calls == ([] if passes else [refreshed.parent.parent])
+
+    def test_bookkeeping_dirs_are_not_collections(self, tmp_path: Path) -> None:
+        published = tmp_path / "published" / ".code-indexer" / "index"
+        refreshed = tmp_path / "refreshed" / ".code-indexer" / "index"
+        for index, size in ((published, 20), (refreshed, 21)):
+            _make_chunks_db_collection(index / "voyage-code-3", _real_records(size))
+            _make_bookkeeping_dirs(index)
+
+        before = count_collection_points(published, include_unreadable=True)
+        result = run_refresh_integrity_gate(
+            source_index_dir=refreshed,
+            healthy_index_dir=published,
+            previous_points=before,
+            restore_missing_stores=True,
+        )
+
+        assert before == {"voyage-code-3": 20}
+        assert result.passed is True
+        assert not result.failures
+        assert result.checked_collections == [refreshed / "voyage-code-3"]
+
+
+class TestMissingPublishedMetadataFailsClosed:
+    @pytest.mark.parametrize("fault", ["deleted", "transient-enoent"])
+    def test_published_collection_without_metadata_needs_the_proof(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, fault: str
+    ) -> None:
+        published = tmp_path / "published" / ".code-indexer" / "index"
+        refreshed = tmp_path / "refreshed" / ".code-indexer" / "index"
+        _make_chunks_db_collection(published / "coll", _real_records(20))
+        _make_chunks_db_collection(refreshed / "coll", [])
+        meta = published / "coll" / "collection_meta.json"
+        stat_faults: list[Path] = []
+        real_stat = Path.stat
+
+        def stat_with_one_enoent(path: Path, **kwargs: Any) -> os.stat_result:
+            if path == meta and not stat_faults:
+                stat_faults.append(path)
+                raise FileNotFoundError(errno.ENOENT, "transient", path)
+            return real_stat(path, **kwargs)
+
+        if fault == "deleted":
+            meta.unlink()
+            before = count_collection_points(published, include_unreadable=True)
+        else:
+            with monkeypatch.context() as scoped:
+                scoped.setattr(Path, "stat", stat_with_one_enoent)
+                before = count_collection_points(published, include_unreadable=True)
+            assert stat_faults == [meta]
+        proof_calls: list[Path] = []
+
+        def repository_has_files(root: Path) -> bool:
+            proof_calls.append(root)
+            return False
+
+        result = run_refresh_integrity_gate(
+            source_index_dir=refreshed,
+            healthy_index_dir=published,
+            previous_points=before,
+            restore_missing_stores=True,
+            delegated_source_is_empty=repository_has_files,
+        )
+
+        assert result.passed is False
+        assert result.collapse_refusals
+        assert proof_calls == [refreshed.parent.parent]
+
+    def test_absent_from_an_incomplete_baseline_is_not_known_empty(
+        self, tmp_path: Path
+    ) -> None:
+        published = tmp_path / "published" / ".code-indexer" / "index"
+        refreshed = tmp_path / "refreshed" / ".code-indexer" / "index"
+        _make_chunks_db_collection(published / "coll", _real_records(20))
+        _make_chunks_db_collection(published / "other", _real_records(30))
+        _make_chunks_db_collection(refreshed / "coll", [])
+        _make_chunks_db_collection(refreshed / "other", _real_records(30))
+        (published / "coll" / "collection_meta.json").unlink()
+        proof_calls: list[Path] = []
+
+        def repository_has_files(root: Path) -> bool:
+            proof_calls.append(root)
+            return False
+
+        result = run_refresh_integrity_gate(
+            source_index_dir=refreshed,
+            healthy_index_dir=published,
+            previous_points=count_collection_points(published, include_unreadable=True),
+            restore_missing_stores=True,
+            delegated_source_is_empty=repository_has_files,
+        )
+
+        assert result.passed is False
+        assert list(result.collapse_refusals) == ["coll"]
+        assert proof_calls == [refreshed.parent.parent]

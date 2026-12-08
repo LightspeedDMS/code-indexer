@@ -200,7 +200,7 @@ def _advanced_regex_refused() -> HTTPException:
     from ..services.cidx_meta_access.catalog_regex import ADVANCED_REGEX_REFUSAL
 
     return HTTPException(
-        status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+        status_code=422,
         detail={
             "error_code": "advanced_regex_unavailable",
             "detail": ADVANCED_REGEX_REFUSAL,
@@ -554,7 +554,7 @@ async def regex_search(
         max_repos = 50
         if len(aliases) > max_repos:
             raise HTTPException(
-                status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+                status_code=422,
                 detail={
                     "error_code": "too_many_repositories",
                     "detail": f"Maximum {max_repos} repositories per search, got {len(aliases)}",
@@ -598,14 +598,14 @@ async def regex_search(
         error_msg = str(e)
         if "PCRE2" in error_msg or "pcre2" in error_msg.lower():
             raise HTTPException(
-                status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+                status_code=422,
                 detail={
                     "error_code": "pcre2_unavailable",
                     "detail": error_msg,
                 },
             )
         raise HTTPException(
-            status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+            status_code=422,
             detail={
                 "error_code": "invalid_request",
                 "detail": error_msg,

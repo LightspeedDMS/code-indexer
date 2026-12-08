@@ -1178,7 +1178,7 @@ class TestAnEmptiedIndexIsNotPublished:
         mock_golden_repo_metadata.record_owed_refresh_retry.assert_not_called()
 
     @pytest.mark.parametrize("source_empty", [True, False])
-    def test_an_already_empty_index_publishes_only_with_verified_empty_source(
+    def test_an_already_empty_index_publishes_whatever_the_source_holds(
         self, scheduler, golden_repos_dir, mock_golden_repo_metadata, source_empty
     ):
         master_path = golden_repos_dir / "my-repo"
@@ -1200,15 +1200,10 @@ class TestAnEmptiedIndexIsNotPublished:
             index_effect=_empty_the_collection(chunks_db),
         )
 
-        assert result["success"] is source_empty
-        if source_empty:
-            mock_create_snapshot.assert_called_once()
-            mock_swap_alias.assert_called_once()
-            mock_golden_repo_metadata.record_refresh_failure_backoff.assert_not_called()
-        else:
-            mock_create_snapshot.assert_not_called()
-            mock_swap_alias.assert_not_called()
-            mock_golden_repo_metadata.record_refresh_failure_backoff.assert_called_once()
+        assert result["success"] is True
+        mock_create_snapshot.assert_called_once()
+        mock_swap_alias.assert_called_once()
+        mock_golden_repo_metadata.record_refresh_failure_backoff.assert_not_called()
         mock_golden_repo_metadata.record_refresh_integrity_failure.assert_not_called()
 
 

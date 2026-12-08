@@ -205,7 +205,7 @@ def _resolve_evaluator_code_or_raise(body: "XRaySearchRequest") -> str:
         error_data = _json.loads(err_resp["content"][0]["text"])
         error_code = error_data.get("error", "pattern_resolution_failed")
         raise HTTPException(
-            status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+            status_code=422,
             detail={
                 "error_code": error_code,
                 "detail": error_data.get("message", error_code),
@@ -296,7 +296,7 @@ def xray_search(
     # ------------------------------------------------------------------
     if body.search_target not in ("content", "filename"):
         raise HTTPException(
-            status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+            status_code=422,
             detail={
                 "error_code": "invalid_search_target",
                 "detail": (
@@ -308,7 +308,7 @@ def xray_search(
 
     if body.max_files is not None and body.max_files < 1:
         raise HTTPException(
-            status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+            status_code=422,
             detail={
                 "error_code": "max_files_out_of_range",
                 "detail": "max_files must be >= 1",
@@ -322,7 +322,7 @@ def xray_search(
     )
     if not (_TIMEOUT_MIN <= effective_timeout <= _TIMEOUT_MAX):
         raise HTTPException(
-            status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+            status_code=422,
             detail={
                 "error_code": "timeout_out_of_range",
                 "detail": (
@@ -356,7 +356,7 @@ def xray_search(
     validation = validate_rust_evaluator(evaluator_code)
     if not validation.ok:
         raise HTTPException(
-            status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+            status_code=422,
             detail={
                 "error_code": "xray_evaluator_validation_failed",
                 "detail": validation.reason,
@@ -474,15 +474,15 @@ _BATCH_ERROR_HTTP_STATUS = {
     "auth_required": status.HTTP_403_FORBIDDEN,
     "access_denied": status.HTTP_403_FORBIDDEN,
     "access_control_unavailable": status.HTTP_500_INTERNAL_SERVER_ERROR,
-    "alias_required": status.HTTP_422_UNPROCESSABLE_ENTITY,
-    "scans_required": status.HTTP_422_UNPROCESSABLE_ENTITY,
-    "too_many_repositories": status.HTTP_422_UNPROCESSABLE_ENTITY,
-    "too_many_scans": status.HTTP_422_UNPROCESSABLE_ENTITY,
-    "timeout_out_of_range": status.HTTP_422_UNPROCESSABLE_ENTITY,
-    "await_seconds_out_of_range": status.HTTP_422_UNPROCESSABLE_ENTITY,
-    "driver_regex_required": status.HTTP_422_UNPROCESSABLE_ENTITY,
-    "mutually_exclusive_params": status.HTTP_422_UNPROCESSABLE_ENTITY,
-    "xray_evaluator_validation_failed": status.HTTP_422_UNPROCESSABLE_ENTITY,
+    "alias_required": 422,
+    "scans_required": 422,
+    "too_many_repositories": 422,
+    "too_many_scans": 422,
+    "timeout_out_of_range": 422,
+    "await_seconds_out_of_range": 422,
+    "driver_regex_required": 422,
+    "mutually_exclusive_params": 422,
+    "xray_evaluator_validation_failed": 422,
     "no_repositories_resolved": status.HTTP_404_NOT_FOUND,
 }
 

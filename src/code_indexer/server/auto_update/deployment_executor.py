@@ -4254,6 +4254,16 @@ class DeploymentExecutor:
             )
             return ""
 
+    def _checkout_version(self) -> str:
+        """The checkout's __version__, read from disk (never the cached import)."""
+        init_py = self.repo_path / "src" / "code_indexer" / "__init__.py"
+        m = re.search(
+            r'^__version__\s*=\s*["\']([^"\']+)["\']', init_py.read_text(), re.MULTILINE
+        )
+        if m is None:
+            raise ValueError("no __version__ line found")
+        return m.group(1)
+
     def _write_status_file(self, status: str, details: str = "") -> None:
         """Write deployment status to AUTO_UPDATE_STATUS_FILE.
 
@@ -4264,19 +4274,9 @@ class DeploymentExecutor:
         try:
             # Read version from disk so it reflects the newly-deployed code after
             # git pull, rather than the stale cached import in sys.modules.
-            import re as _re
-
             version = "unknown"
-            init_py = self.repo_path / "src" / "code_indexer" / "__init__.py"
             try:
-                text = init_py.read_text()
-                m = _re.search(
-                    r'^__version__\s*=\s*["\']([^"\']+)["\']', text, _re.MULTILINE
-                )
-                if m:
-                    version = m.group(1)
-                else:
-                    raise ValueError("no __version__ line found")
+                version = self._checkout_version()
             except Exception as exc:
                 logger.warning(
                     "_write_status_file: swallowed %s: %s",
@@ -4590,11 +4590,39 @@ class DeploymentExecutor:
             )
             return True  # Bug #1254: non-fatal, swap is best-effort
 
+    def _updater_lacks_release(self) -> bool:
+        try:
+            release = self._checkout_version()
+        except (OSError, ValueError) as e:
+            logger.warning(
+                "Cannot read the checkout version (%s); not checking the "
+                "auto-updater interpreter's installed release",
+                e,
+                extra={"correlation_id": get_correlation_id()},
+            )
+            return False
+        code = "import importlib.metadata as m; print(m.version('code-indexer'))"
+        try:
+            probe = python_runtime.run_as_user(self._release_updater_user)(
+                [self._release_updater_python, "-c", code],
+                python_runtime.PROBE_TIMEOUT_SECONDS,
+            )
+        except (OSError, subprocess.TimeoutExpired) as e:
+            logger.warning(
+                "Could not read the auto-updater interpreter's installed release: %s",
+                e,
+                extra={"correlation_id": get_correlation_id()},
+            )
+            return True
+        installed = probe.stdout.strip() if probe.returncode == 0 else None
+        return installed != release
+
     def execute(self) -> bool:
         """Execute complete deployment: git pull + pip install.
 
-        Self-restart mechanism: Detects when auto-updater's own code changes
-        and restarts the service to load new code (bootstrap problem solution).
+        Self-restart mechanism: Detects when auto-updater's own code changes,
+        or its unit's interpreter lacks the checkout's release, and restarts
+        the service to load new code (bootstrap problem solution).
 
         Returns:
             True if all steps successful, False otherwise
@@ -4650,11 +4678,27 @@ class DeploymentExecutor:
             )
             return False
 
-        # Step 1.1: Check if auto_update code itself changed
+        # Step 1.1: Check if auto_update code itself changed, or the updater
+        # unit's interpreter was never installed with this release (#2373).
         hash_after = self._calculate_auto_update_hash()
-        if hash_before and hash_after and hash_before != hash_after:
+        code_changed = bool(hash_before and hash_after and hash_before != hash_after)
+        # ^ why restart, not in-process: a fresh install's .pth paths load only at interpreter start
+        # ^ why exact path, not realpath; a venv python symlinks to its base interpreter, so realpath equates distinct venvs
+        # ^ why skip for a shared interpreter; step 2 pip_install installs the release into it; test:test_stale_updater_sharing_the_server_interpreter_takes_the_normal_path
+        # ^ why the gate's units, not _get_server_python(); its uncached fallback re-reads systemd; test:test_execute_continues_when_ensure_codex_fails
+        server_unit = self._release_server_unit
+        updater_stale = (
+            not code_changed
+            and server_unit is not None
+            and self._release_updater_python != server_unit.executable
+            and self._updater_lacks_release()
+        )
+        if code_changed or updater_stale:
             logger.info(
-                "Auto-updater code changed, initiating self-restart",
+                "Auto-updater code changed, initiating self-restart"
+                if code_changed
+                else "Auto-updater interpreter lacks this release, installing it "
+                "and initiating self-restart",
                 extra={"correlation_id": get_correlation_id()},
             )
             # Bug #884: Smoke-test the new auto-updater code before self-restarting.
@@ -4673,6 +4717,19 @@ class DeploymentExecutor:
                 )
                 self._write_status_file(
                     "failed", "release install before self-restart failed"
+                )
+                return False
+            # ^ invariant no restart unless the install took; else every tick restarts; test:test_install_leaving_the_updater_stale_never_restarts
+            if updater_stale and self._updater_lacks_release():
+                logger.error(
+                    format_error_log(
+                        "DEPLOY-GENERAL-236",
+                        "The auto-updater interpreter still does not report the "
+                        "checkout's release after installing it; aborting self-restart.",
+                    )
+                )
+                self._write_status_file(
+                    "failed", "auto-updater interpreter still lacks the release"
                 )
                 return False
             try:

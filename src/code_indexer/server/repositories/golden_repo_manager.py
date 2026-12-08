@@ -160,6 +160,14 @@ def _collection_has_real_chunk_data(coll_dir: Path) -> bool:
 #: provable termination guarantee for the collision-retry loop.
 _MAX_VERSION_ID_COLLISION_RETRIES = 100
 
+# ^ coupled remove_golden_repo quarantine names "<alias>.corrupt-<ts>"; reconcile_registry_from_filesystem never backfills them
+_REMOVAL_QUARANTINE_MARKER = ".corrupt-"
+_REMOVAL_QUARANTINE_TS_FORMAT = "%Y%m%dT%H%M%S%f"
+# ^ coupled _REMOVAL_QUARANTINE_TS_FORMAT = 8 digits T 12 digits
+_REMOVAL_QUARANTINE_NAME = re.compile(
+    rf".+{re.escape(_REMOVAL_QUARANTINE_MARKER)}\d{{8}}T\d{{12}}"
+)
+
 
 def _temporal_vectors_exist_for_repo(
     index_dir: Path,
@@ -1767,9 +1775,9 @@ class GoldenRepoManager:
         undo the removal.
 
         Returns counts: scanned / indexed / backfilled / skipped_registered /
-        skipped_in_flight / skipped_removed / pruned_orphan_rows / orphan_rows_skipped_global /
-        orphan_rows_skipped_activated / errors, plus the activation repair's
-        counts (``ActivationRepairResult.counts``).
+        skipped_in_flight / skipped_removed / skipped_quarantined / pruned_orphan_rows /
+        orphan_rows_skipped_global / orphan_rows_skipped_activated / errors, plus the
+        activation repair's counts (``ActivationRepairResult.counts``).
         """
         from code_indexer.server.routers.repository_health import detect_semantic_index
         from code_indexer.utils.index_store import index_root
@@ -1784,6 +1792,7 @@ class GoldenRepoManager:
             "orphan_rows_skipped_activated": 0,
             "skipped_in_flight": 0,
             "skipped_removed": 0,
+            "skipped_quarantined": 0,
             "errors": 0,
         }
         root = Path(self.golden_repos_dir)
@@ -1799,6 +1808,9 @@ class GoldenRepoManager:
                 continue
             present_dirs.add(entry.name)
             counts["scanned"] += 1
+            if _REMOVAL_QUARANTINE_NAME.fullmatch(entry.name):
+                counts["skipped_quarantined"] += 1
+                continue
             if not detect_semantic_index(index_root(entry) / "index"):
                 continue
             counts["indexed"] += 1
@@ -2758,8 +2770,8 @@ class GoldenRepoManager:
                     and os.path.exists(actual_path)
                 ):
                     quarantine_path = (
-                        f"{actual_path}.corrupt-"
-                        f"{datetime.now(timezone.utc).strftime('%Y%m%dT%H%M%S%f')}"
+                        f"{actual_path}{_REMOVAL_QUARANTINE_MARKER}"
+                        f"{datetime.now(timezone.utc).strftime(_REMOVAL_QUARANTINE_TS_FORMAT)}"
                     )
                     try:
                         os.rename(actual_path, quarantine_path)

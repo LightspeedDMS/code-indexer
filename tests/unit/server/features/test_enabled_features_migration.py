@@ -5,7 +5,7 @@ import logging
 import os
 from pathlib import Path
 from types import SimpleNamespace
-from typing import Dict, Iterator, List
+from typing import Any, Dict, Iterator, List, Optional
 
 import anyio
 import pytest
@@ -231,6 +231,55 @@ def test_startup_republishes_a_config_loaded_before_the_migration(
     record_installed_features_at_startup(service, discover=_samples_only)
 
     assert service.get_config().enabled_features == sorted(SAMPLE)
+
+
+def _start_worker(service: ConfigService, db_path: str) -> None:
+    record_installed_features_at_startup(service, discover=_samples_only)
+    service.initialize_runtime_db(db_path)
+
+
+class _PeerWritesAfterFirstRead(ServerConfigManager):
+    def __init__(self, server: Path, db_path: str) -> None:
+        super().__init__(str(server))
+        self._server = server
+        self._db_path = db_path
+        self._armed = False
+
+    def arm(self) -> None:
+        self._armed = True
+
+    def read_config_file(self) -> Optional[Dict[str, Any]]:
+        raw = super().read_config_file()
+        if self._armed:
+            self._armed = False
+            _start_worker(ConfigService(str(self._server)), self._db_path)
+        return raw
+
+
+@pytest.mark.parametrize("peer_writes", ["before_first_read", "while_waiting_for_lock"])
+def test_worker_losing_the_migration_never_strips_its_stale_config_back(
+    tmp_path: Path, installed_sample_features: Dict[str, str], peer_writes: str
+) -> None:
+    from code_indexer.server.storage.database_manager import DatabaseSchema
+
+    server = _server(tmp_path, UPGRADED_CONFIG)
+    db_path = str(server / "data" / "cidx_server.db")
+    DatabaseSchema(db_path).initialize_database()
+    manager = _PeerWritesAfterFirstRead(server, db_path)
+    loser = ConfigService(str(server), config_manager=manager)
+    # ^ invariant a config read before the migration (the MemoryGovernor sampler does it) holds []
+    assert loser.get_config().enabled_features == []
+    if peer_writes == "before_first_read":
+        _start_worker(ConfigService(str(server)), db_path)
+    else:
+        manager.arm()
+
+    record_installed_features_at_startup(loser, discover=_never_discover)
+    loser.initialize_runtime_db(db_path)
+
+    assert loser.get_config().enabled_features == sorted(SAMPLE)
+    on_disk = json.loads((server / "config.json").read_text(encoding="utf-8"))
+    assert on_disk["enabled_features"] == sorted(SAMPLE)
 
 
 def _bearer(client: TestClient) -> Dict[str, str]:

@@ -98,6 +98,20 @@ class TestRegistryReconcileFromFilesystem:
         assert counts["errors"] == 2
         assert counts["backfilled"] == 0
 
+    def test_does_not_backfill_quarantined_removal_remains(self, tmp_path):
+        m, gr = _manager(tmp_path, registered_aliases=[])
+        _mk_indexed_repo(gr, "repoA.corrupt-20000101T000000000000")
+        _mk_indexed_repo(gr, "repoB")
+        _mk_indexed_repo(gr, "repoC.corrupt-notes")
+
+        counts = m.reconcile_registry_from_filesystem()
+
+        assert sorted(
+            c.kwargs["alias"] for c in m._sqlite_backend.add_repo.call_args_list
+        ) == ["repoB", "repoC.corrupt-notes"]
+        assert counts["skipped_quarantined"] == 1
+        assert counts["backfilled"] == 2
+
 
 def _manager_rows(tmp_path, rows):
     """Like _manager but list_golden_repos returns full rows (with clone_path),

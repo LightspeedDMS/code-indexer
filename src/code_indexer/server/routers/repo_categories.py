@@ -153,7 +153,7 @@ def create_category(
     except ValueError as e:
         # Invalid regex pattern
         raise HTTPException(
-            status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+            status_code=422,
             detail=str(e),
         )
     except sqlite3.IntegrityError:
@@ -211,7 +211,7 @@ def update_category(
                 detail=str(e),
             )
         raise HTTPException(
-            status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+            status_code=422,
             detail=str(e),
         )
     except sqlite3.IntegrityError:

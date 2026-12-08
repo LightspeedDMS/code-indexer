@@ -1133,12 +1133,12 @@ def register_repos_v2_routes(
         # Validate query parameters
         if page < 1:
             raise HTTPException(
-                status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+                status_code=422,
                 detail="Page must be >= 1",
             )
         if limit < 1 or limit > 500:
             raise HTTPException(
-                status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+                status_code=422,
                 detail="Limit must be between 1 and 500",
             )
 

@@ -22,11 +22,11 @@ uses the running server's backend selections, state paths, and mount information
 | unclassified | 0 |
 | repo-read | 0 |
 | repo-write | 0 |
-| cidx-state-in-repo | 988 |
+| cidx-state-in-repo | 989 |
 | migrated | 517 |
 | refused | 8 |
 | local-only | 522 |
-| cidx-state | 973 |
+| cidx-state | 974 |
 | not-repo | 524 |
 
 ## Modules with open rows
@@ -67,7 +67,7 @@ uses the running server's backend selections, state paths, and mount information
 | `global_repos/control_plane_metadata.py` | 0 | 0 | 0 | 14 |
 | `global_repos/frontmatter_verifier.py` | 0 | 0 | 0 | 2 |
 | `global_repos/local_source_manifest.py` | 0 | 0 | 0 | 4 |
-| `global_repos/refresh_integrity_gate.py` | 0 | 0 | 0 | 14 |
+| `global_repos/refresh_integrity_gate.py` | 0 | 0 | 0 | 15 |
 | `global_repos/refresh_scheduler.py` | 0 | 0 | 0 | 12 |
 | `global_repos/regex_search.py` | 0 | 0 | 0 | 1 |
 | `global_repos/snapshot_reader_lease.py` | 0 | 0 | 0 | 2 |

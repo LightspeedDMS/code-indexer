@@ -157,7 +157,7 @@ def create_memory(
         return MemoryWriteResponse(**result)
     except MemorySchemaValidationError as exc:
         raise HTTPException(
-            status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+            status_code=422,
             detail=str(exc),
         )
     except RateLimitError as exc:
@@ -247,7 +247,7 @@ def edit_memory(
         )
     except MemorySchemaValidationError as exc:
         raise HTTPException(
-            status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+            status_code=422,
             detail=str(exc),
         )
     except RateLimitError as exc:
