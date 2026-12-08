@@ -33,7 +33,7 @@ from typing import Any, Callable, List, Mapping, Optional, Set, Tuple
 
 from code_indexer.global_repos.alias_manager import (
     AliasPointerUnusable,
-    read_alias_from_disk,
+    AliasManager,
     read_alias_pointer_strict,
 )
 
@@ -41,6 +41,7 @@ from ...storage.shared.snapshot_paths import is_versioned_snapshot
 from ..cidx_meta_backup.paths import get_cidx_meta_path
 from ..constants import CIDX_META_REPO_GLOBAL, is_internal_meta_repo
 from .visibility import names_activation
+from code_indexer.utils.index_store import index_root
 
 logger = logging.getLogger(__name__)
 
@@ -73,7 +74,8 @@ def state_golden_repos_dir(state: Any) -> Optional[str]:
 
 
 def _alias_target(golden_repos_dir: str, alias: str) -> Optional[str]:
-    return read_alias_from_disk(Path(golden_repos_dir) / "aliases", alias)
+    manager = AliasManager.existing(Path(golden_repos_dir) / "aliases")
+    return manager.read_alias(alias) if manager is not None else None
 
 
 def _warn_unusable_pointer(exc: AliasPointerUnusable) -> None:
@@ -255,7 +257,7 @@ def composite_component_paths(path: str) -> Optional[List[str]]:
     proxy configuration on disk), ``[]`` when it is not one, None when that
     configuration cannot be read or names a component that is not a plain
     directory name (then answered as the catalog)."""
-    config = Path(path) / ".code-indexer" / "config.json"
+    config = index_root(path) / "config.json"
     try:
         with open(config, "rb") as handle:
             raw = handle.read(_MAX_PROXY_CONFIG_BYTES + 1)

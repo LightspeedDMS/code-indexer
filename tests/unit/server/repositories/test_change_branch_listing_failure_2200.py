@@ -274,3 +274,30 @@ class TestDiscardFallsBackToDurableCleanup:
         manager._cb_discard_unpublished_snapshot("my-repo", str(snapshot))
 
         assert scheduler.cleanup_manager.scheduled == [str(snapshot)]
+
+
+def test_mountless_branch_cleanup_uses_the_base_clone_through_git(
+    manager: GoldenRepoManager, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from code_indexer.server.startup import content_backend_wiring
+
+    base = manager.golden_repos["my-repo"].clone_path
+    snapshot = str(_snapshot_dir(manager, "my-repo", "v_1700000000"))
+    backend = MagicMock()
+    backend.ls_files.return_value = [
+        "a.py",
+        r'"caf\303\251.py"',
+        r'"two\nlines.py"',
+    ]
+    monkeypatch.setattr(manager, "repositories_are_delegated", lambda: True)
+    monkeypatch.setattr(manager, "delegated_git_backend", lambda _: backend)
+    monkeypatch.setattr(
+        content_backend_wiring, "_golden_repo_clone_path", lambda alias: base
+    )
+
+    assert manager._cb_branch_files(snapshot, "FTS") == {
+        "a.py",
+        "café.py",
+        "two\nlines.py",
+    }
+    backend.ls_files.assert_called_once_with(base)

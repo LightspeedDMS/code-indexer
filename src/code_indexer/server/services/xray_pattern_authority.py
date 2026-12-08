@@ -76,11 +76,8 @@ def may_replace_pattern(scope: str, *, admin_role: bool) -> bool:
 _UNJUDGEABLE = ""
 
 
-def _pattern_scope(root: str, target: Path) -> Optional[str]:
-    """The pattern scope *target* lies in under the catalog *root* (real
-    path), ``_UNJUDGEABLE`` for an unnormalisable path under the pattern
-    directory, or None when it is no pattern file."""
-    relative = Path(os.path.relpath(str(target), root)).as_posix()
+def _pattern_scope(relative: str) -> Optional[str]:
+    """The scope of a catalog-relative path, if it names a pattern."""
     parts = normalize_meta_path(relative)
     if parts is None:
         under = relative.split("/", 1)[0] == XRAY_PATTERNS_DIR
@@ -108,11 +105,22 @@ def refuse_catalog_pattern_write(
             ``SHARED_PATTERN_REFUSAL`` for a shared pattern replaced without
             the admin role.
     """
+    root = os.path.realpath(catalog_root)
+    refuse_relative_pattern_write(
+        (Path(os.path.relpath(target, root)).as_posix() for target in targets),
+        replacing=replacing,
+        writer=writer,
+    )
+
+
+def refuse_relative_pattern_write(
+    targets: Iterable[str], *, replacing: bool, writer: Optional[PatternWriter]
+) -> None:
+    """Apply the pattern policy to catalog-relative paths."""
     from .cidx_meta_access.file_doors import CATALOG_WRITE_REFUSAL
 
-    root = os.path.realpath(catalog_root)
     for target in targets:
-        scope = _pattern_scope(root, target)
+        scope = _pattern_scope(target)
         if scope is None:
             continue
         if (

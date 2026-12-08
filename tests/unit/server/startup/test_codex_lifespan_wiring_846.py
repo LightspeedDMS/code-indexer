@@ -24,9 +24,7 @@ LIFESPAN_PATH = (
 
 def _split_at_yield(source: str):
     """Split lifespan source into startup (before yield) and shutdown (after yield) halves."""
-    # The asynccontextmanager uses a bare `yield` to separate startup from shutdown.
-    # We split on the first occurrence of "\n        yield" (indented inside make_lifespan).
-    marker = "\n        yield"
+    marker = "yield  # Server is now running"
     idx = source.find(marker)
     assert idx != -1, "Could not find 'yield' marker in lifespan.py"
     return source[:idx], source[idx + len(marker) :]

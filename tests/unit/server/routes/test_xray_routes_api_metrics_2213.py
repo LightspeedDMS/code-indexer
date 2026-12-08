@@ -35,7 +35,7 @@ def _admin_bypass() -> MagicMock:
 @pytest.fixture(autouse=True)
 def _batch_access_bypass():
     with patch(
-        "code_indexer.server.mcp.handlers.xray_batch._get_access_filtering_service",
+        "cidx_xray.server.mcp.xray_batch._get_access_filtering_service",
         return_value=_admin_bypass(),
     ):
         yield
@@ -43,10 +43,10 @@ def _batch_access_bypass():
 
 @pytest.fixture
 def xray_client() -> Generator[TestClient, None, None]:
-    from code_indexer.server.routes.xray_routes import router as xray_router
+    from tests.unit.server._xray_feature import mount_xray_routes
 
     test_app = FastAPI()
-    test_app.include_router(xray_router)
+    mount_xray_routes(test_app)
     test_app.state.access_filtering_service = _admin_bypass()
     test_app.dependency_overrides[get_current_user] = lambda: NORMAL_USER
     yield TestClient(test_app, raise_server_exceptions=True)

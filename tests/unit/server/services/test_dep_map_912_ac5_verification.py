@@ -27,7 +27,7 @@ import subprocess
 from pathlib import Path
 from typing import Dict, Tuple
 
-from code_indexer.server.services.dep_map_repair_bidirectional import (
+from cidx_depmap.server.dep_map_repair_bidirectional import (
     CitationLine,
     EdgeAuditVerdict,
     run_verification_gate,
@@ -161,6 +161,15 @@ def test_no_resolvable_source_paths_downgrades():
     resolver = _make_resolver({})
     v = _confirmed_verdict()
     result = run_verification_gate(v, "src", "tgt", domains, resolver, rg_timeout=5)
+    assert result.verdict == "INCONCLUSIVE"
+    assert result.action == "claude_cited_but_unverifiable"
+
+
+def test_no_resolver_downgrades_the_confirmed_verdict():
+    domains = _make_domains("src", [_SRC_ALIAS], "tgt", [_TGT_ALIAS])
+
+    result = run_verification_gate(_confirmed_verdict(), "src", "tgt", domains, None)
+
     assert result.verdict == "INCONCLUSIVE"
     assert result.action == "claude_cited_but_unverifiable"
 

@@ -27,6 +27,8 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Callable, Dict, Optional, Protocol, TypeVar, runtime_checkable
 
+from cidx_sdk.catalog_lock import MEMORY_LOCK_OWNER_PREFIX as MEMORY_LOCK_OWNER_PREFIX
+
 from code_indexer.server.services.memory_file_lock_manager import (
     MemoryFileLockManager,
     _validate_memory_id,
@@ -49,7 +51,6 @@ logger = logging.getLogger(__name__)
 
 _COARSE_ALIAS = "cidx-meta"
 #: Every memory writer's catalog-lock owner name starts with this.
-MEMORY_LOCK_OWNER_PREFIX = "memory_store@"
 
 
 # ---------------------------------------------------------------------------

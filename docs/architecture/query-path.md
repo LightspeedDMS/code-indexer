@@ -147,8 +147,9 @@ shows the serving process's count.
 Every server query embedding goes through `coalesced_query_embedding(provider, text, ...)`
 (`server/services/governed_call.py`). Its callers are `FilesystemVectorStore.search()`,
 `server/services/search_service.py`, `services/temporal/temporal_search_service.py`,
-`services/temporal/temporal_fusion_dispatch.py` and `server/mcp/handlers/search/memory_retrieval.py`. All pass
-`embedding_purpose="query"`. Cohere maps it to `input_type="search_query"`. For standard VoyageAI models no
+`services/temporal/temporal_fusion_dispatch.py`, `server/mcp/handlers/search/query_vector.py` (the per-request vector
+shared with the memory feature's section) and `server/services/cidx_meta_access/catalog_search.py`. All use
+`embedding_purpose="query"` (the default). Cohere maps it to `input_type="search_query"`. For standard VoyageAI models no
 `input_type` is sent; for `voyage-context-4` a query-purpose batch is sent to the contextualized embeddings endpoint
 with `input_type="query"` (`_CONTEXTUAL_QUERY_MODELS`, `services/voyage_ai.py`).
 

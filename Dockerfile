@@ -1,6 +1,6 @@
 # syntax=docker/dockerfile:1
 #
-# cidx (code-indexer) multi-user server image for EKS (cluster / multi-pod mode).
+# cidx (code-indexer) multi-user server image for Kubernetes (cluster / multi-pod mode).
 #
 # Builds the CUSTOM hnswlib (with check_integrity(), Story #54) from the VENDORED
 # third_party/hnswlib source, then installs the code_indexer package, and runs the
@@ -29,12 +29,15 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
 
 WORKDIR /build
 
-# Install cidx. v11.30 declares the custom hnswlib fork + psycopg as direct deps
-# in pyproject (git+https hnswlib, psycopg[binary]/psycopg-pool), so a plain
-# `pip install .` pulls everything (git + gcc/g++ present above for the git dep).
+# Install cidx. v12.103.0 declares modular local packages under packages/
+# (cidx-sdk, backends, features) as path dependencies in pyproject.toml, so
+# the packages/ directory must be present before `pip install .`.
 COPY pyproject.toml README.md ./
 COPY src ./src
+COPY packages ./packages
 RUN pip install ".[cluster,cohere]"
+
+# ^ invariant deployments needing optional delegate plugins => install them in their own derived image layer
 
 # ---- Runtime stage ----
 FROM python:3.11-slim-bookworm

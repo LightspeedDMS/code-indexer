@@ -103,14 +103,14 @@ def test_a_stalled_remote_fails_the_sync_instead_of_hanging(
 def _record_runs(
     monkeypatch: pytest.MonkeyPatch, module: Any
 ) -> List[Tuple[List[str], str]]:
-    real = module.run_with_cancel
+    real = module.run_git_command
     calls: List[Tuple[List[str], str]] = []
 
-    def _recording(argv: List[str], cancel_check: Any, **kwargs: Any) -> Any:
+    def _recording(argv: List[str], **kwargs: Any) -> Any:
         calls.append((list(argv), str(kwargs["env"].get("GIT_SSH_COMMAND", ""))))
-        return real(argv, cancel_check, **kwargs)
+        return real(argv, **kwargs)
 
-    monkeypatch.setattr(module, "run_with_cancel", _recording)
+    monkeypatch.setattr(module, "run_git_command", _recording)
     return calls
 
 

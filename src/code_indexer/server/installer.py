@@ -19,6 +19,7 @@ import urllib.request
 from pathlib import Path
 from typing import Tuple, Optional
 
+from .startup.enabled_features_migration import ENABLED_FEATURES_KEY
 from .utils.config_manager import ServerConfigManager
 from .utils.jwt_secret_manager import JWTSecretManager
 from .utils.ripgrep_installer import RipgrepInstaller
@@ -120,8 +121,10 @@ class ServerInstaller:
         # Validate configuration
         self.config_manager.validate_config(config)
 
-        # Save configuration
-        self.config_manager.save_config(config)
+        # Save configuration without enabled_features (not []): with the key absent
+        # the first server start records every installed feature add-on, as for
+        # scripts/install-cidx-server.sh (startup/enabled_features_migration.py).
+        self.config_manager.save_config(config, omit=(ENABLED_FEATURES_KEY,))
 
         return self.config_manager.config_file_path
 
@@ -301,7 +304,13 @@ WantedBy=multi-user.target
                 }
             else:
                 return {"installed": True, "configured": False}
-        except Exception:
+        except Exception as exc:
+            logger.warning(
+                "get_installation_info: swallowed %s: %s",
+                type(exc).__name__,
+                exc,
+                exc_info=True,
+            )
             return {"installed": True, "configured": False, "error": "Invalid config"}
 
     def uninstall(self) -> bool:
@@ -848,7 +857,11 @@ WantedBy=multi-user.target
                 timeout=10,
             )
             return result.returncode == 0
-        except (FileNotFoundError, subprocess.TimeoutExpired):
+        except (OSError, subprocess.TimeoutExpired):
+            # OSError beyond FileNotFoundError: a `cs` that cannot run (an
+            # empty or truncated binary from an interrupted download fails
+            # with ENOEXEC, a non-executable one with EACCES) is not an
+            # installed Coursier; install_coursier then replaces it.
             return False
 
     def install_coursier(self) -> bool:

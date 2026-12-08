@@ -14,7 +14,9 @@ from __future__ import annotations
 
 import importlib
 import pkgutil
+from functools import partial
 from pathlib import Path
+from types import SimpleNamespace
 from typing import Any, Dict, Iterator, Set, Tuple
 from unittest.mock import patch
 
@@ -23,7 +25,13 @@ from fastapi import APIRouter, FastAPI
 from fastapi.routing import APIRoute
 from fastapi.testclient import TestClient
 
+from code_indexer.global_repos.write_lock_manager import WriteLockManager
 from code_indexer.server.auth.dependencies import get_current_user
+from code_indexer.server.mcp.handlers._write_mode_marker import (
+    WRITE_MODE_OWNER,
+    renew_write_mode_lease,
+    write_marker,
+)
 from code_indexer.server.services import file_crud_service as crud_module
 from code_indexer.server.services.file_crud_service import file_crud_service
 from tests.shared.cidx_meta_visibility_fixture import ALPHA, CANARY, MEMORY_CANARY
@@ -50,8 +58,14 @@ def env(tmp_path: Path) -> CatalogFileDoorEnv:
 @pytest.fixture
 def client(env: CatalogFileDoorEnv) -> Iterator[TestClient]:
     from code_indexer.server.routers.files import router
-    from tests.shared.real_write_mode import real_write_mode
 
+    locks = WriteLockManager(env.golden_root)
+    alias = CATALOG_ALIAS.removesuffix("-global")
+    token = "catalog-test-lease"
+    if not locks.is_held_by(alias, WRITE_MODE_OWNER, token):
+        assert locks.acquire(alias, WRITE_MODE_OWNER, owner_token=token)
+        write_marker(env.golden_root, alias, str(env.fx.root), token)
+    scheduler = SimpleNamespace(write_lock_manager=locks)
     app = FastAPI()
     for name, value in vars(env.state).items():
         setattr(app.state, name, value)
@@ -69,12 +83,10 @@ def client(env: CatalogFileDoorEnv) -> Iterator[TestClient]:
             patch.object(
                 crud_module, "_get_activated_repo_manager", lambda: env.activations
             ),
-            real_write_mode(
+            patch.object(
                 file_crud_service,
-                env.golden_root,
-                "cidx-meta",
-                env.fx.root,
-                env.golden_root.parent / "write-mode-locks",
+                "_write_mode_lease_renewer",
+                partial(renew_write_mode_lease, scheduler),
             ),
             TestClient(app, raise_server_exceptions=False) as test_client,
         ):
@@ -231,6 +243,7 @@ def _mutating_routes_taking_a_path() -> Set[Route]:
         params |= {p.name for p in route.dependant.query_params}
         if not (params | _body_fields(route)) & PATH_FIELDS:
             continue
+        assert route.methods is not None
         for method in route.methods & {"POST", "PUT", "PATCH", "DELETE"}:
             found.add((method, route.path))
     return found

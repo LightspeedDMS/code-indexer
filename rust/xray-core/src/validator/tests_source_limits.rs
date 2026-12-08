@@ -82,7 +82,7 @@ fn bracket_depth_counts_unbalanced_source_before_parsing() {
     );
 }
 
-const PYTHON_MIRROR: &str = include_str!("../../../../src/code_indexer/xray/rust_source_limits.py");
+const PYTHON_MIRROR: &str = include_str!("../../../../packages/features/cidx-xray/src/cidx_xray/rust_source_limits.py");
 
 fn python_int_constant(name: &str) -> usize {
     let assignment = format!("{name} = ");

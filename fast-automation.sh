@@ -171,10 +171,6 @@ if [[ ! -f "pyproject.toml" ]]; then
     exit 1
 fi
 
-# Usage: ./fast-automation.sh [--chunks N] [--paths PATH]... [--dry-run]
-#   --chunks N   parallel pytest chunks, balanced by the previous run's durations (default 8)
-#   --paths P    restrict the run to P (repeatable; default tests/unit/)
-#   --dry-run    print the chunk plan and exit without running anything
 CHUNKS=8
 DRY_RUN=0
 LANE_PATHS=()
@@ -201,7 +197,12 @@ while [[ $# -gt 0 ]]; do
             shift
             ;;
         --help|-h)
-            sed -n '/^# Usage: .\/fast-automation.sh/,/^# *--dry-run/p' "$0" | sed 's/^# \{0,1\}//'
+            cat <<'USAGE'
+Usage: ./fast-automation.sh [--chunks N] [--paths PATH]... [--dry-run]
+  --chunks N   parallel pytest chunks, balanced by the previous run's durations (default 8)
+  --paths P    restrict the run to P (repeatable; default tests/unit/ and packages/features/cidx-xray/tests/)
+  --dry-run    print the chunk plan and exit without running anything
+USAGE
             exit 0
             ;;
         *)
@@ -210,7 +211,8 @@ while [[ $# -gt 0 ]]; do
             ;;
     esac
 done
-[[ ${#LANE_PATHS[@]} -gt 0 ]] || LANE_PATHS=(tests/unit/)
+# ^ why explicit LANE_PATHS, not pytest testpaths; include packages/features/cidx-xray/tests/
+[[ ${#LANE_PATHS[@]} -gt 0 ]] || LANE_PATHS=(tests/unit/ packages/features/cidx-xray/tests/)
 
 PROJECT_DIR=$(pwd)
 LANE_TOOL="$PROJECT_DIR/scripts/unit_lane_chunks.py"
@@ -227,10 +229,9 @@ if [[ $DRY_RUN -eq 1 ]]; then
     exit $?
 fi
 
-# ^ see scripts/unit_lane_common.sh; one lane at a time, per-chunk HOME isolation, real-home guard
 # shellcheck source=scripts/unit_lane_common.sh
 source "$PROJECT_DIR/scripts/unit_lane_common.sh"
-unset CIDX_REAL_HOME_GUARD_DIR  # a developer-shell export must not redirect it
+unset CIDX_REAL_HOME_GUARD_DIR
 unit_lane_start fast
 
 # Check Python version (GitHub Actions tests multiple versions, we'll use current)
@@ -315,7 +316,6 @@ echo "⏱️  Duration report: $DURATION_FILE"
 # --deselect audit (GitHub issue #1685): every --deselect below MUST be either
 # a documented live-masked failure with its own tracking issue (listed here),
 # or it should not exist -- a stale/dead deselect is a silent gate weakener.
-# ^ see scripts/unit_lane_ignores.txt; this lane's ignored paths
 unit_lane_spawn "$TELEMETRY_FILE" "${PLAN_ARGS[@]}" \
     --log-prefix fast-automation \
     --timestamp "$TIMESTAMP" \
@@ -349,7 +349,6 @@ cat "$TELEMETRY_FILE"
 unit_lane_guard_verify && REAL_HOME_OK=0 || REAL_HOME_OK=$?
 PYTEST_EXIT_CODE=$(real_home_guard_exit_code "$PYTEST_EXIT_CODE" "$REAL_HOME_OK")
 
-# TELEMETRY: Extract duration data from every chunk log of this run
 CHUNK_LOG_FILES=("$TELEMETRY_DIR"/fast-automation-"${TIMESTAMP}"-chunk*.log)
 grep -hE "^[0-9]+\.[0-9]+s (call|setup|teardown)" "${CHUNK_LOG_FILES[@]}" | sort -rn > "$DURATION_FILE"
 

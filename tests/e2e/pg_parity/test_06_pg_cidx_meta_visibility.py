@@ -71,6 +71,7 @@ def catalog_callers(
             lambda: httpx.Client(
                 base_url=pg_server_url, timeout=CLIENT_TIMEOUT_SECONDS
             ),
+            # ^ invariant lock DSN = the running PostgreSQL server's bootstrap config DSN
             postgres_alias_lock_store(Path(data_dir)),
         )
         callers = (

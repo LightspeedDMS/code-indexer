@@ -97,8 +97,17 @@ def _run_post_clone_scenario(tmp_path):
 
     run_calls: list = []
     popen_calls: list = []
+    record = _capture_run(run_calls)
+
+    def run(command, **kwargs):
+        if command[:2] == ["cidx", "init"]:
+            config = clone_path / ".code-indexer" / "config.json"
+            config.parent.mkdir(exist_ok=True)
+            config.write_text("{}", encoding="utf-8")
+        return record(command, **kwargs)
+
     with (
-        patch("subprocess.run", side_effect=_capture_run(run_calls)),
+        patch("subprocess.run", side_effect=run),
         patch(
             "code_indexer.services.progress_subprocess_runner.run_with_popen_progress",
             side_effect=_capture_popen(popen_calls),
@@ -165,11 +174,14 @@ def test_post_clone_init_subprocess_receives_absolutized_pythonpath(
 
     run_calls, _popen_calls = _run_post_clone_scenario(tmp_path)
 
+    # ^ hazard asserting on a call record or env dict => pytest prints inherited secrets; compare scalars only
     init_calls = _cidx_calls(run_calls, "init")
-    assert len(init_calls) == 1, f"expected one cidx init call, got: {run_calls}"
-    init_env = init_calls[0].get("env")
-    assert init_env is not None, "init subprocess.run must receive a sanitized env"
-    assert init_env["PYTHONPATH"] == expected_abs
+    init_count = len(init_calls)
+    assert init_count == 1, f"expected one cidx init call, got {init_count}"
+    has_env = init_calls[0].get("env") is not None
+    assert has_env, "init subprocess.run must receive a sanitized env"
+    init_pythonpath = init_calls[0]["env"].get("PYTHONPATH")
+    assert init_pythonpath == expected_abs
 
 
 def test_add_indexes_fts_subprocess_receives_absolutized_pythonpath(
@@ -181,12 +193,15 @@ def test_add_indexes_fts_subprocess_receives_absolutized_pythonpath(
     run_calls, _popen_calls = _run_add_indexes_scenario(tmp_path, ("fts",))
 
     # ^ see tests/unit/server/repositories/test_add_index_inprocess_init_2295.py; in-process init
-    assert _cidx_calls(run_calls, "init") == []
+    init_count = len(_cidx_calls(run_calls, "init"))
+    assert init_count == 0
     fts_calls = [c for c in run_calls if "--rebuild-fts-index" in c["command"]]
-    assert len(fts_calls) == 1, f"expected one FTS index call, got: {run_calls}"
-    fts_env = fts_calls[0].get("env")
-    assert fts_env is not None, "FTS subprocess.run must receive a sanitized env"
-    assert fts_env["PYTHONPATH"] == expected_abs
+    fts_count = len(fts_calls)
+    assert fts_count == 1, f"expected one FTS index call, got {fts_count}"
+    has_env = fts_calls[0].get("env") is not None
+    assert has_env, "FTS subprocess.run must receive a sanitized env"
+    fts_pythonpath = fts_calls[0]["env"].get("PYTHONPATH")
+    assert fts_pythonpath == expected_abs
 
 
 @pytest.mark.parametrize("scenario_name", list(_SCENARIOS.keys()))
@@ -199,8 +214,12 @@ def test_semantic_popen_call_receives_absolutized_pythonpath(
 
     _run_calls, popen_calls = _SCENARIOS[scenario_name](tmp_path)
 
-    by_phase = {c["phase_name"]: c["env"] for c in popen_calls}
-    assert "semantic" in by_phase, f"expected a semantic-phase call, got: {popen_calls}"
-    semantic_env = by_phase["semantic"]
-    assert semantic_env is not None, "semantic Popen call must receive a sanitized env"
-    assert semantic_env["PYTHONPATH"] == expected_abs
+    phase_names = [c["phase_name"] for c in popen_calls]
+    assert "semantic" in phase_names, (
+        f"expected a semantic-phase call, got: {phase_names}"
+    )
+    semantic_env = {c["phase_name"]: c["env"] for c in popen_calls}["semantic"]
+    has_env = semantic_env is not None
+    assert has_env, "semantic Popen call must receive a sanitized env"
+    semantic_pythonpath = semantic_env.get("PYTHONPATH")
+    assert semantic_pythonpath == expected_abs

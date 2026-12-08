@@ -86,6 +86,10 @@ def refuse_unevaluable_rest_fulltext(
     )
 
 
+class InvalidFTSQuery(Exception):
+    """The full-text engine rejected the search parameters."""
+
+
 def rest_fulltext_rows(
     index: Any,
     request: "FullTextQuery",
@@ -108,17 +112,20 @@ def rest_fulltext_rows(
     distance = effective_edit_distance(request.fuzzy, request.edit_distance)
 
     def search(text: str, k: int) -> List[Dict[str, Any]]:
-        return list(
-            index.search(
-                query_text=text,
-                case_sensitive=request.case_sensitive,
-                edit_distance=distance,
-                snippet_lines=request.snippet_lines,
-                limit=k,
-                use_regex=request.regex,
-                **filters,
+        try:
+            return list(
+                index.search(
+                    query_text=text,
+                    case_sensitive=request.case_sensitive,
+                    edit_distance=distance,
+                    snippet_lines=request.snippet_lines,
+                    limit=k,
+                    use_regex=request.regex,
+                    **filters,
+                )
             )
-        )
+        except ValueError as exc:
+            raise InvalidFTSQuery(str(exc)) from exc
 
     state = server_app_state()
     access_service = getattr(state, "access_filtering_service", None)

@@ -10,8 +10,9 @@ from __future__ import annotations
 import json
 from typing import Any, Union
 
-import httpx
 from fastapi.testclient import TestClient
+
+from tests.e2e.helpers import ClientResponse
 
 # ---------------------------------------------------------------------------
 # JSON type alias
@@ -67,7 +68,7 @@ def call_mcp_tool(
     tool_name: str,
     arguments: JsonArgs,
     headers: dict,
-) -> httpx.Response:
+) -> ClientResponse:
     """POST a tools/call JSON-RPC request and return the raw Response.
 
     All protocol literals are resolved from module constants so callers
@@ -80,7 +81,7 @@ def call_mcp_tool(
         headers: Authorization header dict (must be a dict).
 
     Returns:
-        The raw httpx.Response object from TestClient.
+        The raw response from TestClient.
 
     Raises:
         ValueError: If any argument fails its type or content validation.
@@ -96,7 +97,7 @@ def call_mcp_tool(
     if not isinstance(headers, dict):
         raise ValueError(f"headers must be a dict, got {type(headers).__name__}")
 
-    return client.post(
+    response: ClientResponse = client.post(
         MCP_ENDPOINT,
         json={
             FIELD_JSONRPC: JSONRPC_VERSION,
@@ -106,6 +107,7 @@ def call_mcp_tool(
         },
         headers=headers,
     )
+    return response
 
 
 # ---------------------------------------------------------------------------

@@ -46,17 +46,20 @@ def test_primary_temporal_indexer_collection_name_uses_active_embedder():
     """
     source = _read_cli_source()
 
-    marker = "temporal_indexer = TemporalIndexer(\n                    config_manager, vector_store, collection_name=_temporal_coll_name"
+    marker = (
+        "temporal_indexer = TemporalIndexer(\n                    config_manager,\n"
+        "                    vector_store,\n"
+        "                    collection_name=_temporal_coll_name,"
+    )
     assert marker in source, (
         "Primary TemporalIndexer construction site not found in cli.py "
         "(expected literal collection_name=_temporal_coll_name call)"
     )
 
     construct_pos = source.find(marker)
-    # The value assigned to _temporal_coll_name must come from
-    # resolve_temporal_collection_name(config.temporal.active_embedder),
-    # looked up in the ~500 chars preceding the construction call.
-    window = source[max(0, construct_pos - 500) : construct_pos]
+    assign_pos = source.rfind("_temporal_coll_name =", 0, construct_pos)
+    assert assign_pos != -1, "no _temporal_coll_name assignment before the call"
+    window = source[assign_pos:construct_pos]
     assert "resolve_temporal_collection_name(" in window, (
         "Story #1290: _temporal_coll_name must be resolved via "
         "resolve_temporal_collection_name(config.temporal.active_embedder), "

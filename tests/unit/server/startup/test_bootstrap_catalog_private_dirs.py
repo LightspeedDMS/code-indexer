@@ -169,3 +169,24 @@ def test_bootstrap_without_private_dirs_creates_nothing(tmp_path: Path) -> None:
     bootstrap_cidx_meta(_registered_catalog(), str(tmp_path))
 
     assert sorted(p.name for p in catalog.iterdir()) == []
+
+
+def test_delegated_memory_store_bootstrap_leaves_the_catalog_to_the_writer(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from tests.unit.server.cidx_meta_seam_fakes import MetaWorld
+
+    world = MetaWorld(tmp_path, monkeypatch)
+    world.delegated()
+
+    with world.forbid_local_io():
+        bundle = build_memory_store_service(
+            golden_repos_dir=world.pod_golden,
+            server_data_dir=tmp_path / "data",
+            refresh_scheduler=MagicMock(),
+            refresh_debouncer=MagicMock(),
+        )
+
+    assert bundle.memories_dir == world.pod_meta / "memories"
+    assert not bundle.memories_dir.exists()
+    assert (tmp_path / "data" / "locks").is_dir()

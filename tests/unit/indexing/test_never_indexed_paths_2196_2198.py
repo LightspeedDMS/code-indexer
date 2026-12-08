@@ -371,26 +371,26 @@ _HUNK = "@@ -0,0 +1 @@\n+x = 1\n"
 def test_temporal_diff_header_paths_are_decoded_exactly(
     diff: str, path: str, old_path: object
 ) -> None:
-    from code_indexer.services.temporal.commit_aggregator import _parse_diff_output
+    from code_indexer.services.temporal.commit_aggregator import parse_diff_output
 
-    (change,) = _parse_diff_output(diff)
+    (change,) = parse_diff_output(diff)
 
     assert (change.path, change.old_path) == (path, old_path)
     assert change.diff_text == _HUNK.strip("\n")
 
 
 def test_temporal_diff_unterminated_quote_raises() -> None:
-    from code_indexer.services.temporal.commit_aggregator import _parse_diff_output
+    from code_indexer.services.temporal.commit_aggregator import parse_diff_output
 
     with pytest.raises(ValueError):
-        _parse_diff_output('diff --git "a/open.py b/open.py\n' + _HUNK)
+        parse_diff_output('diff --git "a/open.py b/open.py\n' + _HUNK)
 
 
 def test_temporal_diff_unparseable_non_rename_header_raises() -> None:
-    from code_indexer.services.temporal.commit_aggregator import _parse_diff_output
+    from code_indexer.services.temporal.commit_aggregator import parse_diff_output
 
     with pytest.raises(ValueError):
-        _parse_diff_output("diff --git a/one.py b/two.py\n" + _HUNK)
+        parse_diff_output("diff --git a/one.py b/two.py\n" + _HUNK)
 
 
 def test_temporal_paths_with_spaces_are_parsed_whole(tmp_path: Path) -> None:

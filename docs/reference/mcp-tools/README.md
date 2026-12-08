@@ -2,7 +2,7 @@
 
 # MCP Tool Catalog
 
-The server exposes 148 MCP tools in 12 categories. This catalog is generated from the YAML frontmatter of the tool docs under `src/code_indexer/server/mcp/tool_docs/`, the files the server loads into `TOOL_REGISTRY`. Each category page lists its tools' permission, parameters and a link to the tool doc, which holds the full description. Parameter descriptions are the first sentence of the schema description; Permission is the tool's `required_permission`.
+The catalog covers 150 MCP tools in 12 categories. It uses the YAML frontmatter of core and feature tool docs. Feature tools are available when their add-on is enabled. Each category page lists its tools' permission, parameters and a link to the tool doc, which holds the full description. Parameter descriptions are the first sentence of the schema description; Permission is the tool's `required_permission`.
 
 ## Categories
 
@@ -15,7 +15,7 @@ The server exposes 148 MCP tools in 12 categories. This catalog is generated fro
 | [git](git.md) | 36 | Git operations - explore history, blame, diffs, and perform commits, branches, and pushes |
 | [guides](guides.md) | 4 | Meta tools - quick reference, tool discovery, and help documentation |
 | [memory](memory.md) | 3 | Shared technical memory store - persistent, evidence-backed facts indexed alongside code. |
-| [repos](repos.md) | 27 | Repository management - activate user workspaces, manage golden repositories, and control indexing |
+| [repos](repos.md) | 29 | Repository management - activate user workspaces, manage golden repositories, and control indexing |
 | [scip](scip.md) | 11 | Code intelligence - find definitions, references, dependencies, and call chains using SCIP indexes |
 | [search](search.md) | 16 | Semantic and full-text code search across repositories |
 | [ssh](ssh.md) | 2 | SSH key management - add, list, and remove SSH keys for git authentication |
@@ -155,9 +155,11 @@ The server exposes 148 MCP tools in 12 categories. This catalog is generated fro
 - [`manage_provider_indexes`](repos.md#manage_provider_indexes) - [ADMIN ONLY] Manage provider-specific semantic indexes (add, recreate, remove, status, list_providers).
 - [`refresh_golden_repo`](repos.md#refresh_golden_repo) - [ADMIN ONLY] Update global repo by pulling latest changes from git remote and re-indexing. Requires MCP elevation when enforcement is on.
 - [`remove_golden_repo`](repos.md#remove_golden_repo) - [ADMIN ONLY] Remove global shared repository from CIDX server. Requires MCP elevation when enforcement is on.
+- [`rename_golden_repo`](repos.md#rename_golden_repo) - [ADMIN ONLY] Rename a golden repository alias without re-cloning or re-embedding (async, returns job_id). Requires MCP elevation when enforcement is on.
 - [`repository_status`](repos.md#repository_status) - Unified repo status: auto-detects global vs activated from alias suffix.
 - [`set_global_config`](repos.md#set_global_config) - Configure auto-refresh interval for ALL global repositories system-wide.
 - [`switch_branch`](repos.md#switch_branch) - Switch YOUR activated repository to different branch and re-index automatically.
+- [`sync_golden_catalog`](repos.md#sync_golden_catalog) - [ADMIN ONLY] Run the golden catalog sync (GitLab) once, as a dry run or for real (async, returns job_id). Requires MCP elevation when enforcement is on.
 - [`sync_repository`](repos.md#sync_repository) - Synchronize an activated repository with its golden repository source.
 - [`trigger_dependency_analysis`](repos.md#trigger_dependency_analysis) - Manually trigger dependency map analysis (full or delta mode).
 - [`trigger_reindex`](repos.md#trigger_reindex) - Trigger manual re-indexing for specified index types.

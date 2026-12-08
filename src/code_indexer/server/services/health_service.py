@@ -7,6 +7,8 @@ All operations use real system checks, database connections, and service monitor
 
 from code_indexer.server.middleware.correlation import get_correlation_id
 
+from contextlib import contextmanager
+from contextvars import ContextVar
 import os
 import subprocess
 
@@ -15,7 +17,9 @@ import time
 import logging
 import threading
 from pathlib import Path
-from typing import Any, Dict, List, Optional, Tuple
+from typing import Any, Dict, Iterator, List, Optional, Tuple
+
+from starlette.datastructures import State
 from datetime import datetime, timezone
 
 from ..models.api_models import (
@@ -25,6 +29,10 @@ from ..models.api_models import (
     SystemHealthInfo,
     HealthStatus,
     VolumeInfo,
+)
+from code_indexer.server.features.registry import (
+    degraded_reasons as feature_degraded_reasons,
+    feature_health_payload,
 )
 from code_indexer.server.services import audit_capture
 from code_indexer.server.services.search_event_health import (
@@ -36,6 +44,7 @@ from .database_health_service import (
     DatabaseHealthStatus,
     DatabaseHealthResult,
     get_database_health_service,
+    health_writes_stopped,
 )
 from .config_service import get_config_service
 from code_indexer.server.logging_utils import format_error_log
@@ -49,6 +58,32 @@ from code_indexer.server.services.fleet_migration.quarantine import (
 )
 
 logger = logging.getLogger(__name__)
+
+
+_health_app_state: ContextVar[Optional[State]] = ContextVar(
+    "health_app_state", default=None
+)
+
+
+@contextmanager
+def using_health_app_state(state: Optional[State]) -> Iterator[None]:
+    """Evaluate health using the state of the app that owns the refresher."""
+    token = _health_app_state.set(state)
+    try:
+        yield
+    finally:
+        _health_app_state.reset(token)
+
+
+def _app_state_for_health() -> State:
+    state = _health_app_state.get()
+    if state is not None:
+        return state
+    from ..app import app
+
+    app_state: State = app.state
+    return app_state
+
 
 # Health thresholds
 MEMORY_WARNING_THRESHOLD = 80.0  # 80% memory usage
@@ -235,9 +270,12 @@ class HealthCheckService:
         db_health_service = get_database_health_service()
         database_health = db_health_service.get_all_database_health()
 
+        # Read ONCE: feeds both the overall status and the features block.
+        features = feature_health_payload()
+
         # Determine overall health status with all indicators (Story #727)
         overall_status, failure_reasons = self._calculate_overall_status(
-            services, system_info, database_health
+            services, system_info, database_health, features=features
         )
 
         # Issue #1383 Finding 1: surface the golden-repo reconcile auto-heal
@@ -268,7 +306,8 @@ class HealthCheckService:
             last_golden_repo_reconcile_auto_heal=auto_heal_event,
             fleet_migration_dedup_state=dedup_state_summary,
             audit=_audit_health_info(),
-            search_events=process_search_event_health(),
+            search_events=process_search_event_health(_health_app_state.get()),
+            features=features,
         )
 
     def _check_database_health(self) -> ServiceHealthInfo:
@@ -463,10 +502,8 @@ class HealthCheckService:
         is also fail-open so this hot health path cannot raise.
         """
         try:
-            from ..app import app as app_module
-
             startup_error = getattr(
-                app_module.state,
+                _app_state_for_health(),
                 "hnsw_orphan_repair_sweep_startup_error",
                 _HNSW_STARTUP_ERROR_ABSENT,
             )
@@ -504,10 +541,9 @@ class HealthCheckService:
         block reports nothing (fail-open on this hot path).
         """
         try:
-            from ..app import app as app_module
             from .siem_delivery.health import siem_health_reasons
 
-            state = app_module.state
+            state = _app_state_for_health()
             if not hasattr(state, "siem_delivery_startup_error"):
                 return False, False, []
             scheduler = getattr(state, "siem_delivery_scheduler", None)
@@ -537,9 +573,7 @@ class HealthCheckService:
         """
         blind = "Refresh embedding volume alarm blind: "
         try:
-            from ..app import app as app_module
-
-            state = app_module.state
+            state = _app_state_for_health()
             if not hasattr(state, "index_spend_alarm"):
                 return False, False, []
             alarm = state.index_spend_alarm
@@ -551,20 +585,24 @@ class HealthCheckService:
             reasons = [blind + f"health collection failed: {type(exc).__name__}"]
         return bool(reasons), False, reasons
 
-    def _collect_unrepairable_refresh_failures(self) -> Tuple[bool, bool, List[str]]:
-        """Story #2126: repositories whose refresh no automatic repair can
-        fix (shared DB state, so every node reports them). DEGRADED only: a
+    def _collect_refresh_failures(self) -> Tuple[bool, bool, List[str]]:
+        """Report unrepairable refreshes and publication refusals from the
+        shared metadata store. DEGRADED only: a
         per-repository condition must never drain the node. Every caller of
         this method is a sync route, so the read runs off the event loop. A
         process without a backend registry (it never ran lifespan) reports
         nothing; an unreadable store is reported, never silently healthy."""
-        from ..app import app as app_module
-        from .refresh_repair_health import unrepairable_refresh_health_reasons
+        from .refresh_repair_health import (
+            refresh_publication_health_reasons,
+            unrepairable_refresh_health_reasons,
+        )
 
-        registry = getattr(app_module.state, "backend_registry", None)
+        registry = getattr(_app_state_for_health(), "backend_registry", None)
         if registry is None:
             return False, False, []
-        reasons = unrepairable_refresh_health_reasons(registry)
+        reasons = unrepairable_refresh_health_reasons(
+            registry
+        ) + refresh_publication_health_reasons(registry)
         return bool(reasons), False, reasons
 
     def _collect_stored_credential_failures(self) -> Tuple[bool, bool, List[str]]:
@@ -572,10 +610,9 @@ class HealthCheckService:
         reports them). DEGRADED only. A process without a backend registry
         reports nothing; stored_credential_health_reasons turns a read failure
         into a reason of its own."""
-        from ..app import app as app_module
         from .stored_credentials_health import stored_credential_health_reasons
 
-        registry = getattr(app_module.state, "backend_registry", None)
+        registry = getattr(_app_state_for_health(), "backend_registry", None)
         if registry is None:
             return False, False, []
         reasons = stored_credential_health_reasons(registry)
@@ -586,22 +623,21 @@ class HealthCheckService:
         callers are served the restricted view everywhere. DEGRADED only;
         one small read per health check. A process without a golden
         repositories directory reports nothing."""
-        from ..app import app as app_module
         from .cidx_meta_access.served_identity import (
             catalog_pointer_health_reasons,
             state_golden_repos_dir,
         )
 
-        golden = state_golden_repos_dir(app_module.state)
+        golden = state_golden_repos_dir(_app_state_for_health())
         reasons = catalog_pointer_health_reasons(golden)
         return bool(reasons), False, reasons
 
     # ^ invariant cleanup fd reasons => DEGRADED only, never UNHEALTHY; reads the last cycle's sample, no I/O; #2219
     def _collect_cleanup_fd_usage_failures(self) -> Tuple[bool, bool, List[str]]:
         try:
-            from ..app import app as app_module
-
-            lifecycle = getattr(app_module.state, "global_lifecycle_manager", None)
+            lifecycle = getattr(
+                _app_state_for_health(), "global_lifecycle_manager", None
+            )
             if lifecycle is None:
                 return False, False, []
             reasons = lifecycle.cleanup_manager.fd_usage_health_reasons()
@@ -781,12 +817,21 @@ class HealthCheckService:
         that never wired `app.state.golden_repo_manager` -- /health
         must remain resilient regardless.
         """
+        if health_writes_stopped():
+            return
         try:
             from code_indexer.server.repositories.golden_repo_manager import (
                 get_golden_repo_manager,
             )
 
-            golden_repo_manager = get_golden_repo_manager()
+            state = _health_app_state.get()
+            golden_repo_manager = (
+                getattr(state, "golden_repo_manager", None)
+                if state is not None
+                else get_golden_repo_manager()
+            )
+            if golden_repo_manager is None:
+                return
         except Exception as exc:
             logger.debug(
                 "Bug #1564: fleet-migration quarantine reconciliation "
@@ -1108,9 +1153,9 @@ class HealthCheckService:
         already uses for its own config-service lookup.
         """
         try:
-            from ..app import app as app_module
-
-            golden_repos_dir = getattr(app_module.state, "golden_repos_dir", None)
+            golden_repos_dir = getattr(
+                _app_state_for_health(), "golden_repos_dir", None
+            )
         except Exception as exc:
             logger.debug(
                 "Golden-repos storage health check skipped: could not "
@@ -1490,6 +1535,7 @@ class HealthCheckService:
         services: Dict[str, ServiceHealthInfo],
         system_info: SystemHealthInfo,
         database_health: List[DatabaseHealthResult],
+        features: Optional[Dict[str, Any]] = None,
     ) -> Tuple[HealthStatus, List[str]]:
         """
         Calculate overall system health based on all indicators (Story #727).
@@ -1498,6 +1544,8 @@ class HealthCheckService:
             services: Dictionary of service health information
             system_info: System resource information
             database_health: List of DatabaseHealthResult from DatabaseHealthService
+            features: the ``features`` health block (feature add-ons); a
+                report that is not healthy is DEGRADED only, never an error
 
         Returns:
             Tuple of (overall_status, failure_reasons)
@@ -1557,11 +1605,16 @@ class HealthCheckService:
         has_warning = has_warning or isa_warn
         failure_reasons.extend(isa_reasons)
 
-        # Story #2126: refreshes no automatic repair can fix -- DEGRADED only.
-        urf_warn, _urf_err, urf_reasons = self._collect_unrepairable_refresh_failures()
-        has_warning = has_warning or urf_warn
-        failure_reasons.extend(urf_reasons)
+        refresh_warn, _refresh_err, refresh_reasons = self._collect_refresh_failures()
+        has_warning = has_warning or refresh_warn
+        failure_reasons.extend(refresh_reasons)
 
+        # Feature add-ons (modular phase 4a): a report that is not healthy
+        # (even "unhealthy") is DEGRADED only -- an add-on's trouble never
+        # drains the node.
+        feature_reasons = feature_degraded_reasons(features)
+        has_warning = has_warning or bool(feature_reasons)
+        failure_reasons.extend(feature_reasons)
         # Stored credentials needing re-entry -- DEGRADED only.
         scr_warn, _scr_err, scr_reasons = self._collect_stored_credential_failures()
         has_warning = has_warning or scr_warn
@@ -1579,7 +1632,9 @@ class HealthCheckService:
 
         # Bug #2114: search events dropped recently on this node -- DEGRADED
         # only (a full recording queue never drains a node).
-        sed_reasons = search_event_drop_reasons(process_search_event_health())
+        sed_reasons = search_event_drop_reasons(
+            process_search_event_health(_health_app_state.get())
+        )
         has_warning = has_warning or bool(sed_reasons)
         failure_reasons.extend(sed_reasons)
 
@@ -1820,9 +1875,11 @@ class HealthCheckService:
             Number of active jobs
         """
         try:
-            # Access the global background job manager
-            from ...server.app import background_job_manager
-
+            state = _health_app_state.get()
+            if state is None:
+                from ...server.app import background_job_manager
+            else:
+                background_job_manager = getattr(state, "background_job_manager", None)
             if background_job_manager:
                 return background_job_manager.get_active_job_count()
         except Exception as e:

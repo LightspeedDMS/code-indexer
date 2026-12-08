@@ -4,7 +4,7 @@
 
 Repository management - activate user workspaces, manage golden repositories, and control indexing
 
-27 tools. All categories: [MCP Tool Catalog](README.md).
+29 tools. All categories: [MCP Tool Catalog](README.md).
 
 ## `activate_repository`
 
@@ -245,6 +245,20 @@ Perform operations on composite repositories (multi-repo activations).
 |-----------|------|----------|-------------|
 | `alias` | string | yes | Golden repository alias without the -global suffix (e.g. 'example-repo') |
 
+## `rename_golden_repo`
+
+[ADMIN ONLY] Rename a golden repository alias without re-cloning or re-embedding (async, returns job_id). Requires MCP elevation when enforcement is on.
+
+- Permission: `manage_golden_repos`
+- Source: [repos/rename_golden_repo.md](../../../src/code_indexer/server/mcp/tool_docs/repos/rename_golden_repo.md)
+
+| Parameter | Type | Required | Description |
+|-----------|------|----------|-------------|
+| `alias` | string | yes | Current golden repository alias (without -global suffix) |
+| `new_alias` | string | yes | New alias (letters, digits, '-' and '_'; must not exist) |
+| `repo_url` | string | no | Optional corrected repository URL; must be the clone's origin (a file:// URL must name the renamed directory) |
+| `branch` | string | no | Optional corrected branch; must be the clone's checked-out branch, on origin's history |
+
 ## `repository_status`
 
 Unified repo status: auto-detects global vs activated from alias suffix.
@@ -281,6 +295,18 @@ Switch YOUR activated repository to different branch and re-index automatically.
 | `branch_name` | string | yes | Target branch name |
 | `create` | boolean | no | If true, create branch_name if it does not already exist (default: false). |
 
+## `sync_golden_catalog`
+
+[ADMIN ONLY] Run the golden catalog sync (GitLab) once, as a dry run or for real (async, returns job_id). Requires MCP elevation when enforcement is on.
+
+- Permission: `manage_golden_repos`
+- Source: [repos/sync_golden_catalog.md](../../../src/code_indexer/server/mcp/tool_docs/repos/sync_golden_catalog.md)
+
+| Parameter | Type | Required | Description |
+|-----------|------|----------|-------------|
+| `dry_run` | boolean | no | Report the plan only (default true) |
+| `scope` | string (one of: `catalog`, `all`) | no | Catalog scope (catalog and all are equivalent) |
+
 ## `sync_repository`
 
 Synchronize an activated repository with its golden repository source.
@@ -297,7 +323,7 @@ Synchronize an activated repository with its golden repository source.
 Manually trigger dependency map analysis (full or delta mode).
 
 - Permission: `manage_golden_repos`
-- Source: [repos/trigger_dependency_analysis.md](../../../src/code_indexer/server/mcp/tool_docs/repos/trigger_dependency_analysis.md)
+- Source: [repos/trigger_dependency_analysis.md](../../../packages/features/cidx-depmap/src/cidx_depmap/server/tool_docs/trigger_dependency_analysis.md)
 
 | Parameter | Type | Required | Description |
 |-----------|------|----------|-------------|

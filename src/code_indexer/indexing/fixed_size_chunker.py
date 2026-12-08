@@ -9,13 +9,16 @@ This module implements model-aware fixed-size chunking algorithm:
 """
 
 import threading
-from typing import List, Dict, Any, Optional, Union
+from typing import TYPE_CHECKING, List, Dict, Any, Optional, Union
 from pathlib import Path
 
 from ..config import IndexingConfig, Config
 from .image_extractor import extract_valid_image_paths
 from ..utils.path_confinement import is_indexable_location
-from ..utils.source_text_decoding import read_source_text
+from ..utils.source_text_decoding import decode_source_text
+
+if TYPE_CHECKING:
+    from ..services.multimodal_utils import ImageSource
 
 
 class FixedSizeChunker:
@@ -118,7 +121,11 @@ class FixedSizeChunker:
             return self._cached_resolved_repo_root
 
     def _extract_images(
-        self, text: str, file_path: Path, repo_root: Optional[Path] = None
+        self,
+        text: str,
+        file_path: Path,
+        repo_root: Optional[Path] = None,
+        image_source: Optional["ImageSource"] = None,
     ) -> List[Dict[str, str]]:
         """Extract image references from text using appropriate extractor.
 
@@ -129,6 +136,7 @@ class FixedSizeChunker:
             text: Text to search for image references
             file_path: Path to the file being chunked
             repo_root: Repository root directory (for image path resolution and validation)
+            image_source: A delegated pass's image source; None validates on disk
 
         Returns:
             List of dictionaries with 'alt_text' and 'path' keys for each image found.
@@ -143,7 +151,9 @@ class FixedSizeChunker:
 
         return [
             {"alt_text": "", "path": path}
-            for path in extract_valid_image_paths(text, file_path, repo_root)
+            for path in extract_valid_image_paths(
+                text, file_path, repo_root, image_source=image_source
+            )
         ]
 
     def _calculate_line_numbers(
@@ -176,6 +186,7 @@ class FixedSizeChunker:
         text: str,
         file_path: Optional[Path] = None,
         repo_root: Optional[Path] = None,
+        image_source: Optional["ImageSource"] = None,
     ) -> List[Dict[str, Any]]:
         """Split text into fixed-size chunks using ultra-simple algorithm.
 
@@ -183,6 +194,7 @@ class FixedSizeChunker:
             text: Text to chunk
             file_path: Path to the file (for metadata and image extraction)
             repo_root: Repository root directory (for image path resolution and validation)
+            image_source: A delegated pass's image source; None validates on disk
 
         Returns:
             List of chunk dictionaries with metadata
@@ -220,7 +232,9 @@ class FixedSizeChunker:
             # Extract images from supported file types (.md, .html, .htm, .htmx)
             images = []
             if file_path and repo_root:
-                images = self._extract_images(chunk_text, file_path, repo_root)
+                images = self._extract_images(
+                    chunk_text, file_path, repo_root, image_source=image_source
+                )
 
             # Create chunk metadata
             chunk = {
@@ -253,13 +267,18 @@ class FixedSizeChunker:
         return chunks
 
     def chunk_file(
-        self, file_path: Path, repo_root: Optional[Path] = None
+        self,
+        file_path: Path,
+        repo_root: Optional[Path] = None,
+        content: Optional[bytes] = None,
+        image_source: Optional["ImageSource"] = None,
     ) -> List[Dict[str, Any]]:
         """Read and chunk a file using fixed-size algorithm.
 
         Args:
             file_path: Path to file to chunk
             repo_root: Repository root directory (for image path resolution and validation)
+            image_source: A delegated pass's image source; None validates on disk
 
         Returns:
             List of chunk dictionaries with metadata
@@ -268,12 +287,18 @@ class FixedSizeChunker:
             ValueError: If file cannot be read or processed
         """
         try:
-            return self._chunk_file_standard(file_path, repo_root)
+            return self._chunk_file_standard(
+                file_path, repo_root, content, image_source=image_source
+            )
         except Exception as e:
             raise ValueError(f"Failed to process file {file_path}: {e}")
 
     def _chunk_file_standard(
-        self, file_path: Path, repo_root: Optional[Path] = None
+        self,
+        file_path: Path,
+        repo_root: Optional[Path] = None,
+        content: Optional[bytes] = None,
+        image_source: Optional["ImageSource"] = None,
     ) -> List[Dict[str, Any]]:
         """Standard file chunking - reads entire file into memory."""
         # Server context: containment against the codebase root is
@@ -292,11 +317,20 @@ class FixedSizeChunker:
             ):
                 raise ValueError("file does not resolve inside the codebase root")
 
-        # Decode through the helper query-time retrieval also uses, so the
-        # line ranges computed here are the ones retrieval slices (Bug #1991).
-        text = read_source_text(file_path)
+        # Bytes first, then decode. `content` lets a caller that has ALREADY
+        # read this file hand the bytes over, instead of the file being
+        # opened again: one indexing pass opens a file up to three times
+        # today (text probe, blob hash, chunking). None keeps the read
+        # here, so every existing caller is unchanged. Reading bytes is what a
+        # content backend returns, so this is the single place the byte source
+        # changes when the read moves off the local filesystem. Decode through
+        # the helper query-time retrieval also uses, so the line ranges computed
+        # here are the ones retrieval slices (Bug #1991).
+        text = decode_source_text(
+            file_path.read_bytes() if content is None else content
+        )
 
-        return self.chunk_text(text, file_path, repo_root)
+        return self.chunk_text(text, file_path, repo_root, image_source=image_source)
 
     def estimate_chunks(self, text: str) -> int:
         """Estimate number of chunks for given text using fixed-size algorithm.

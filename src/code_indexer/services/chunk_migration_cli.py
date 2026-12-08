@@ -68,6 +68,7 @@ from code_indexer.services.temporal.temporal_collection_naming import (
 )
 from code_indexer.storage.shared.chunk_layout import (
     ChunkLayout,
+    descend_multimodal_container,
     resolve_chunk_layout,
 )
 from code_indexer.storage.shared.collection_migration import (
@@ -93,19 +94,6 @@ INDEX_MUTATION_LOCK_FILENAME = ".index-mutation.lock"
 #: Authoritative daemon-liveness connect-probe timeout (seconds). Kept short
 #: -- a live daemon accepts instantly on a local Unix socket.
 _DAEMON_PROBE_TIMEOUT_SECONDS = 2.0
-
-#: Codex Finding F: the CONTAINER directory holding LEGACY multimodal
-#: collections. It sits DIRECTLY under ``.code-indexer/index/`` (the migration
-#: root) and is created by ``FilesystemVectorStore(..., subdirectory=
-#: "multimodal_index")`` whose ``base_path`` is ``.code-indexer/index`` -- so
-#: real multimodal collections live one level DEEPER, at
-#: ``.code-indexer/index/multimodal_index/<collection>/`` (see
-#: ``services/multi_index_query_service.py`` and
-#: ``FilesystemVectorStore._get_collection_path``). The container itself has NO
-#: direct ``collection_meta.json`` and is NEVER a migratable collection; its
-#: child directories are ordinary (multimodal) semantic collections.
-MULTIMODAL_CONTAINER_DIRNAME = "multimodal_index"
-
 
 #: The default value of `cidx index`'s ``--batch-size`` option. A migration
 #: run performs no embedding/indexing pass, so a non-default batch size is a
@@ -262,33 +250,6 @@ def _bare_temporal_has_vector_data(entry: Path) -> bool:
     return next(entry.rglob("vector_*.json"), None) is not None
 
 
-def _descend_multimodal_container(
-    container: Path, inventory: MigrationInventory
-) -> None:
-    """Codex Finding F: inventory the CHILDREN of the ``multimodal_index``
-    container as (multimodal) semantic collections.
-
-    Real legacy multimodal collections live one level deeper than an ordinary
-    semantic collection -- ``.code-indexer/index/multimodal_index/<collection>/``
-    -- each with its OWN ``collection_meta.json``. The container itself is
-    NEVER a migratable collection and is NEVER reported as unrecognized (even
-    though it holds nested ``vector_*.json`` data, so the top-level
-    ``_looks_like_legacy_data`` rglob would otherwise mis-flag it). Each child
-    is classified exactly like a top-level entry: a ``collection_meta.json``
-    marks a migratable semantic collection; a legacy-looking child WITHOUT a
-    meta is REPORTED (never deleted), matching the top-level contract. An empty
-    container contributes nothing (silently skipped).
-    """
-    for child in sorted(container.iterdir()):
-        if not child.is_dir():
-            continue
-        if (child / "collection_meta.json").exists():
-            inventory.semantic.append(child)
-            continue
-        if _looks_like_legacy_data(child):
-            inventory.unrecognized.append(child)
-
-
 def enumerate_migration_targets(index_dir: Path) -> MigrationInventory:
     """Build the AC5 typed inventory from ``index_dir`` (``.code-indexer/index``).
 
@@ -301,7 +262,8 @@ def enumerate_migration_targets(index_dir: Path) -> MigrationInventory:
     migrated, never deleted); otherwise it is silently skipped.
 
     Codex Finding F: the ``multimodal_index`` CONTAINER directory (a direct
-    child of ``index_dir`` with no ``collection_meta.json`` of its own) is
+    child of ``index_dir`` with no ``collection_meta.json``, ``chunks.db``, or
+    ``vector_*.json`` entries at its top level) is
     DESCENDED -- its child directories are the real (multimodal) semantic
     collections to migrate. The container itself is never migrated and never
     reported as unrecognized.
@@ -340,17 +302,14 @@ def enumerate_migration_targets(index_dir: Path) -> MigrationInventory:
                 continue
             inventory.temporal.append(entry)
             continue
-        if name == MULTIMODAL_CONTAINER_DIRNAME:
-            # Codex Finding F: descend the container; its CHILDREN are the
-            # migratable collections. The container is never a collection and
-            # never an unrecognized dir.
-            _descend_multimodal_container(entry, inventory)
-            continue
-        if (entry / "collection_meta.json").exists():
-            inventory.semantic.append(entry)
-            continue
-        if _looks_like_legacy_data(entry):
-            inventory.unrecognized.append(entry)
+        children = descend_multimodal_container(entry)
+        for collection in (entry,) if children is None else children:
+            if collection != entry and not collection.is_dir():
+                continue
+            if (collection / "collection_meta.json").exists():
+                inventory.semantic.append(collection)
+            elif _looks_like_legacy_data(collection):
+                inventory.unrecognized.append(collection)
     return inventory
 
 

@@ -40,6 +40,10 @@ def _manager(root: Path) -> ActivatedRepoManager:
     manager = ActivatedRepoManager.__new__(ActivatedRepoManager)
     manager.activated_repos_dir = str(root.resolve())
     manager._pool = None
+    manager._clone_backend = None
+    from code_indexer.server.storage.shared.git_backend import local_git_backend
+
+    manager._git_backend = local_git_backend()
     manager.logger = logging.getLogger(__name__)
     return manager
 

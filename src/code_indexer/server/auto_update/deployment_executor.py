@@ -25,7 +25,6 @@ import platform
 
 import requests
 from code_indexer.server.logging_utils import format_error_log
-from code_indexer.config import write_json_atomic
 from code_indexer.server.utils.host_validation import is_valid_server_host
 from code_indexer.server.auto_update import python_runtime, service_unit_limits
 from code_indexer.server.auto_update.cow_daemon_service_group import (
@@ -43,6 +42,7 @@ from code_indexer.server.utils.config_manager import (
     _SERVER_WORKERS_MIN,
     _SERVER_WORKERS_MAX,
 )
+from code_indexer.utils.atomic_json import write_json_atomic
 
 logger = logging.getLogger(__name__)
 
@@ -735,9 +735,9 @@ class DeploymentExecutor:
             )
             return []
 
-    def _run_release_git(self, *args: str) -> str:
+    def _run_release_git(self, command: list[str]) -> str:
         result = subprocess.run(
-            ["git", *args],
+            command,
             cwd=self.repo_path,
             capture_output=True,
             text=True,
@@ -745,7 +745,7 @@ class DeploymentExecutor:
         )
         if result.returncode != 0:
             raise python_runtime.RuntimeProvisionError(
-                f"git {args[0]} failed: {result.stderr.strip()}"
+                f"git {command[1]} failed: {result.stderr.strip()}"
             )
         return result.stdout.strip()
 
@@ -829,21 +829,25 @@ class DeploymentExecutor:
     def git_pull(self) -> bool:
         """Advance the checkout only to the exact compatible fetched commit."""
         try:
-            self._run_release_git("fetch", "origin", self.branch, "--quiet")
-            sha = self._run_release_git("rev-parse", "--verify", "FETCH_HEAD^{commit}")
+            self._run_release_git(["git", "fetch", "origin", self.branch, "--quiet"])
+            sha = self._run_release_git(
+                ["git", "rev-parse", "--verify", "FETCH_HEAD^{commit}"]
+            )
             if not re.fullmatch(r"(?:[0-9a-f]{40}|[0-9a-f]{64})", sha):
                 raise ValueError("fetch did not identify a commit")
-            publishes = sha != self._run_release_git("rev-parse", "HEAD")
+            publishes = sha != self._run_release_git(["git", "rev-parse", "HEAD"])
             with tempfile.TemporaryDirectory(prefix="cidx-release-") as scratch:
                 archive = Path(scratch) / "release.tar"
                 self._run_release_git(
-                    "archive", "--format=tar", f"--output={archive}", sha
+                    ["git", "archive", "--format=tar", f"--output={archive}", sha]
                 )
                 if not self._release_gate(sha, archive, publishes):
                     return False
-            self._run_release_git("diff", "--quiet", "HEAD", "--", "pyproject.toml")
-            self._run_release_git("merge-base", "--is-ancestor", "HEAD", sha)
-            self._run_release_git("merge", "--ff-only", sha)
+            self._run_release_git(
+                ["git", "diff", "--quiet", "HEAD", "--", "pyproject.toml"]
+            )
+            self._run_release_git(["git", "merge-base", "--is-ancestor", "HEAD", sha])
+            self._run_release_git(["git", "merge", "--ff-only", sha])
             logger.info(
                 f"Advanced checkout to verified release {sha}",
                 extra={"correlation_id": get_correlation_id()},
@@ -1304,7 +1308,7 @@ class DeploymentExecutor:
         """Clone hnswlib to standalone location as fallback when submodule fails.
 
         Bug #160: Fallback mechanism to bypass submodule lock file permission errors.
-        Clones LightspeedDMS/hnswlib fork (has check_integrity method) to /var/tmp.
+        Clones the project's hnswlib fork (has check_integrity method) to /var/tmp.
 
         Returns:
             True if successful, False otherwise
@@ -1441,7 +1445,13 @@ class DeploymentExecutor:
                     return True
             return False
 
-        except Exception:
+        except Exception as exc:
+            logger.warning(
+                "_pip_supports_break_system_packages: swallowed %s: %s",
+                type(exc).__name__,
+                exc,
+                exc_info=True,
+            )
             # Swallow all errors — conservatively omit the flag
             return False
 
@@ -1949,7 +1959,13 @@ class DeploymentExecutor:
             if len(parts) < 2:
                 return None
             return parts[1]
-        except Exception:
+        except Exception as exc:
+            logger.warning(
+                "_get_hnswlib_submodule_commit: swallowed %s: %s",
+                type(exc).__name__,
+                exc,
+                exc_info=True,
+            )
             return None
 
     def _get_last_built_hnswlib_commit(self) -> Optional[str]:
@@ -3027,7 +3043,9 @@ class DeploymentExecutor:
             files, run_privileged, self._reload_systemd_daemon
         )
 
-    def _build_pip_install_cmd(self, python_path: str, tmpdir: str) -> list:
+    def _build_pip_install_cmd(
+        self, python_path: str, tmpdir: str, *, service_user: str | None = None
+    ) -> list:
         """Build a `pip install -e .[cluster]` command for the given interpreter.
 
         Bug #1442: factored out of `pip_install()` so `_ensure_cli_dependencies_
@@ -3067,12 +3085,17 @@ class DeploymentExecutor:
         Args:
             python_path: Interpreter to install into.
             tmpdir: Writable temp dir to pass through as TMPDIR (sudo path only).
+            service_user: Explicit unit account for the updater self-restart install.
 
         Returns:
             The full pip install command as a list of argv tokens.
         """
-        prefix = self._server_python_prefix(python_path)
-        use_sudo = not prefix and not self._is_user_install(python_path)
+        if service_user is None:
+            prefix = self._server_python_prefix(python_path)
+            use_sudo = not prefix and not self._is_user_install(python_path)
+        else:
+            prefix = python_runtime.service_user_prefix(service_user)
+            use_sudo = False
         pip_cmd = (
             [
                 "sudo",
@@ -3144,10 +3167,22 @@ class DeploymentExecutor:
         Returns:
             True if successful, False otherwise
         """
+        return self._pip_install_into(self._get_server_python())
+
+    def _pip_install_into(
+        self, python_path: str, *, service_user: str | None = None
+    ) -> bool:
+        """`pip install -e .[cluster]` of this checkout into *python_path*.
+
+        The root project declares the in-tree distributions under packages/
+        as path dependencies, so this also (re)installs them from the
+        checkout. Returns True if successful, False otherwise.
+        """
         try:
-            python_path = self._get_server_python()
             tmpdir = self._deploy_tmpdir()
-            pip_cmd = self._build_pip_install_cmd(python_path, tmpdir)
+            pip_cmd = self._build_pip_install_cmd(
+                python_path, tmpdir, service_user=service_user
+            )
             result = self._run_pip_install_cmd(pip_cmd)
 
             if result.returncode != 0:
@@ -4242,7 +4277,13 @@ class DeploymentExecutor:
                     version = m.group(1)
                 else:
                     raise ValueError("no __version__ line found")
-            except Exception:
+            except Exception as exc:
+                logger.warning(
+                    "_write_status_file: swallowed %s: %s",
+                    type(exc).__name__,
+                    exc,
+                    exc_info=True,
+                )
                 # Fall back to cached import when file is missing or unparseable
                 try:
                     from code_indexer import __version__
@@ -4619,6 +4660,21 @@ class DeploymentExecutor:
             # Bug #884: Smoke-test the new auto-updater code before self-restarting.
             # If the updated run_once.py has an import-time error, restarting the
             # service would crash-loop it.  Run a quick import check first.
+            # ^ order install before smoke import of the incoming release; test:test_release_is_installed_before_the_smoke_test
+            if not self._pip_install_into(
+                self._release_updater_python, service_user=self._release_updater_user
+            ):
+                logger.error(
+                    format_error_log(
+                        "DEPLOY-GENERAL-235",
+                        "Installing the release for the auto-updater interpreter "
+                        "failed; aborting self-restart.",
+                    )
+                )
+                self._write_status_file(
+                    "failed", "release install before self-restart failed"
+                )
+                return False
             try:
                 smoke = self._smoke_import_updater()
             except subprocess.TimeoutExpired:
@@ -5311,8 +5367,6 @@ class DeploymentExecutor:
 
             # Record clone path in bootstrap config
             try:
-                import json
-
                 config_path = _cidx_data_dir / "config.json"
                 config_dict: dict = {}
                 if config_path.exists():
@@ -5968,6 +6022,11 @@ class DeploymentExecutor:
                 )
                 return True
 
+            if self._refuse_cow_symlink_under_delegated_content(
+                config, "activated-repos"
+            ):
+                return False
+
             cow_cfg = getattr(config, "cow_daemon", None)
             if cow_cfg is None or not getattr(cow_cfg, "mount_point", ""):
                 logger.warning(
@@ -6013,6 +6072,42 @@ class DeploymentExecutor:
                 )
             )
             return False
+
+    @staticmethod
+    def _refuse_cow_symlink_under_delegated_content(
+        config: Any, resource_name: str
+    ) -> bool:
+        """True (and a WARNING naming why) when *config* selects
+        ``content_backend: delegated``: the CoW-daemon symlink for
+        *resource_name* must not be built.
+
+        With a delegated content backend the repositories live on
+        content-service's storage, not on this host: ``data/<resource_name>``
+        holds cidx's index state only and activation runs through
+        ``clone_backend: delegated``. Pointing it into the CoW mount would put
+        that state back on the repository volume and mkdir a tree no reader
+        uses. The auto-updater runs outside the server process, so the
+        selection is read from the config it loaded, not from the running
+        server.
+        """
+        from code_indexer.server.startup.content_backend_wiring import (
+            content_backend_name,
+        )
+
+        if content_backend_name(config) != "delegated":
+            return False
+        logger.warning(
+            format_error_log(
+                "DEPLOY-GENERAL-226",
+                f"{resource_name} symlink for the CoW daemon refused: "
+                "content_backend='delegated' keeps repositories on "
+                "content-service, not on this host, so the CoW-mount topology "
+                "does not apply. Set clone_backend='delegated' (activation "
+                "refuses any other clone backend under a delegated content "
+                "backend). Nothing was created or changed.",
+            )
+        )
+        return True
 
     @staticmethod
     def _resolve_daemon_storage_path() -> Optional[str]:
@@ -6440,6 +6535,9 @@ class DeploymentExecutor:
                     extra={"correlation_id": get_correlation_id()},
                 )
                 return True
+
+            if self._refuse_cow_symlink_under_delegated_content(config, "golden-repos"):
+                return False
 
             cow_cfg = getattr(config, "cow_daemon", None)
             if cow_cfg is None or not getattr(cow_cfg, "mount_point", ""):

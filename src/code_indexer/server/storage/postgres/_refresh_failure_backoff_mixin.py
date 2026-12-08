@@ -14,6 +14,11 @@ import time
 from datetime import datetime, timezone
 from typing import TYPE_CHECKING, Any, Callable, Dict, List, Optional, Tuple
 
+from code_indexer.global_repos.refresh_integrity_gate import (
+    REFRESH_COLLAPSE_REFUSAL_REASON,
+    REFRESH_INTEGRITY_UNAVAILABLE_REASON,
+)
+
 from ..shared.owed_refresh_retry import plan_owed_retry
 
 if TYPE_CHECKING:
@@ -111,6 +116,29 @@ class _RefreshFailureBackoffPostgresMixin:
                 )
                 rows = cur.fetchall()
         return [{"golden_alias": row[0], "reason": row[1]} for row in rows]
+
+    def list_refresh_collapse_refusals(self) -> List[str]:
+        return [
+            alias
+            for alias, reason in self.list_refresh_publication_refusals()
+            if reason == REFRESH_COLLAPSE_REFUSAL_REASON
+        ]
+
+    def list_refresh_publication_refusals(self) -> List[Tuple[str, str]]:
+        """List active verification and collapse refusals with stable reasons."""
+        with self._pool.connection() as conn:
+            with conn.cursor() as cur:
+                cur.execute(
+                    "SELECT golden_alias, last_detail FROM refresh_failure_backoff_state "
+                    "WHERE consecutive_failure_count > 0 AND (last_detail LIKE %s OR last_detail LIKE %s) "
+                    "ORDER BY golden_alias",
+                    (
+                        REFRESH_COLLAPSE_REFUSAL_REASON + ":%",
+                        REFRESH_INTEGRITY_UNAVAILABLE_REASON + ":%",
+                    ),
+                )
+                rows = cur.fetchall()
+        return [(row[0], row[1].partition(":")[0]) for row in rows]
 
     _STATE_COLUMNS = (
         "golden_alias, consecutive_failure_count, last_detail, last_failed_at, "

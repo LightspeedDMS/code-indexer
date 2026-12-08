@@ -142,6 +142,47 @@ def _never_touch_the_real_server_home() -> Generator[None, None, None]:
     assert not hits, _real_home_guard.failure_message(hits)
 
 
+@pytest.fixture(scope="package", autouse=True)
+def without_startup_fts_sweep() -> Generator[Callable[[Any], None], None, None]:
+    """Keep every lifespan boot in this tree from launching a real index build.
+
+    The sweep's first tick queues an ``fts_backfill_build`` for any repository
+    without a ready FTS index, and that job spawns ``cidx index
+    --rebuild-fts-index``. Package scope, because module-scoped ``TestClient``
+    fixtures start the lifespan before any function fixture runs. Yields the
+    real ``start`` for ``_real_fts_backfill_sweep_when_marked``.
+    """
+    from code_indexer.server.services.fts_backfill.scheduler import (
+        FtsBackfillSweepScheduler,
+    )
+
+    real_start = FtsBackfillSweepScheduler.start
+    patcher = pytest.MonkeyPatch()
+    patcher.setattr(FtsBackfillSweepScheduler, "start", lambda scheduler: None)
+    try:
+        yield real_start
+    finally:
+        patcher.undo()
+
+
+@pytest.fixture(autouse=True)
+def _real_fts_backfill_sweep_when_marked(
+    request: pytest.FixtureRequest,
+    without_startup_fts_sweep: Callable[[Any], None],
+) -> None:
+    """A test of the sweep itself, marked ``real_fts_backfill_sweep``, runs
+    the real ``start``."""
+    if request.node.get_closest_marker("real_fts_backfill_sweep") is None:
+        return
+    from code_indexer.server.services.fts_backfill.scheduler import (
+        FtsBackfillSweepScheduler,
+    )
+
+    # ^ hazard a monkeypatch parameter here => every server test sets it up before _snapshot_restore_shared_app_state => its undo runs after the app.state restore (KeyError at teardown)
+    monkeypatch: pytest.MonkeyPatch = request.getfixturevalue("monkeypatch")
+    monkeypatch.setattr(FtsBackfillSweepScheduler, "start", without_startup_fts_sweep)
+
+
 @pytest.fixture
 def home_in_tmp(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
     """Bug #1996: opt-in for tests that build production objects whose default
@@ -873,3 +914,37 @@ def _restore_event_loop_after_asyncio_run() -> Generator[None, None, None]:
     measured leak evidence this closes.
     """
     yield from _restore_event_loop_impl()
+
+
+@pytest.fixture(autouse=True)
+def _depmap_feature_context() -> Generator[None, None, None]:
+    """The dependency map's tools and pages see the core's capabilities, as
+    on a server with "depmap" enabled (cidx-depmap, modular phase 4g): its
+    MCP handlers and web views ask the ``access_projection`` capability for
+    each caller's view of the catalog's dependency map, which the feature
+    reads from the context its on_startup installs. Tests that start the
+    feature themselves (removability) replace and then clear it."""
+    from tests.unit.server._depmap_feature import depmap_context_installed
+
+    with depmap_context_installed():
+        yield
+
+
+@pytest.fixture
+def xray_dispatch_policy() -> Generator[None, None, None]:
+    """Opt-in: X-Ray's declared dispatch policy, as an app built with "xray"
+    enabled has it (``pytestmark = pytest.mark.usefixtures(...)``)."""
+    from tests.unit.server._xray_feature import xray_dispatch_policy_installed
+
+    with xray_dispatch_policy_installed():
+        yield
+
+
+@pytest.fixture
+def wiki_library_projection() -> Generator[None, None, None]:
+    """Opt-in: the wiki, mounted outside a started feature, applies an access
+    projection that restricts nothing (without one it refuses to serve)."""
+    from tests.unit.server._wiki_feature import wiki_library_context
+
+    with wiki_library_context():
+        yield

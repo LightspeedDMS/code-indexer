@@ -38,6 +38,11 @@ def sudo_shim(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
     return trace
 
 
+@pytest.fixture
+def refuse_host_sudo(sudo_shim: Path) -> None:
+    pass
+
+
 @pytest.fixture(autouse=True)
 def _scratch_run_once_redeploy_marker(
     tmp_path_factory: pytest.TempPathFactory, monkeypatch: pytest.MonkeyPatch

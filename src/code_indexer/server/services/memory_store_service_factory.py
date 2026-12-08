@@ -23,6 +23,7 @@ from code_indexer.server.services.memory_store_service import (
     MemoryStoreConfig,
     MemoryStoreService,
 )
+from code_indexer.server.startup.content_backend_wiring import is_content_seam_delegated
 
 
 class MemoryStoreBundle(NamedTuple):
@@ -74,12 +75,13 @@ def build_memory_store_service(
         MemoryStoreBundle(service, memories_dir).
     """
     memories_dir = Path(golden_repos_dir) / "cidx-meta" / "memories"
-    memories_dir.mkdir(parents=True, exist_ok=True)
     from code_indexer.server.storage.shared.catalog_tree_permissions import (
         close_catalog_private_dirs,
     )
 
-    close_catalog_private_dirs(memories_dir.parent)
+    if not is_content_seam_delegated():
+        memories_dir.mkdir(parents=True, exist_ok=True)
+        close_catalog_private_dirs(memories_dir.parent)
 
     locks_root = Path(server_data_dir) / "locks"
     locks_root.mkdir(parents=True, exist_ok=True)

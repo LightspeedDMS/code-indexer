@@ -354,7 +354,8 @@ def telemetry_app_client(
                     "export_metrics": True,
                     "export_logs": True,
                     "machine_metrics_interval_seconds": _TELEMETRY_METRICS_EXPORT_INTERVAL_S,
-                }
+                },
+                "enabled_features": [],
             }
         )
     )

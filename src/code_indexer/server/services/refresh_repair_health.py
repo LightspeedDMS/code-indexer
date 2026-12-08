@@ -31,3 +31,16 @@ def unrepairable_refresh_health_reasons(registry: Any) -> List[str]:
             f"({type(exc).__name__}): repositories needing an operator cannot "
             f"be listed"
         ]
+
+
+def refresh_publication_health_reasons(registry: Any) -> List[str]:
+    """Report publication refusals with a stable reason while backoff is active."""
+    try:
+        refusals = registry.golden_repo_metadata.list_refresh_publication_refusals()
+        return [
+            f"Publication for {alias} deferred: {reason}" for alias, reason in refusals
+        ]
+    except Exception as exc:
+        return [
+            f"Golden-repo refresh publication state unreadable ({type(exc).__name__})"
+        ]

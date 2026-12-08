@@ -14,7 +14,7 @@ from typing import Iterator, List, Optional, Tuple
 import pytest
 
 from code_indexer.global_repos.meta_description_hook import set_debouncer
-from code_indexer.server.services.xray_pattern_service import XrayPatternService
+from cidx_xray.server.pattern_service import XrayPatternService
 
 MINIMAL_PATTERN_YAML = """\
 name: test-pattern

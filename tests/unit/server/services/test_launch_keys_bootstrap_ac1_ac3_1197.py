@@ -135,7 +135,6 @@ class TestAC1BootstrapKeysRemoved:
                 "voyage_ai_sinbin",
                 "cohere_sinbin",
                 "query_orchestration",
-                "memory_retrieval_config",
                 "lifecycle_analysis_config",
                 "codex_integration_config",
                 "elevation_enforcement_enabled",
@@ -178,6 +177,11 @@ class TestAC1BootstrapKeysRemoved:
                 "temporal_legacy_migration_config",  # Issue #1548 — runtime Web UI setting (legacy temporal shard relocation gates)
                 "indexing_watchdog_config",  # Bug #1530 — runtime Web UI setting (indexing watchdog thresholds)
                 "siem_delivery_config",  # runtime Web UI setting (SIEM delivery destination)
+                "trusted_gateway_config",
+                "semantic_backfill_sweep_config",
+                "control_plane_metadata_config",
+                "feature_settings",
+                "fts_backfill_sweep_config",
             }
         )
 

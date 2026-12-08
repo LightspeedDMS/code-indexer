@@ -1,13 +1,13 @@
 """Configuration management for Code Indexer."""
 
+from .utils.atomic_json import write_json_atomic
+from .utils.index_store import INDEX_DIRNAME, index_root
 import json
 import logging
-import os
-import tempfile
 import threading as _threading
 import yaml  # type: ignore
 from pathlib import Path
-from typing import List, Optional, Any, Literal, Tuple, Dict
+from typing import IO, List, Optional, Any, Literal, Tuple, Dict, Union
 
 from pydantic import (
     BaseModel,
@@ -19,71 +19,6 @@ from pydantic import (
 )
 
 logger = logging.getLogger(__name__)
-
-
-def write_json_atomic(
-    path: Path,
-    data: Any,
-    *,
-    trailing_newline: bool = False,
-    **dump_kwargs: Any,
-) -> None:
-    """Write JSON without exposing readers to a partial target file."""
-    path.parent.mkdir(parents=True, exist_ok=True)
-    target_exists = path.exists()
-    if target_exists:
-        target_stat = os.stat(path)
-        target_mode = target_stat.st_mode & 0o777
-        target_uid = target_stat.st_uid
-        target_gid = target_stat.st_gid
-    else:
-        target_mode = 0o644
-        target_uid = None
-        target_gid = None
-    tmp_fd, tmp_name = tempfile.mkstemp(dir=str(path.parent), suffix=".tmp")
-    try:
-        with os.fdopen(tmp_fd, "w") as destination:
-            json.dump(data, destination, **dump_kwargs)
-            if trailing_newline:
-                destination.write("\n")
-            destination.flush()
-            os.fsync(destination.fileno())
-        os.chmod(tmp_name, target_mode)
-        # Bug #1896 (P1, clustered staging): mkstemp+os.replace creates a
-        # NEW inode owned by the writer. Preserving mode alone is not
-        # enough when the writer runs as a different user than the file's
-        # real owner (e.g. the root auto-updater rewriting a code-indexer
-        # server's bootstrap config.json) -- the preserved (often 0600)
-        # mode plus writer (root) ownership locks the real owner out of
-        # its own config and crash-loops the server. Restore the
-        # PRE-EXISTING owner/group on the temp file before the replace.
-        # Only attempted when the target pre-existed (a brand-new file has
-        # no prior owner to preserve -- leave it writer-owned). A
-        # non-root writer replacing a file it already owns cannot chown
-        # to a different owner and does not need to -- degrade
-        # gracefully, matching the pre-#1894 in-place open("w") semantics.
-        if target_exists:
-            # target_uid/target_gid are always set (non-None) together with
-            # target_exists above; the assert only narrows the Optional[int]
-            # type for mypy and can never fail at runtime.
-            assert target_uid is not None and target_gid is not None
-            try:
-                os.chown(tmp_name, target_uid, target_gid)
-            except PermissionError:
-                logger.debug(
-                    "write_json_atomic: cannot chown %s to (%s, %s) -- "
-                    "non-root writer, keeping writer ownership",
-                    tmp_name,
-                    target_uid,
-                    target_gid,
-                )
-        os.replace(tmp_name, str(path))
-    except BaseException:
-        try:
-            os.unlink(tmp_name)
-        except OSError:
-            pass
-        raise
 
 
 # Story #1082 Scenario 3: codebase_dir mismatch WARNING de-spam.
@@ -765,7 +700,7 @@ class Config(BaseModel):
             ".next",
             ".nuxt",
             "dist-*",
-            ".code-indexer",
+            INDEX_DIRNAME,
         ],
         description="Directories to exclude from indexing",
     )
@@ -959,7 +894,7 @@ class ConfigCorruptionError(ValueError):
 class ConfigManager:
     """Manages configuration loading, saving, and validation."""
 
-    DEFAULT_CONFIG_PATH = Path(".code-indexer/config.json")
+    DEFAULT_CONFIG_PATH = index_root(Path(".")) / "config.json"
 
     # Daemon configuration defaults
     DAEMON_DEFAULTS = {
@@ -971,13 +906,33 @@ class ConfigManager:
         "eviction_check_interval_seconds": 60,
     }
 
-    def __init__(self, config_path: Optional[Path] = None):
+    def __init__(
+        self, config_path: Optional[Path] = None, project_root: Optional[Path] = None
+    ):
         self.config_path = config_path or self.DEFAULT_CONFIG_PATH
+        # The repository this config belongs to, when the caller knows it --
+        # discovery does: it found the config by asking the IndexStore about
+        # that very directory. See the project_root property.
+        self._project_root = project_root
         self._config: Optional[Config] = None
 
-    def load(self) -> Config:
+    @property
+    def project_root(self) -> Path:
+        """The repository this config describes.
+
+        Recorded at discovery when known. Otherwise derived from the config's
+        own location -- ``<repo>/.code-indexer/config.json`` -- which is true
+        only while the IndexStore keeps the index inside the repository (the
+        local backend). A store that relocates it (content seam step 2) must
+        record the root instead; this is the ONE place that derivation lives.
+        """
+        if self._project_root is not None:
+            return self._project_root
+        return self.config_path.parent.parent
+
+    def load(self, *, require_readable_rules: bool = False) -> Config:
         """Load configuration from file or create default with dynamic path resolution."""
-        if self.config_path.exists():
+        if require_readable_rules or self.config_path.exists():
             # Bug #1894 P2 review finding: only genuine corruption (invalid
             # JSON, or valid JSON that isn't a top-level object) is
             # classified as ConfigCorruptionError. PermissionError/OSError
@@ -1011,12 +966,11 @@ class ConfigManager:
                 path = Path(data["codebase_dir"])
                 if not path.is_absolute():
                     # If relative, resolve relative to config directory
-                    config_dir = self.config_path.parent.parent
-                    path = (config_dir / path).resolve()
+                    path = (self.project_root / path).resolve()
                 data["codebase_dir"] = str(path)
                 # Bug #1033: reconcile against actual config file location.
                 # On NFS clusters, nodes may mount the same share at different paths.
-                actual_dir = self.config_path.resolve().parent.parent
+                actual_dir = self.project_root.resolve()
                 if path.is_absolute() and actual_dir != path.resolve():
                     # Story #1082: the reconciliation (override) below is
                     # LOAD-BEARING and runs every load; only the WARNING is
@@ -1046,9 +1000,8 @@ class ConfigManager:
             # Config() defaults codebase_dir to Path(".") which is relative.
             # Resolve it against the project root (parent of .code-indexer/).
             if not self._config.codebase_dir.is_absolute():
-                config_dir = self.config_path.parent.parent
                 self._config.codebase_dir = (
-                    config_dir / self._config.codebase_dir
+                    self.project_root / self._config.codebase_dir
                 ).resolve()
         else:
             self._config = Config()
@@ -1059,8 +1012,12 @@ class ConfigManager:
             override_path = _find_override_file(project_root)
             if override_path:
                 try:
-                    self._config.override_config = _load_override_config(override_path)
+                    self._config.override_config = _load_override_config(
+                        override_path, require_readable=require_readable_rules
+                    )
                 except Exception as e:
+                    if require_readable_rules and isinstance(e, OSError):
+                        raise
                     logger.warning(
                         f"Failed to load override config from {override_path}: {e}"
                     )
@@ -1244,28 +1201,36 @@ code-indexer index --clear
         Returns:
             Path to config.json if found, None otherwise
         """
-        # Safely get current working directory with fallback
+        found = ConfigManager._discover(start_dir)
+        return found[0] if found else None
+
+    @staticmethod
+    def _search_start(start_dir: Optional[Path] = None) -> Path:
+        """Where discovery starts: ``start_dir``, else the cwd, else the temp dir."""
         if start_dir:
-            current = start_dir
-        else:
-            try:
-                current = Path.cwd()
-            except (FileNotFoundError, OSError):
-                # Working directory deleted - use temp directory as fallback
-                import tempfile
+            return Path(start_dir)
+        try:
+            return Path.cwd()
+        except (FileNotFoundError, OSError):
+            # Working directory deleted - use temp directory as fallback
+            import tempfile
 
-                current = Path(tempfile.gettempdir())
+            return Path(tempfile.gettempdir())
 
-        # Walk up the directory tree looking for .code-indexer/config.json
+    @staticmethod
+    def _discover(start_dir: Optional[Path] = None) -> Optional[Tuple[Path, Path]]:
+        """``(config_path, project_root)`` of the nearest project, from ONE walk.
+
+        The root is the ancestor whose index root held the config -- taken from
+        the same iteration that matched, never re-derived from the config path,
+        which with a relocated store would name the store, not the repository.
+        """
+        current = ConfigManager._search_start(start_dir)
         # CRITICAL: Must stop at first match to support nested projects
-        search_paths = [current] + list(current.parents)
-        for path in search_paths:
-            config_path = path / ".code-indexer" / "config.json"
+        for path in [current] + list(current.parents):
+            config_path = index_root(path) / "config.json"
             if config_path.exists():
-                # DEFENSIVE: Ensure we return immediately at first match
-                # This prevents any issues with continued searching
-                return config_path
-
+                return config_path, path
         return None
 
     @classmethod
@@ -1293,17 +1258,11 @@ code-indexer index --clear
         if start_path:
             current = Path(start_path).resolve()
         else:
-            try:
-                current = Path.cwd()
-            except (FileNotFoundError, OSError):
-                # Working directory deleted - use temp directory as fallback
-                import tempfile
-
-                current = Path(tempfile.gettempdir())
+            current = cls._search_start()
 
         # Walk up the directory tree looking for .code-indexer/config.json
         while current != current.parent:
-            config_dir = current / ".code-indexer"
+            config_dir = index_root(current)
             config_file = config_dir / "config.json"
 
             if config_file.exists():
@@ -1366,27 +1325,17 @@ code-indexer index --clear
             logger.debug(
                 f"Using CODEBASE_DIR environment variable override: {override_dir}"
             )
-            override_config_path = override_dir / ".code-indexer" / "config.json"
-            return cls(override_config_path)
+            override_config_path = index_root(override_dir) / "config.json"
+            return cls(override_config_path, project_root=override_dir)
 
-        # CRITICAL: Use find_config_path which stops at first match
-        config_path = cls.find_config_path(start_dir)
-        if config_path is None:
+        # CRITICAL: the first match, as find_config_path; the root comes with it
+        found = cls._discover(start_dir)
+        if found is None:
             # If no config found, use default path from the start directory
-            if start_dir:
-                start = start_dir
-            else:
-                try:
-                    start = Path.cwd()
-                except (FileNotFoundError, OSError):
-                    # Working directory deleted - use temp directory as fallback
-                    import tempfile
-
-                    start = Path(tempfile.gettempdir())
-            config_path = start / ".code-indexer" / "config.json"
-
-        # DEFENSIVE: Ensure we always return a ConfigManager with the first found config
-        return cls(config_path)
+            start = cls._search_start(start_dir)
+            found = (index_root(start) / "config.json", start)
+        config_path, project_root = found
+        return cls(config_path, project_root=project_root)
 
     @classmethod
     def load_verified_config(cls, target_dir: "Path") -> "Config":
@@ -1605,21 +1554,41 @@ code-indexer index --clear
         if daemon_config.get("socket_base"):
             socket_base = Path(daemon_config["socket_base"])
             ensure_socket_directory(socket_base, socket_mode)
-            repo_hash = generate_repo_hash(self.config_path.parent.parent)
+            repo_hash = generate_repo_hash(self.project_root)
             socket_path = socket_base / f"{repo_hash}.sock"
         else:
             # Use standard location
-            socket_path = generate_socket_path(
-                self.config_path.parent.parent, socket_mode
-            )
+            socket_path = generate_socket_path(self.project_root, socket_mode)
 
         # Create mapping file for debugging
-        create_mapping_file(self.config_path.parent.parent, socket_path)
+        create_mapping_file(self.project_root, socket_path)
 
         return socket_path
 
 
-def _load_override_config(override_path: Path) -> OverrideConfig:
+#: The repository-root file a project uses to adjust what cidx indexes.
+OVERRIDE_FILENAME = ".code-indexer-override.yaml"
+
+
+def load_index_config(
+    manager: ConfigManager,
+    *,
+    server_context: bool,
+    require_readable_rules: bool = False,
+) -> Config:
+    config = (
+        manager.load(require_readable_rules=True)
+        if require_readable_rules
+        else manager.load()
+    )
+    if server_context:
+        config.confine_to_codebase_root()
+    return config
+
+
+def _load_override_config(
+    override_path: Path, *, require_readable: bool = False
+) -> OverrideConfig:
     """Load override configuration from YAML file.
 
     Args:
@@ -1633,40 +1602,63 @@ def _load_override_config(override_path: Path) -> OverrideConfig:
     """
     try:
         with open(override_path, "r") as f:
-            data = yaml.safe_load(f)
-
-        if not isinstance(data, dict):
-            raise ValueError("Override config must be a YAML dictionary")
-
-        # Validate required fields exist
-        required_fields = [
-            "add_extensions",
-            "remove_extensions",
-            "add_exclude_dirs",
-            "add_include_dirs",
-            "force_include_patterns",
-            "force_exclude_patterns",
-        ]
-
-        missing_fields = [field for field in required_fields if field not in data]
-        if missing_fields:
-            raise ValueError(
-                f"Missing required fields in override config: {missing_fields}"
-            )
-
-        return OverrideConfig(
-            add_extensions=data["add_extensions"] or [],
-            remove_extensions=data["remove_extensions"] or [],
-            add_exclude_dirs=data["add_exclude_dirs"] or [],
-            add_include_dirs=data["add_include_dirs"] or [],
-            force_include_patterns=data["force_include_patterns"] or [],
-            force_exclude_patterns=data["force_exclude_patterns"] or [],
-        )
-
+            return _override_config_from_yaml(f)
     except yaml.YAMLError as e:
         raise Exception(f"Failed to parse override YAML file {override_path}: {e}")
     except Exception as e:
+        if require_readable and isinstance(e, OSError):
+            raise
         raise Exception(f"Failed to load override config from {override_path}: {e}")
+
+
+def override_config_from_bytes(data: bytes, origin: str) -> OverrideConfig:
+    """Parse an override file's bytes -- the same rules and errors as
+    ``_load_override_config``, with ``origin`` naming the file in the message.
+
+    For a repository that is not on this machine: a delegated indexing pass
+    fetches the repository's own override file through the content backend
+    (``FileFinder.set_manifest``) instead of the local probe in
+    ``ConfigManager.load``, which on such a pod never finds it.
+    """
+    try:
+        return _override_config_from_yaml(data)
+    except yaml.YAMLError as e:
+        raise Exception(f"Failed to parse override YAML file {origin}: {e}")
+    except Exception as e:
+        raise Exception(f"Failed to load override config from {origin}: {e}")
+
+
+def _override_config_from_yaml(stream: Union[bytes, IO[str]]) -> OverrideConfig:
+    """Parse and validate override YAML. Raises the raw YAML/ValueError."""
+    data = yaml.safe_load(stream)
+
+    if not isinstance(data, dict):
+        raise ValueError("Override config must be a YAML dictionary")
+
+    # Validate required fields exist
+    required_fields = [
+        "add_extensions",
+        "remove_extensions",
+        "add_exclude_dirs",
+        "add_include_dirs",
+        "force_include_patterns",
+        "force_exclude_patterns",
+    ]
+
+    missing_fields = [field for field in required_fields if field not in data]
+    if missing_fields:
+        raise ValueError(
+            f"Missing required fields in override config: {missing_fields}"
+        )
+
+    return OverrideConfig(
+        add_extensions=data["add_extensions"] or [],
+        remove_extensions=data["remove_extensions"] or [],
+        add_exclude_dirs=data["add_exclude_dirs"] or [],
+        add_include_dirs=data["add_include_dirs"] or [],
+        force_include_patterns=data["force_include_patterns"] or [],
+        force_exclude_patterns=data["force_exclude_patterns"] or [],
+    )
 
 
 def _find_override_file(start_dir: Path) -> Optional[Path]:
@@ -1683,7 +1675,7 @@ def _find_override_file(start_dir: Path) -> Optional[Path]:
     # Walk up the directory tree looking for .code-indexer-override.yaml
     search_paths = [current] + list(current.parents)
     for path in search_paths:
-        override_path = path / ".code-indexer-override.yaml"
+        override_path = path / OVERRIDE_FILENAME
         if override_path.exists():
             return override_path
 

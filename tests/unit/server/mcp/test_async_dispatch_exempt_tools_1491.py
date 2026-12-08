@@ -54,6 +54,10 @@ import pytest
 from code_indexer.server.auth.user_manager import User, UserRole
 from code_indexer.server.mcp.protocol import _invoke_handler
 
+
+pytestmark = pytest.mark.usefixtures("xray_dispatch_policy")
+
+
 _EXEMPT_TOOL_NAMES = [
     "xray_search",
     "xray_explore",

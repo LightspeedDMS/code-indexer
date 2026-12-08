@@ -62,13 +62,13 @@ _SEARCH_ARGS = {
 
 
 def test_mcp_xray_search_reports_cut(door_env):
-    from code_indexer.server.mcp.handlers.xray import handle_xray_search
+    from cidx_xray.server.mcp.xray import handle_xray_search
 
     _assert_cut(door_env.mcp(handle_xray_search, _SEARCH_ARGS, "alice"))
 
 
 def test_mcp_xray_explore_reports_cut(door_env):
-    from code_indexer.server.mcp.handlers.xray import handle_xray_explore
+    from cidx_xray.server.mcp.xray import handle_xray_explore
 
     _assert_cut(door_env.mcp(handle_xray_explore, _SEARCH_ARGS, "carol"))
 
@@ -88,7 +88,7 @@ def test_rest_xray_search_reports_cut(door_env):
 
 
 def test_batch_reports_cut_cell(door_env):
-    from code_indexer.server.mcp.handlers.xray_batch import handle_xray_search_batch
+    from cidx_xray.server.mcp.xray_batch import handle_xray_search_batch
 
     response = handle_xray_search_batch(
         {

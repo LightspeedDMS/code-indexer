@@ -27,6 +27,7 @@ import pytest
 
 from code_indexer.config import Config
 from code_indexer.services import smart_indexer as smart_indexer_module
+from code_indexer.services.git_topology_service import GitTopologyService
 from code_indexer.services.smart_indexer import SmartIndexer
 from code_indexer.storage.filesystem_vector_store import FilesystemVectorStore
 from code_indexer.storage.sqlite_chunk_store import ChunkStoreUnavailableError
@@ -55,6 +56,9 @@ def _indexer_over(store: FilesystemVectorStore, codebase_dir: Path) -> SmartInde
     indexer = SmartIndexer.__new__(SmartIndexer)
     indexer.vector_store_client = store
     indexer.config = Config(codebase_dir=codebase_dir)
+    indexer.git_topology_service = GitTopologyService(
+        codebase_dir, config=indexer.config
+    )
     return indexer
 
 

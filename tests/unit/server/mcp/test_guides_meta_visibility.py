@@ -17,7 +17,7 @@ import pytest
 
 from code_indexer.server.mcp.handlers import guides
 from code_indexer.server.storage.database_manager import DatabaseConnectionManager
-from code_indexer.server.wiki.wiki_cache import WikiCache
+from cidx_wiki.server.wiki_cache import WikiCache
 from tests.shared.cidx_meta_visibility_fixture import (
     ADMIN_USER,
     ALPHA,
@@ -87,7 +87,17 @@ def server(fx: CidxMetaFixture, tmp_path: Path) -> Iterator[SimpleNamespace]:
                 "get_config_service",
                 lambda: SimpleNamespace(get_config=lambda: config),
             )
-            yield state
+            from tests.unit.server._wiki_feature import (
+                wiki_context_installed,
+                wiki_tools_installed,
+            )
+
+            state.golden_repo_manager = golden
+            with (
+                wiki_tools_installed(),
+                wiki_context_installed(SimpleNamespace(state=state)),
+            ):
+                yield state
     finally:
         DatabaseConnectionManager.get_instance(str(wiki_db)).close_all()
 

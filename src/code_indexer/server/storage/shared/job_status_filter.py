@@ -16,3 +16,21 @@ _STATUSES_BY_FILTER = {"completed": ("completed", "completed_partial")}
 def statuses_for_filter(status_filter: str) -> Tuple[str, ...]:
     """The stored job statuses a non-empty status filter value selects."""
     return _STATUSES_BY_FILTER.get(status_filter, (status_filter,))
+
+
+def active_repo_job_query(
+    placeholder: str,
+    aliases: tuple[str, str],
+    operations: tuple[str, ...],
+    operation_prefix: str,
+) -> tuple[str, tuple[str, ...]]:
+    kinds = ", ".join([placeholder] * len(operations))
+    prefix = operation_prefix.replace("!", "!!").replace("%", "!%").replace("_", "!_")
+    return (
+        "SELECT 1 FROM background_jobs "
+        f"WHERE repo_alias IN ({placeholder}, {placeholder}) "
+        "AND status IN ('pending', 'running', 'resolving_prerequisites') "
+        f"AND (operation_type IN ({kinds}) OR operation_type LIKE {placeholder} ESCAPE '!') "
+        "LIMIT 1",
+        (*aliases, *operations, prefix + "%"),
+    )

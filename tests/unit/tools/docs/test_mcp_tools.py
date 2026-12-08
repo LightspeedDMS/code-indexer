@@ -4,11 +4,12 @@ import os
 import re
 import textwrap
 from pathlib import Path
-from typing import Dict
+from typing import Any, Dict
 
 import pytest
 
 from code_indexer.server.mcp.tools import TOOL_REGISTRY
+from tests.utils.in_tree_features import in_tree_feature_tools_installed
 from tools.docs import mcp_tools as gen
 
 _TOOL_HEADING = re.compile(r"^## `([a-z0-9_]+)`$", re.MULTILINE)
@@ -119,7 +120,15 @@ def test_real_docs_one_page_per_category(real_pages: Dict[str, str]) -> None:
     assert set(real_pages) == {"README.md"} | {f"{c}.md" for c in categories}
 
 
-def test_real_docs_every_registry_tool_listed_once(real_pages: Dict[str, str]) -> None:
+@pytest.fixture(scope="module")
+def shipped_registry() -> dict[str, dict[str, Any]]:
+    with in_tree_feature_tools_installed():
+        return dict(TOOL_REGISTRY)
+
+
+def test_real_docs_every_registry_tool_listed_once(
+    real_pages: Dict[str, str], shipped_registry: dict[str, dict[str, Any]]
+) -> None:
     loaded = gen.load_tools()
     names = []
     for page, text in real_pages.items():
@@ -128,23 +137,25 @@ def test_real_docs_every_registry_tool_listed_once(real_pages: Dict[str, str]) -
         for name in _TOOL_HEADING.findall(text):
             assert page == f"{loaded[name].category}.md", name
             names.append(name)
-    assert sorted(names) == sorted(TOOL_REGISTRY)
+    assert sorted(names) == sorted(shipped_registry)
     readme = real_pages["README.md"]
-    assert f"exposes {len(TOOL_REGISTRY)} MCP tools" in readme
+    assert f"covers {len(shipped_registry)} MCP tools" in readme
     indexed = _INDEX_LINE.findall(readme)
-    assert sorted(t for t, _, _ in indexed) == sorted(TOOL_REGISTRY)
+    assert sorted(t for t, _, _ in indexed) == sorted(shipped_registry)
     for tool, category, anchor in indexed:
         assert category == loaded[tool].category and anchor == tool
-    for name, tool in TOOL_REGISTRY.items():
+    for name, tool in shipped_registry.items():
         page = real_pages[f"{loaded[name].category}.md"]
         assert f"- Permission: `{tool['required_permission']}`" in page
 
 
-def test_real_docs_source_links_resolve(real_pages: Dict[str, str]) -> None:
+def test_real_docs_source_links_resolve(
+    real_pages: Dict[str, str], shipped_registry: dict[str, dict[str, Any]]
+) -> None:
     links = [
         link for page, text in real_pages.items() for link in _SOURCE_LINK.findall(text)
     ]
-    assert len(links) == len(TOOL_REGISTRY)
+    assert len(links) == len(shipped_registry)
     for link in links:
         assert not link.startswith("/")
         assert (gen.TARGET_DIR / link).resolve().is_file(), link
@@ -160,7 +171,7 @@ def test_synthetic_index(synthetic_docs: Path) -> None:
     pages = _synthetic_pages(synthetic_docs)
     assert set(pages) == {"README.md", "search.md", "tracing.md"}
     readme = pages["README.md"]
-    assert "exposes 3 MCP tools in 2 categories" in readme
+    assert "covers 3 MCP tools in 2 categories" in readme
     assert "| [search](search.md) | 2 | Code search tools |" in readme
     assert "| [tracing](tracing.md) | 1 |  |" in readme
     assert _INDEX_LINE.findall(readme) == [

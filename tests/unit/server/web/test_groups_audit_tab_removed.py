@@ -44,7 +44,12 @@ def page_app(tmp_path_factory) -> Iterator[Any]:
         "CIDX_SERVER_DATA_DIR": str(data_dir),
         "CIDX_DATA_DIR": str(data_dir / "cidx"),
     }
-    with patch.dict("os.environ", env):
+    with (
+        patch.dict("os.environ", env),
+        patch(
+            "code_indexer.server.services.fts_backfill.scheduler.FtsBackfillSweepScheduler.start"
+        ),
+    ):
         from code_indexer.server.services.config_service import reset_config_service
 
         reset_config_service()

@@ -5,7 +5,7 @@ cut. User documentation starts at [docs/README.md](docs/README.md).
 
 ## Prerequisites
 
-- Python 3.9 to 3.12 (`requires-python = ">=3.9,<3.13"`).
+- Python 3.10 to 3.12 (`requires-python = ">=3.10,<3.13"`).
 - git, and a C/C++ compiler plus Python headers (the `hnswlib` fork is built from source).
 - A Rust toolchain only if you touch `rust/`: `rustup` installs the pinned version from `rust/rust-toolchain.toml`
   automatically the first time `cargo` runs inside `rust/`.
@@ -169,8 +169,8 @@ RFC 5737 addresses). Never put credentials, hostnames or personal data in a comm
 
 | Job | Runs |
 |-----|------|
-| `lint` | `./lint.sh` on Python 3.9, with `ruff==0.14.1` (the version `.pre-commit-config.yaml` pins) and `mypy==1.18.2` (the pre-commit hook pins mypy v1.13.0, so the two can disagree). |
-| `test` | Three smoke-test files on Python 3.9, 3.10, 3.11 and 3.12. Not the full suite. |
+| `lint` | `./lint.sh` on Python 3.10, with `ruff==0.14.1` (the version `.pre-commit-config.yaml` pins) and `mypy==1.18.2` (the pre-commit hook pins mypy v1.13.0, so the two can disagree). |
+| `test` | Three smoke-test files on Python 3.10, 3.11 and 3.12. Not the full suite. |
 | `rust` | The full Rust test suite and clippy, with the toolchain pinned to match `rust/rust-toolchain.toml`. |
 | `create-tag` | On `development`, when `src/code_indexer/__init__.py` changed in the pushed commit and the jobs above passed. |
 | `create-release` | On `master`, under the same conditions: builds the package and creates the GitHub release `vX.Y.Z` with it (or uploads the build to that release if it already exists). |

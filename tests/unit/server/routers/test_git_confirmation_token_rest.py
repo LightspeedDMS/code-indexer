@@ -44,6 +44,7 @@ from tests.unit.server.services._git_confirm_helpers import (
     make_repo,
 )
 
+
 _ALIAS = "myrepo"
 _BASE = f"/api/v1/repos/{_ALIAS}/git"
 _BOGUS_TOKEN = "ZZZZZZ"

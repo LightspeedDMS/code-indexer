@@ -10,6 +10,7 @@ the caller passes in.
 from __future__ import annotations
 
 import hashlib
+import os
 import shutil
 import subprocess
 from dataclasses import dataclass
@@ -37,6 +38,7 @@ from tests.utils.sqlite_db_templates import copy_migrated_sqlite_db
 
 REPO = "my-repo"
 ALIAS = "my-repo-global"
+QUIET_MTIME = 1_000_000_000.0
 OLD_SNAPSHOT_NAME = "v_1000000000"
 GIT_REPO_URL = "https://git.example.com/org/my-repo.git"
 SNAPSHOT_MODES = ("clean", "corrupt", "none")
@@ -118,6 +120,16 @@ class Harness:
 
 def sha256_of(path: Path) -> str:
     return hashlib.sha256(path.read_bytes()).hexdigest()
+
+
+def age_source_files(harness: "Harness") -> None:
+    """No new data for a local:// repository: every visible source file gets
+    the same old mtime, so the files are never racily clean and a repeated
+    call leaves the identity the published manifest recorded unchanged.
+    Call it before the first refresh that publishes."""
+    for path in harness.source.iterdir():
+        if path.is_file() and not path.name.startswith("."):
+            os.utime(path, (QUIET_MTIME, QUIET_MTIME))
 
 
 def iter_chain(exc: Optional[BaseException]) -> Iterator[BaseException]:

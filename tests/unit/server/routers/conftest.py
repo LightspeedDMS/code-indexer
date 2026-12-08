@@ -4,10 +4,22 @@ Shared pytest fixtures for server router unit tests.
 
 from __future__ import annotations
 
+import importlib
 import subprocess
 from pathlib import Path
+from types import ModuleType
+from typing import Iterator
 
 import pytest
+
+
+@pytest.fixture
+def inline_misc() -> Iterator[ModuleType]:
+    module = importlib.import_module("code_indexer.server.routers.inline_misc")
+    module._reset_healthz_cache()
+    yield module
+    module.stop_healthz_refresher()
+    module._reset_healthz_cache()
 
 
 def _init_git_repo(repo_path: Path, content: str = "hello world\n") -> str:

@@ -14,9 +14,10 @@ permanently-broken upstream (e.g. corrupted DB) spams error logs at fixed cadenc
 """
 
 import ast
+import asyncio
 import inspect
 import logging
-import pathlib
+import os
 import textwrap
 import threading
 from unittest.mock import DEFAULT, Mock, patch
@@ -26,6 +27,9 @@ import pytest
 from code_indexer.global_repos.cleanup_manager import CleanupManager
 from code_indexer.global_repos.query_tracker import QueryTracker
 from code_indexer.global_repos.refresh_scheduler import RefreshScheduler
+from code_indexer.server.startup.control_plane_metadata_wiring import (
+    reconcile_startup_markers,
+)
 
 
 # ---------------------------------------------------------------------------
@@ -99,9 +103,10 @@ class TestBug734StartSurvivesCleanupException:
     Fix: wrap call in try/except, log at ERROR with exc_info=True, proceed to
     thread launch regardless.
 
-    The SUT is start() — we test that start() handles the exception properly.
-    We trigger the failure via pathlib.Path.glob, an external stdlib dependency
-    that cleanup_stale_write_mode_markers uses to enumerate marker files, without
+    The SUT is the server's startup path: start(initial_marker_cleanup=False),
+    then the startup marker cleanup in reconcile_startup_markers (the lifespan
+    runs both). We trigger the failure via os.scandir, an external stdlib
+    dependency the startup cleanup uses to enumerate marker files, without
     patching any method on RefreshScheduler itself.
     """
 
@@ -110,29 +115,30 @@ class TestBug734StartSurvivesCleanupException:
     ):
         """
         Create a .write_mode/ directory with a marker file so cleanup_stale_write_mode_markers
-        enters its real code path, then inject an OSError via pathlib.Path.glob.
+        enters its real code path, then inject an OSError via os.scandir.
 
-        Call start() — the scheduler thread MUST still be launched, the startup
-        cleanup failure MUST be logged at ERROR with exc_info, and the launched
-        loop MUST then run an iteration WITHOUT error (a loop that fails every
-        iteration is not a surviving scheduler).
+        Start as the server does — the scheduler thread MUST still be launched,
+        the startup cleanup failure MUST be logged at ERROR with exc_info, and
+        the launched loop MUST then run an iteration WITHOUT error (a loop that
+        fails every iteration is not a surviving scheduler).
         """
-        # Create a .write_mode/ dir with one marker so the method reaches glob()
+        # Create a marker so the real startup scan opens its directory.
         write_mode_dir = scheduler.golden_repos_dir / ".write_mode"
         write_mode_dir.mkdir(parents=True, exist_ok=True)
         (write_mode_dir / "test-alias.json").write_text(
             '{"entered_at": "2020-01-01T00:00:00"}'
         )
 
-        real_glob = pathlib.Path.glob
-        starter = threading.current_thread()
+        real_scandir = os.scandir
 
-        def raising_glob(self_path, pattern):
-            # Only start()'s startup cleanup fails; the loop thread's own
-            # periodic cleanup uses the real glob.
-            if threading.current_thread() is starter:
-                raise OSError("simulated glob failure during startup cleanup")
-            return real_glob(self_path, pattern)
+        def raising_scandir(directory):
+            # Only the startup cleanup fails; the scheduler thread's own
+            # periodic cleanup uses the real scandir.
+            if directory == write_mode_dir and (
+                threading.current_thread() is not scheduler._thread
+            ):
+                raise OSError("simulated startup marker scan failure")
+            return real_scandir(directory)
 
         iteration_reached = threading.Event()
 
@@ -142,24 +148,27 @@ class TestBug734StartSurvivesCleanupException:
 
         mock_registry.list_due_repos.side_effect = signal_due_query
 
-        with patch.object(pathlib.Path, "glob", raising_glob):
-            with caplog.at_level(logging.ERROR):
-                scheduler.start()
-        thread = scheduler._thread  # stop() resets the attribute
+        with (
+            patch.object(os, "scandir", raising_scandir),
+            caplog.at_level(logging.ERROR),
+        ):
+            scheduler.start(initial_marker_cleanup=False)
+            thread = scheduler._thread  # stop() resets the attribute
+            asyncio.run(reconcile_startup_markers(scheduler, None))
 
-        try:
-            # Thread must have been created and started despite the exception
-            assert thread is not None, (
-                "scheduler._thread is None — thread was never assigned after cleanup raised"
-            )
-            assert thread.is_alive(), (
-                "scheduler._thread exists but is not alive — thread never started"
-            )
-            assert iteration_reached.wait(timeout=10), (
-                "scheduler loop never reached its due-repo query"
-            )
-        finally:
-            scheduler.stop()
+            try:
+                # Thread must have been created and started despite the exception
+                assert thread is not None, (
+                    "scheduler._thread is None — thread was never assigned after cleanup raised"
+                )
+                assert thread.is_alive(), (
+                    "scheduler._thread exists but is not alive — thread never started"
+                )
+                assert iteration_reached.wait(timeout=10), (
+                    "scheduler loop never reached its due-repo query"
+                )
+            finally:
+                scheduler.stop()
         assert not thread.is_alive(), "scheduler thread did not exit"
 
         # The startup cleanup failure is logged at ERROR with exc_info
@@ -232,8 +241,12 @@ class TestBug730ScipGenerateHasTimeout:
 
     def test_bug_730_scip_generate_has_no_timeout(self):
         """
-        _index_source() source must NOT have a 'timeout' keyword argument on the
-        subprocess.run(scip_command, ...) call (Bug #1218).
+        The SCIP ``subprocess.run(scip_command, ...)`` call must NOT have a
+        'timeout' keyword argument (Bug #1218).
+
+        the related change (s05) extracted the local SCIP subprocess out of
+        ``_index_source`` into ``_run_source_scip`` (the local fallback of the
+        single delegated funnel), so this guard now inspects that method.
 
         Overarching SCIP timeouts caused large-repo indexing to be killed
         mid-flight, producing a partial/corrupt index.  The only legitimate
@@ -242,7 +255,7 @@ class TestBug730ScipGenerateHasTimeout:
         # Bug #2012: the SCIP subprocess runs via run_with_cancel(scip_command,
         # ...) -- plain subprocess.run without a job, cancellable under one.
         scip_calls = _find_scip_command_calls(
-            inspect.getsource(RefreshScheduler._index_source)
+            inspect.getsource(RefreshScheduler._run_source_scip)
         )
         assert len(scip_calls) == 1, "expected one scip_command invocation"
         for scip_call in scip_calls:

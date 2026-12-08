@@ -3,20 +3,43 @@ Composite repository file listing implementation.
 
 Provides file listing functionality for composite repositories,
 supporting Story 3.3 of the Server Composite Repository Activation epic.
+
+Under ``content_backend='delegated'`` the members are working copies on
+content-service: they are listed from the content seam's manifest
+(``_list_delegated_member``), never from this pod's disk. Known differences
+from a local walk, both because the manifest describes files only and never
+follows a symlink: a directory in a single-level listing reports the newest
+modification time of the files beneath it (locally: the directory's own),
+and a symlink is listed with its own size and time (locally: its target's).
 """
 
 from code_indexer.server.middleware.correlation import get_correlation_id
 
 import logging
+import os
 from dataclasses import dataclass
 from pathlib import Path
 from datetime import datetime
-from typing import Any, List, Optional
+from typing import Any, Dict, List, Optional, Tuple
 
 from ..models.activated_repository import ActivatedRepository
 from ..models.composite_file_models import FileInfo
+from ..services.composite_content import (
+    SKIPPED_DIRS,
+    composite_seam_source,
+    member_entries,
+    modified_from_ns,
+    plain_member_names,
+)
+from ..services.file_service import ContentSeamSource
+from ..storage.shared.content_backend import ContentEntry
 from ...proxy.config_manager import ProxyConfigManager
-from ...utils.path_confinement import is_readable_within_root, resolve_confined_path
+from ...utils.path_confinement import (
+    has_git_segment,
+    is_readable_within_root,
+    lexical_relative_path,
+    resolve_confined_path,
+)
 from ..services.cidx_meta_access.file_doors import (
     judge_app_request,
     visible_composite_entries,
@@ -134,15 +157,10 @@ def _walk_directory(
 def composite_activation(
     activated_repo_manager: Any, username: str, alias: str
 ) -> Optional[ActivatedRepository]:
-    """The caller's composite activation *alias*, or None when it is not a
-    composite or its record cannot be read (the door then serves it as a
-    regular activation)."""
-    try:
-        record = activated_repo_manager.get_repository(username, alias)
-        if record and record.get("is_composite", False):
-            return ActivatedRepository.from_dict(record)
-    except Exception as e:
-        logger.debug(f"Could not check composite status for {alias}: {e}")
+    """The caller's composite activation, or None for an absent or regular record."""
+    record = activated_repo_manager.get_repository(username, alias)
+    if record and record.get("is_composite", False):
+        return ActivatedRepository.from_dict(record)
     return None
 
 
@@ -178,7 +196,12 @@ def list_composite_components(
     repo: ActivatedRepository, path: str = "", recursive: bool = False
 ) -> List[ComponentListing]:
     """The listing of *path* inside every component, confined to it: a path
-    that leaves a component lists nothing from it, like a missing path."""
+    that leaves a component lists nothing from it, like a missing path.
+    """
+    source = composite_seam_source(repo.path)
+    if source is not None:
+        return _list_delegated_composite_files(repo, source, path, recursive)
+
     listings: List[ComponentListing] = []
     try:
         proxy_config = ProxyConfigManager(repo.path)
@@ -209,3 +232,98 @@ def list_composite_components(
             ComponentListing(repo_name, "" if base == "." else base, entries)
         )
     return listings
+
+
+def _delegated_member_prefix(member_root: Path, path: str) -> Optional[Tuple[str, ...]]:
+    """The directory a listing of *path* walks inside a delegated member, as
+    plain components; None when it leaves the member (or enters its ``.git``).
+
+    The lexical twin of :func:`_confined_target`: the member is not on this
+    pod, so ``..`` is collapsed and an absolute path replaces the member root
+    exactly as joining does locally, without reading anything here. Symlinks
+    are not followed (the manifest lists none as a directory).
+    """
+    if not path:
+        return ()
+    candidate = member_root / path
+    if os.path.normpath(candidate.absolute()) == os.path.normpath(
+        member_root.absolute()
+    ):
+        return ()
+    relative = lexical_relative_path(candidate, member_root)
+    if relative is None:
+        return None
+    parts = tuple(relative.split("/"))
+    return None if has_git_segment(parts) else parts
+
+
+def _list_delegated_composite_files(
+    repo: ActivatedRepository,
+    source: ContentSeamSource,
+    path: str,
+    recursive: bool,
+) -> List[ComponentListing]:
+    """``list_composite_components`` for members on content-service.
+
+    The member list is the registry's (``repo.discovered_repos``), so it does
+    not depend on this pod holding the composite's index state. Raises on any
+    backend failure (a member missing on content-service included).
+    """
+    listings: List[ComponentListing] = []
+    for repo_name in plain_member_names(repo.discovered_repos, repo.path):
+        prefix = _delegated_member_prefix(repo.path / repo_name, path)
+        if prefix is None:
+            continue
+        entries = member_entries(source, repo.path / repo_name)
+        member_files = _list_delegated_member(entries, repo_name, prefix, recursive)
+        # The base is the walked directory inside the member, exactly as the
+        # local walk reports it: entry paths are relative to it, and the
+        # catalog judgement (visible_composite_entries) judges base + path.
+        listings.append(ComponentListing(repo_name, "/".join(prefix), member_files))
+    return listings
+
+
+def _list_delegated_member(
+    entries: Tuple[ContentEntry, ...],
+    repo_prefix: str,
+    prefix: Tuple[str, ...],
+    recursive: bool,
+) -> List[FileInfo]:
+    """One member's listing from its manifest, shaped as ``_walk_directory``
+    shapes a local walk of ``<member>/<prefix>``."""
+    files: List[FileInfo] = []
+    children: Dict[str, datetime] = {}
+    for entry in entries:
+        parts = tuple(entry.path.split("/"))
+        if parts[: len(prefix)] != prefix or len(parts) == len(prefix):
+            continue
+        rel = parts[len(prefix) :]
+        if any(part in SKIPPED_DIRS for part in parts):
+            continue
+        modified = modified_from_ns(entry.mtime_ns, entry.path)
+        if recursive or len(rel) == 1:
+            files.append(
+                FileInfo(
+                    full_path=f"{repo_prefix}/{'/'.join(rel)}",
+                    name=rel[-1],
+                    size=entry.size,
+                    modified=modified,
+                    is_directory=False,
+                    component_repo=repo_prefix,
+                )
+            )
+            continue
+        newest = children.get(rel[0])
+        children[rel[0]] = modified if newest is None else max(newest, modified)
+    for name, newest_beneath in children.items():
+        files.append(
+            FileInfo(
+                full_path=f"{repo_prefix}/{name}",
+                name=name,
+                size=0,
+                modified=newest_beneath,
+                is_directory=True,
+                component_repo=repo_prefix,
+            )
+        )
+    return files

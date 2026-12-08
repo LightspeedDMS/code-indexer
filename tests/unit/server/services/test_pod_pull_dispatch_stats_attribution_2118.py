@@ -24,6 +24,9 @@ from code_indexer.server.services.embedding_stats_attribution import (
 from code_indexer.server.services.index_job_claim_loop import IndexJobClaimLoop
 from code_indexer.server.services.pod_pull_dispatch import build_index_dispatch
 
+import pytest
+
+
 _PREFIX = "--stats-attribution="
 _CLAIMED = "claimed-job-7"
 
@@ -102,6 +105,8 @@ def test_claimed_provider_index_job_records_its_job_id(tmp_path: Path) -> None:
     assert _stamped_job_ids(commands) == {_CLAIMED}
 
 
+# ^ why slow, not fast lane; src/code_indexer/server/services/fts_index_builder.py:ensure_fts_index runner = subprocess.run => real cidx
+@pytest.mark.slow
 def test_claimed_add_golden_repo_job_records_its_job_id(tmp_path: Path) -> None:
     clone = tmp_path / "golden-repos" / "example-repo"
     clone.mkdir(parents=True)

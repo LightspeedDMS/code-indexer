@@ -245,6 +245,7 @@ class TestOIDCManager:
         user = await manager.match_or_create_user(user_info)
 
         # Verify existing user is returned
+        assert user is not None
         assert user.username == "testuser"
         assert user.role == UserRole.NORMAL_USER
         user_manager.get_user.assert_called_once_with("testuser")
@@ -289,6 +290,7 @@ class TestOIDCManager:
         user = await manager.match_or_create_user(user_info)
 
         # Verify existing user is returned
+        assert user is not None
         assert user.username == "testuser"
         assert user.role == UserRole.NORMAL_USER
         user_manager.get_user_by_email.assert_called_once_with("test@example.com")
@@ -352,6 +354,7 @@ class TestOIDCManager:
         user = await manager.match_or_create_user(user_info)
 
         # Verify new user was created
+        assert user is not None
         assert user.username == "newuser"
         assert user.role == UserRole.NORMAL_USER
         user_manager.create_oidc_user.assert_called_once()

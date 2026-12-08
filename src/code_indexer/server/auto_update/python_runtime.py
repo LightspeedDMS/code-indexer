@@ -71,7 +71,7 @@ class RuntimeProvisionError(RuntimeError):
 def run_command(
     cmd: Sequence[str], timeout: Optional[float]
 ) -> "subprocess.CompletedProcess[str]":
-    return subprocess.run(list(cmd), capture_output=True, text=True, timeout=timeout)
+    return subprocess.run(cmd, capture_output=True, text=True, timeout=timeout)
 
 
 def parse_version(text: str) -> Tuple[int, ...]:

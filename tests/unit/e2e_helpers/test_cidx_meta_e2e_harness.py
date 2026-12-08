@@ -7,10 +7,26 @@ here without a server: the leak scan's request-echo handling.
 from __future__ import annotations
 
 import json
+from concurrent.futures import ThreadPoolExecutor
+from dataclasses import replace
 from datetime import datetime, timedelta, timezone
 from typing import Any, Dict, List, Tuple
+from unittest.mock import Mock
 
+import pytest
+from cidx_sdk import ToolContribution
+
+from code_indexer.server.features.loader import LoadedFeature
+from code_indexer.server.services.governed_call import (
+    get_query_embedding_cache,
+    set_query_embedding_cache,
+)
+from code_indexer.server.services.query_embedding_cache import (
+    CacheQualifier,
+    QueryEmbeddingCache,
+)
 from tests.e2e.cidx_meta_doors import search_echo
+from tests.e2e.cidx_meta_suite import CatalogDoorSuite
 from tests.e2e.cidx_meta_tool_recipes import (
     RECIPES,
     repository_tools,
@@ -31,6 +47,7 @@ from tests.e2e.log_audit_claims import (
     pattern,
 )
 from tests.shared.cidx_meta_visibility_fixture import ALPHA, CANARY
+from tests.utils import in_tree_features
 
 SUBMITTED = "settlement worker standalone"
 
@@ -220,6 +237,84 @@ class TestRepositoryToolAudit:
         unclassified = sorted(repository_tools() - set(RECIPES))
         assert not unclassified, f"tools without a catalog recipe: {unclassified}"
 
+    def test_in_memory_repository_tool_requires_a_recipe(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        name = "example_repository_lookup"
+        contribution = ToolContribution(
+            name,
+            lambda params, user: {},
+            f"""---
+name: {name}
+category: repos
+required_permission: query_repos
+tl_dr: Read the test repository
+inputSchema:
+  type: object
+  properties:
+    repository_alias:
+      type: string
+---
+A synthetic repository lookup.
+""",
+        )
+        features = in_tree_features.loaded_in_tree_features()
+        index = next(i for i, f in enumerate(features) if f.manifest.name == "depmap")
+        feature = features[index]
+        features[index] = replace(
+            feature,
+            contributions=replace(
+                feature.contributions,
+                tools=(*feature.contributions.tools, contribution),
+            ),
+        )
+        monkeypatch.setattr(
+            in_tree_features, "loaded_in_tree_features", lambda: features
+        )
+
+        assert repository_tools() - set(RECIPES) == {name}
+
+    def test_every_recipe_matches_a_repository_bearing_tool(self) -> None:
+        stale = sorted(set(RECIPES) - repository_tools())
+        assert not stale, f"recipes for tools that take no repository: {stale}"
+
+    def test_inventory_preserves_concurrent_cache_flush(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        features = in_tree_features.loaded_in_tree_features()
+        backend = Mock()
+        cache = QueryEmbeddingCache(backend=backend)
+        qualifier = CacheQualifier("voyage-ai", "sample-model", 3)
+        cache.record_hit("before-inventory", qualifier)
+
+        def flush_and_record_hit() -> None:
+            cache._flush_touches()
+            cache.record_hit("during-inventory", qualifier)
+
+        with ThreadPoolExecutor(max_workers=1) as worker:
+
+            def load_features() -> List[LoadedFeature]:
+                worker.submit(flush_and_record_hit).result(timeout=10)
+                backend.touch_last_used_batch.assert_called_once()
+                return features
+
+            monkeypatch.setattr(
+                in_tree_features, "loaded_in_tree_features", load_features
+            )
+            previous_cache = get_query_embedding_cache()
+            set_query_embedding_cache(cache)
+            try:
+                CatalogDoorSuite().test_every_repository_tool_has_a_catalog_recipe()
+            finally:
+                set_query_embedding_cache(previous_cache)
+
+        cache._flush_touches()
+        batches = backend.touch_last_used_batch.call_args_list
+        assert [[touch[0] for touch in batch.args[0]] for batch in batches] == [
+            ["before-inventory"],
+            ["during-inventory"],
+        ]
+
     def test_every_may_succeed_recipe_carries_a_control(self) -> None:
         vacuous = sorted(
             tool
@@ -239,7 +334,7 @@ _GIT_CONFIG_STDERR = "stderr='fatal: not in a git directory\\n'"
 # (logger, exact full message, a different message from the same logger)
 EXACT_ALLOWLISTED: List[Tuple[str, str, str]] = [
     (
-        "code_indexer.server.wiki.wiki_service",
+        "cidx_wiki.server.wiki_service",
         "Failed to parse front matter, treating as plain content",
         "Failed to parse front matter for /x/example.md: bad yaml",
     ),

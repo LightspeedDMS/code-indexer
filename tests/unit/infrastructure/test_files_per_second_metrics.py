@@ -25,9 +25,9 @@ from unittest.mock import Mock
 import uuid
 
 from ...conftest import get_local_tmp_dir
-from code_indexer.config import Config
+from code_indexer.config import Config, VoyageAIConfig
 from code_indexer.services.high_throughput_processor import HighThroughputProcessor
-from ..services.test_vector_calculation_manager import MockEmbeddingProvider
+from tests.shared.mock_providers import MockEmbeddingProvider
 
 
 class TestFilesPerSecondMetrics:
@@ -63,6 +63,8 @@ class TestClass_{i}:
 
         # Create mock config
         self.config = Mock(spec=Config)
+        self.config.embedding_provider = "voyage-ai"
+        self.config.voyage_ai = VoyageAIConfig()
         self.config.codebase_dir = self.temp_path
         self.config.exclude_dirs = []
         self.config.exclude_files = []

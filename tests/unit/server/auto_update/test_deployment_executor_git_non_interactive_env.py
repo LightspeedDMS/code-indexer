@@ -164,7 +164,7 @@ def _is_git_argv(node: ast.AST, git_names: Set[str]) -> bool:
     return False
 
 
-# safe.directory listing and add/replace, pull, two submodule updates,
+# safe.directory listing and add/replace, release gate, two submodule updates,
 # hnswlib clone, ls-files, pace-maker clone and pull.
 _KNOWN_GIT_CALLS = 9
 
@@ -180,6 +180,8 @@ def test_every_git_subprocess_call_passes_the_non_interactive_env() -> None:
         if not isinstance(func, (ast.FunctionDef, ast.AsyncFunctionDef)):
             continue
         git_names = _git_argv_names(func)
+        if func.name == "_run_release_git":
+            git_names.add("command")
         for call in ast.walk(func):
             if (
                 isinstance(call, ast.Call)

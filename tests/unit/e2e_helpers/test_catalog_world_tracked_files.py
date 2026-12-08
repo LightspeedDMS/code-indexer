@@ -365,3 +365,97 @@ def test_restore_of_an_untracked_catalog_needs_no_git(tmp_path: Path) -> None:
     assert head is None
     assert snapshot_catalog(root) == snapshot
     assert not (root / ".git").exists()
+
+
+def test_restore_counts_published_points_after_acquiring_the_catalog_lock(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from contextlib import contextmanager
+    from types import SimpleNamespace
+    from typing import Iterator
+    from unittest.mock import Mock
+
+    import httpx
+
+    from tests.e2e import cidx_meta_world as world
+    from tests.e2e.log_audit_claims import LogMark, utc_now
+
+    root = tmp_path / CATALOG
+    root.mkdir()
+    (root / "original.md").write_text("# Original\n")
+    snapshot = snapshot_catalog(root)
+    (root / "added.md").write_text("# Added\n")
+    store = _lock_store(tmp_path)
+    published = tmp_path / "published-points"
+    published.write_text("30")
+    admin = Mock()
+    admin.get_headers.return_value = {"Authorization": "Bearer fixture"}
+
+    @contextmanager
+    def acquire_after_pending_publish(
+        catalog_root: Path, lock_store: AliasLockStore, *args: float
+    ) -> Iterator[None]:
+        published.write_text("26")
+        with catalog_write_lock(catalog_root, lock_store, *args):
+            yield
+
+    def publish_restore(_client: httpx.Client, _admin: world.HeaderSource) -> str:
+        assert not store.is_held(CATALOG)
+        assert snapshot_catalog(root) == snapshot
+        published.write_text("5")
+        return "restore-job"
+
+    observations: list[tuple[int, bool]] = []
+
+    def published_snapshot(_client: httpx.Client, _admin: world.HeaderSource) -> Path:
+        return tmp_path / published.read_text()
+
+    def count_published(index: Path) -> dict[str, int]:
+        points = int(index.parents[1].name)
+        observations.append((points, store.is_held(CATALOG)))
+        return {"voyage-code-3": points}
+
+    claim = Mock()
+    monkeypatch.setattr(world, "catalog_write_lock", acquire_after_pending_publish)
+    monkeypatch.setattr(world, "wait_for_idle_catalog_refreshes", lambda *_: None)
+    monkeypatch.setattr(world, "open_log_mark", lambda *_: LogMark(0, utc_now()))
+    monkeypatch.setattr(world, "_published_catalog_snapshot", published_snapshot)
+    monkeypatch.setattr(world, "count_collection_points", count_published)
+    monkeypatch.setattr(
+        world,
+        "rest",
+        lambda *_args, **_kwargs: SimpleNamespace(
+            status=200,
+            body={
+                "jobs": [
+                    {
+                        "job_id": "restore-job",
+                        "operation_type": "global_repo_refresh",
+                        "result": {
+                            "alias": world.CATALOG_GLOBAL,
+                            "message": "Refresh complete",
+                            "covered_source": True,
+                            "source_indexing_started_at": utc_now().isoformat(),
+                            "published_snapshot": "5",
+                        },
+                    }
+                ]
+            },
+        ),
+    )
+    monkeypatch.setattr(world, "_catalog_refreshed_after", lambda *_: False)
+    monkeypatch.setattr(world, "refresh_catalog", publish_restore)
+    monkeypatch.setattr(world, "_claim_catalog_restore_shrinks", claim)
+
+    with httpx.Client() as client:
+        world._restore_and_refresh(
+            world.WorldLedger(client, admin, root, store), snapshot
+        )
+
+    claim.assert_called_once()
+    assert claim.call_args is not None
+    window, before, after = claim.call_args.args[-3:]
+    assert window.correlation_ids == {"restore-job"}
+    assert before == {"voyage-code-3": 26}
+    assert after == {"voyage-code-3": 5}
+    assert observations == [(26, True), (5, False)]

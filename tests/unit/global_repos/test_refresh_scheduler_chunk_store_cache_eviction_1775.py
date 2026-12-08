@@ -46,12 +46,22 @@ from code_indexer.storage.shared.chunk_store_cache import (
     get_global_chunk_store_cache,
     reset_global_chunk_store_cache,
 )
-from code_indexer.storage.sqlite_chunk_store import ChunkStore
+from tests.unit.global_repos.test_refresh_integrity_gate_1506 import (
+    _make_chunks_db_collection,
+)
 
 VECTOR = [0.1, 0.2, 0.3, 0.4]
-CHUNKS_DB_FILENAME = "chunks.db"
 PROVIDER_DIR = "voyage-code-3"
 INDEX_SUBPATH = Path(".code-indexer") / "index" / PROVIDER_DIR
+
+
+def _write_chunks_db_collection(collection_dir: Path, point_id: str) -> Path:
+    """A one-point CHUNKS_DB collection as the indexer leaves it: metadata,
+    store, then the committed layout discriminator."""
+    return _make_chunks_db_collection(
+        collection_dir,
+        [{"id": point_id, "vector": VECTOR, "payload": {"path": f"{point_id}.py"}}],
+    )
 
 
 def _make_versioned_snapshot(base: Path, repo: str, version: str, point_id: str):
@@ -61,17 +71,7 @@ def _make_versioned_snapshot(base: Path, repo: str, version: str, point_id: str)
     """
     snapshot_dir = base / ".versioned" / repo / version
     collection_dir = snapshot_dir / INDEX_SUBPATH
-    collection_dir.mkdir(parents=True, exist_ok=True)
-    db_path = collection_dir / CHUNKS_DB_FILENAME
-
-    store = ChunkStore(db_path)
-    try:
-        store.write_batch(
-            [{"id": point_id, "vector": VECTOR, "payload": {"path": f"{point_id}.py"}}]
-        )
-    finally:
-        store.close()
-
+    db_path = _write_chunks_db_collection(collection_dir, point_id)
     return str(db_path), str(collection_dir), str(snapshot_dir)
 
 
@@ -84,17 +84,7 @@ def _make_master_clone_chunk_store(golden_repos_dir: Path, repo: str, point_id: 
     """
     master_dir = golden_repos_dir / repo
     collection_dir = master_dir / INDEX_SUBPATH
-    collection_dir.mkdir(parents=True, exist_ok=True)
-    db_path = collection_dir / CHUNKS_DB_FILENAME
-
-    store = ChunkStore(db_path)
-    try:
-        store.write_batch(
-            [{"id": point_id, "vector": VECTOR, "payload": {"path": f"{point_id}.py"}}]
-        )
-    finally:
-        store.close()
-
+    db_path = _write_chunks_db_collection(collection_dir, point_id)
     return str(db_path), str(collection_dir), str(master_dir)
 
 
@@ -213,12 +203,10 @@ class TestRefreshSchedulerInvalidatesChunkStoreCache1775:
     ):
         alias_name = "my-repo-global"
         master_path = golden_repos_dir / "my-repo"
-        master_path.mkdir(parents=True, exist_ok=True)
-        # No chunks.db collections at master_path -- the integrity gate
-        # passes trivially (mirrors
-        # TestIntegrityGatePassProceedsAsBefore::
-        # test_no_chunks_db_collections_still_publishes in
-        # test_refresh_scheduler_integrity_gate_1506.py).
+        # The refreshed index the mocked _index_source would have left at
+        # master_path: a healthy refresh, never an emptied one (which the
+        # publish gate refuses unless the source is verified empty).
+        _write_chunks_db_collection(master_path / INDEX_SUBPATH, "p2")
 
         # OLD (current) snapshot -- a REAL, previously-published versioned
         # snapshot: what production has once the FIRST refresh has already

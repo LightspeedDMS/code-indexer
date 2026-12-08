@@ -66,15 +66,21 @@ def route_paths(app_or_router: Any) -> Set[str]:
     }
 
 
-def find_route(app_or_router: Any, path: str) -> Optional[Any]:
+def find_route(
+    app_or_router: Any, path: str, *, method: Optional[str] = None
+) -> Optional[Any]:
     """Return the leaf route registered at ``path``, or None.
 
-    Use when the assertion needs more than existence -- e.g. checking
-    ``route.methods`` to reject a misconfigured GET-only endpoint.
+    Supply ``method`` to distinguish routes registered at the same path.
     """
+    if method is not None:
+        method = method.upper()
     for prefix, route in _iter_prefixed(getattr(app_or_router, "routes", [])):
-        if prefix + route.path == path:
-            return route
+        if prefix + route.path != path:
+            continue
+        if method is not None and method not in (getattr(route, "methods", None) or ()):
+            continue
+        return route
     return None
 
 

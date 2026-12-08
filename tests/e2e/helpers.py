@@ -24,10 +24,35 @@ import re
 import subprocess
 import time
 from pathlib import Path
-from typing import Any
+from typing import Any, Protocol, overload
 
 import httpx
 import pytest
+from fastapi.testclient import TestClient
+
+
+class ClientResponse(Protocol):
+    @property
+    def status_code(self) -> int: ...
+
+    @property
+    def text(self) -> str: ...
+
+    def json(self, **kwargs: Any) -> Any: ...
+
+    def raise_for_status(self) -> ClientResponse: ...
+
+
+SyncClient = httpx.Client | TestClient
+
+#: Every feature distribution this repository ships. Each e2e server's
+#: bootstrap config.json enables them all, as a deployment that offers them
+#: does (``enabled_features``); without it the server would start with none
+#: of the X-Ray, SCIP, wiki, memory or dependency-map tools and pages.
+#: e2e-automation.sh reads the same file for the servers it starts.
+E2E_ENABLED_FEATURES: list[str] = json.loads(
+    (Path(__file__).parent / "enabled_features.json").read_text(encoding="utf-8")
+)
 
 logger = logging.getLogger(__name__)
 
@@ -65,15 +90,17 @@ def _guard(reason: str) -> None:
 
 
 def _xray_cli_path() -> Path:
-    """Return the expected path to the xray-cli release binary.
+    """Return the path the SERVER UNDER TEST will actually use for xray-cli.
 
-    The binary lives at rust/target/release/xray-cli relative to the repo root.
-    The repo root is two levels up from this file (tests/e2e/helpers.py ->
-    tests/e2e/ -> tests/ -> repo-root).
+    Delegates to the production resolver rather than re-deriving
+    rust/target/release/xray-cli from this file's location, so the gate and
+    the server can never disagree: when CIDX_XRAY_CLI_PATH points at a
+    prebuilt binary (a packaged/containerised install), these tests must RUN,
+    not skip because a source-tree build output happens to be absent.
     """
-    helpers_dir = Path(__file__).resolve().parent  # tests/e2e/
-    repo_root = helpers_dir.parent.parent  # repo root
-    return repo_root / "rust" / "target" / "release" / "xray-cli"
+    from cidx_xray.rust_backend import resolve_xray_cli_path
+
+    return resolve_xray_cli_path()
 
 
 def require_voyage_key() -> None:
@@ -116,8 +143,10 @@ def require_xray_cli() -> None:
     """Skip (or hard-fail in CI) when the xray-cli toolchain is absent.
 
     Two checks run in sequence:
-      1. rustc must be on PATH (the Rust toolchain must be installed).
-      2. rust/target/release/xray-cli must exist on disk (must have been built).
+      1. rustc must be on PATH -- not only to BUILD xray-cli, but because
+         xray-cli itself spawns rustc to compile each evaluator at query time.
+      2. The binary must exist at whatever path the backend resolves
+         (CIDX_XRAY_CLI_PATH, else rust/target/release/xray-cli).
 
     Raises:
         pytest.skip.Exception: Locally when either check fails.
@@ -143,7 +172,8 @@ def require_xray_cli() -> None:
     if not cli_path.exists():
         _guard(
             f"xray-cli binary not found at {cli_path} -- run "
-            "'cargo build --release' inside rust/ to build it."
+            "'cargo build --release -p xray-cli' inside rust/ to build it, "
+            "or set CIDX_XRAY_CLI_PATH to a prebuilt binary."
         )
 
 
@@ -558,17 +588,37 @@ def mcp_call(
     return body.get("result")
 
 
+@overload
 def rest_call(
     client: httpx.Client,
     method: str,
     path: str,
     token: str | None = None,
     **kwargs: Any,
-) -> httpx.Response:
-    """Send a REST request and return the raw httpx.Response.
+) -> httpx.Response: ...
+
+
+@overload
+def rest_call(
+    client: SyncClient,
+    method: str,
+    path: str,
+    token: str | None = None,
+    **kwargs: Any,
+) -> ClientResponse: ...
+
+
+def rest_call(
+    client: SyncClient,
+    method: str,
+    path: str,
+    token: str | None = None,
+    **kwargs: Any,
+) -> ClientResponse:
+    """Send a REST request and return the client's raw response.
 
     Args:
-        client: Shared httpx.Client bound to the server base URL.
+        client: HTTP client bound to the server under test.
         method: HTTP method string ("GET", "POST", "PUT", ...).
         path: URL path relative to the client base URL.
         token: JWT access token. When None the request is unauthenticated.
@@ -576,7 +626,7 @@ def rest_call(
                   (e.g. json=..., params=..., timeout=...).
 
     Returns:
-        The raw httpx.Response. Callers decide whether to call
+        The raw response. Callers decide whether to call
         response.raise_for_status().
 
     Raises:
@@ -593,7 +643,7 @@ def rest_call(
 
 
 def wait_for_job(
-    client: httpx.Client,
+    client: SyncClient,
     job_id: str,
     token: str | None = None,
     *,
@@ -606,7 +656,7 @@ def wait_for_job(
     completed, failed, or cancelled.
 
     Args:
-        client: Shared httpx.Client bound to the server base URL.
+        client: HTTP client bound to the server under test.
         job_id: The background job identifier returned by a prior API call.
         token: JWT access token.
         timeout: Maximum seconds to wait (must be > 0).

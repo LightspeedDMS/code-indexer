@@ -184,9 +184,22 @@ def _assert_recipe_control(tool: str, reply: Reply, admin: Caller) -> None:
     """A ``may_succeed`` recipe: visible content plus an admin control, or
     the admin control's exact answer where the catalog has nothing to show."""
     recipe = RECIPES[tool]
-    assert reply.ok, f"{tool} failed: {reply.snippet()}"
     control = admin.mcp(tool, _recipe_args(tool))
-    assert control.ok, f"{tool} admin control: {control.snippet()}"
+    if recipe.expect.get("success") is False:
+        error = (reply.body or {}).get("error")
+        assert reply.status < 400, f"{tool}: {reply.snippet()}"
+        assert control.status < 400, f"{tool} admin control: {control.snippet()}"
+        alias = recipe.args["repository_alias"]
+        assert isinstance(error, str) and error.startswith(
+            f"No SCIP index exists for '{alias}',"
+        ), f"{tool} did not report a missing SCIP index: {reply.snippet()}"
+        assert error == (control.body or {}).get("error"), (
+            reply.snippet(),
+            control.snippet(),
+        )
+    else:
+        assert reply.ok, f"{tool} failed: {reply.snippet()}"
+        assert control.ok, f"{tool} admin control: {control.snippet()}"
     if recipe.same_as_admin:
         for answer in (reply, control):
             body = answer.body if isinstance(answer.body, dict) else {}

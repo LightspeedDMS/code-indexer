@@ -23,6 +23,9 @@ from code_indexer.server.services.file_crud_service import (
 )
 from code_indexer.server.services.xray_pattern_authority import PatternWriter
 from code_indexer.server.logging_utils import format_error_log
+from code_indexer.server.services.activated_write_reindex import (
+    attach_reindex_outcome,
+)
 from code_indexer.server.routers import repo_access_http
 
 logger = logging.getLogger(__name__)
@@ -176,6 +179,7 @@ def create_file(
             access_for=_catalog_judge(http_request, alias, user),
             pattern_writer=_pattern_writer(http_request, user),
         )
+        attach_reindex_outcome(result, user.username, alias, [request.file_path])
         return CreateFileResponse(**result)
 
     except FileExistsError as e:
@@ -277,6 +281,7 @@ def edit_file(
             access_for=_catalog_judge(http_request, alias, user),
             pattern_writer=_pattern_writer(http_request, user),
         )
+        attach_reindex_outcome(result, user.username, alias, [file_path])
         return EditFileResponse(**result)
 
     except HashMismatchError as e:
@@ -375,6 +380,7 @@ def delete_file(
             access_for=_catalog_judge(http_request, alias, user),
             pattern_writer=_pattern_writer(http_request, user),
         )
+        attach_reindex_outcome(result, user.username, alias, [file_path])
         return DeleteFileResponse(**result)
 
     except WriteModeLockUnavailableError as e:

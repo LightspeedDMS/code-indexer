@@ -7,7 +7,7 @@ the group store it refuses to mint, leaving the agents without MCP access.
 """
 
 import inspect
-from typing import Iterator
+from typing import Iterator, cast
 
 import pytest
 
@@ -115,9 +115,7 @@ async def test_a_failed_startup_migration_is_logged_and_not_fatal(caplog) -> Non
 def test_lifespan_starts_the_migration_after_audit_is_bound() -> None:
     source = inspect.getsource(lifespan)
     audit_bound = source.index("group_manager.set_audit_service(audit_service)")
-    start = source.index(
-        "_start_analysis_agent_credential_migration(app, group_manager)"
-    )
+    start = source.index("_start_analysis_agent_credential_migration(app)")
     assert start > audit_bound
     assert "await _migrate_analysis_agent_credential()" not in source
     running = source.index("yield  # Server is now running")
@@ -194,9 +192,15 @@ class _Gated:
 def _started_migration(probe: _Gated) -> object:
     import types
 
-    MCPSelfRegistrationService.set_instance(probe)  # type: ignore[arg-type]
+    service = MCPSelfRegistrationService(
+        config_manager=None, mcp_credential_manager=None
+    )
+    MCPSelfRegistrationService.set_instance(service)
+    lifespan._wire_group_manager_into_mcp_self_registration(object())
     app = types.SimpleNamespace(state=types.SimpleNamespace())
-    lifespan._start_analysis_agent_credential_migration(app, object())
+    lifespan._start_analysis_agent_credential_migration(app)
+    # ^ order the scheduled migration first runs after this synchronous setup returns
+    MCPSelfRegistrationService.set_instance(cast(MCPSelfRegistrationService, probe))
     return app
 
 

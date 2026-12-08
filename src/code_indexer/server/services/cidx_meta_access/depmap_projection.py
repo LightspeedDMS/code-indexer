@@ -486,11 +486,17 @@ def _yaml_unfilterable(text: str) -> bool:
             if getattr(event, "tag", None) is not None:
                 return True
             if isinstance(event, (yaml.SequenceStartEvent, yaml.MappingStartEvent)):
-                flow = bool(event.flow_style)
-                open_collections.append(event.start_mark.line if flow else -1)
+                if event.flow_style:
+                    if event.start_mark is None:
+                        return True
+                    open_collections.append(event.start_mark.line)
+                else:
+                    open_collections.append(-1)
             elif isinstance(event, (yaml.SequenceEndEvent, yaml.MappingEndEvent)):
                 start = open_collections.pop()
-                if start >= 0 and event.end_mark.line != start:
+                if start >= 0 and (
+                    event.end_mark is None or event.end_mark.line != start
+                ):
                     return True
     except yaml.YAMLError:
         return True

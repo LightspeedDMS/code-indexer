@@ -24,7 +24,7 @@ _HANDLER_PARAMS = [
 @contextmanager
 def _metrics_for(module_name: str) -> Generator[MagicMock, None, None]:
     with patch(
-        f"code_indexer.server.mcp.handlers.xray.{module_name}.api_metrics_service"
+        f"cidx_xray.server.mcp.xray.{module_name}.api_metrics_service"
     ) as mock_metrics:
         yield mock_metrics
 
@@ -36,7 +36,7 @@ async def _run(
     futures: int,
     resolve: Optional[Any] = None,
 ) -> "tuple[Dict[str, Any], MagicMock]":
-    import code_indexer.server.mcp.handlers.xray as xray_mod
+    import cidx_xray.server.mcp.xray as xray_mod
 
     with _patched_xray_env_multi(success_future_count=futures):
         with _metrics_for(module_name) as mock_metrics:
@@ -46,7 +46,7 @@ async def _run(
                 )
             else:
                 with patch(
-                    f"code_indexer.server.mcp.handlers.xray.{module_name}._resolve_repo_path",
+                    f"cidx_xray.server.mcp.xray.{module_name}._resolve_repo_path",
                     side_effect=resolve,
                 ):
                     result = await getattr(xray_mod, handler_name)(
@@ -127,7 +127,7 @@ class TestXraySearchHandlersCountXray:
     async def test_accepted_search_whose_submission_fails_still_counts(
         self, handler_name, module_name, params
     ):
-        import code_indexer.server.mcp.handlers.xray as xray_mod
+        import cidx_xray.server.mcp.xray as xray_mod
 
         failing_tracker = MagicMock()
         failing_tracker.register_job.side_effect = RuntimeError("job store down")
@@ -145,7 +145,7 @@ class TestXraySearchHandlersCountXray:
         mock_metrics.increment_xray_search.assert_called_once_with(username="testuser")
 
 
-_BATCH = "code_indexer.server.mcp.handlers.xray_batch"
+_BATCH = "cidx_xray.server.mcp.xray_batch"
 _BATCH_SCANS = [
     {
         "driver_regex": r"def ",
@@ -174,7 +174,7 @@ def _batch_env(resolve: Any, bjm: MagicMock) -> Generator[MagicMock, None, None]
 def _run_batch(
     params: Dict[str, Any], resolve: Any
 ) -> "tuple[Dict[str, Any], MagicMock, MagicMock]":
-    from code_indexer.server.mcp.handlers.xray_batch import handle_xray_search_batch
+    from cidx_xray.server.mcp.xray_batch import handle_xray_search_batch
 
     bjm = MagicMock()
     bjm.submit_job.return_value = "batch-job"
@@ -230,7 +230,7 @@ class TestXraySearchBatchCountsXray:
         mock_metrics.increment_xray_search.assert_not_called()
 
     def test_accepted_batch_whose_submission_fails_still_counts(self):
-        from code_indexer.server.mcp.handlers.xray_batch import (
+        from cidx_xray.server.mcp.xray_batch import (
             handle_xray_search_batch,
         )
 

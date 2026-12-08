@@ -15,25 +15,26 @@ dependency_map_routes.py:
 
 Note (Story #927 Pass 2): status-tracking logic was extracted from
 _run_repair_with_feedback into _execute_repair_body. Tests scan the
-combined source of both functions so the assertions remain valid.
+combined source of the wrapper, body, and admitted repair execution.
 """
 
 import inspect
 
 
 def _get_repair_source() -> str:
-    """Return combined source of _run_repair_with_feedback and _execute_repair_body.
+    """Return combined source of registration, JobTracker, and shared tracking.
 
     After Story #927 Pass 2, status-tracking logic lives in _execute_repair_body.
     _run_repair_with_feedback is the registration wrapper that calls into it.
     Scanning both functions together preserves the logical ordering invariant:
     register_job (wrapper) precedes update_status (body) in the combined text.
     """
-    from code_indexer.server.web import dependency_map_routes
+    from cidx_depmap.server.web import routes as dependency_map_routes
+    from cidx_depmap.server.dep_map_repair_admission import _detect_and_repair
 
     wrapper_source = inspect.getsource(dependency_map_routes._run_repair_with_feedback)
     body_source = inspect.getsource(dependency_map_routes._execute_repair_body)
-    return wrapper_source + body_source
+    return wrapper_source + body_source + inspect.getsource(_detect_and_repair)
 
 
 class TestRepairJobStatusTransition:

@@ -62,10 +62,22 @@ import stat
 from dataclasses import dataclass, field
 from enum import Enum
 from pathlib import Path
-from typing import BinaryIO, Callable, List, Optional, Tuple
+from typing import (
+    BinaryIO,
+    Callable,
+    Dict,
+    List,
+    Literal,
+    Mapping,
+    Optional,
+    Tuple,
+    Union,
+    overload,
+)
 
 from code_indexer.storage.shared.chunk_layout import (
     ChunkLayout,
+    descend_multimodal_container,
     resolve_chunk_layout,
 )
 from code_indexer.storage.shared.collection_migration import (
@@ -81,6 +93,8 @@ from code_indexer.utils.file_locking import fsync_directory
 logger = logging.getLogger(__name__)
 
 _CHUNKS_DB_FILENAME = "chunks.db"
+# ^ invariant _INDEX_DISCOVERY != any collection name
+_INDEX_DISCOVERY = "."
 # Bug #2157: a restore streams into ".<name>.restore-tmp" beside the target;
 # the leading dot keeps it out of the "metadata*.json" glob.
 _RESTORE_TEMP_SUFFIX = ".restore-tmp"
@@ -88,6 +102,15 @@ _RESTORE_COPY_BUFFER_BYTES = 8 * 1024 * 1024
 # SQLite's per-database sidecar files: a restored chunks.db must never be
 # opened beside the discarded database's journal or WAL.
 _SQLITE_SIDECAR_SUFFIXES = ("-journal", "-wal", "-shm")
+
+#: A collection that keeps less than this share of its points is logged loudly.
+#: Only a collapse to ZERO is refused: a legitimate mass deletion would otherwise
+#: be refused on every later refresh too (the previous count never changes) and
+#: the repository would serve a stale index forever.
+_LARGE_DROP_KEEPS_LESS_THAN = 0.5
+
+REFRESH_COLLAPSE_REFUSAL_REASON = "source emptiness could not be verified"
+REFRESH_INTEGRITY_UNAVAILABLE_REASON = "publish integrity check inconclusive"
 
 
 @dataclass
@@ -132,29 +155,279 @@ class RefreshIntegrityGateResult:
     passed: bool
     checked_collections: List[Path] = field(default_factory=list)
     failures: List[CollectionIntegrityFailure] = field(default_factory=list)
+    collapse_refusals: Dict[str, str] = field(default_factory=dict)
+
+    @property
+    def failure_summary(self) -> str:
+        return "; ".join(
+            [f"{f.collection_dir}: {f.detail}" for f in self.failures]
+            + [f"{name}: {detail}" for name, detail in self.collapse_refusals.items()]
+        )
 
 
-def discover_chunks_db_collection_dirs(index_dir: Path) -> List[Path]:
-    """Return every immediate child of *index_dir* that resolves to
-    ``ChunkLayout.CHUNKS_DB``.
+def discover_chunks_db_collection_dirs(
+    index_dir: Path, *, unavailable: Optional[List[Path]] = None
+) -> List[Path]:
+    """Return collections under *index_dir* that resolve to ``CHUNKS_DB``.
 
-    Mirrors ``hnsw_orphan_sweep``'s own discovery convention: a collection
-    is a direct child directory of the index dir. A missing/non-directory
+    Collections live directly under the index or in its legacy multimodal
+    container. A missing/non-directory
     *index_dir* returns ``[]`` rather than raising -- a repo's very first
     refresh, or a refresh that produced no semantic collection at all
     (e.g. a purely-temporal repo), must not error here.
+
+    With *unavailable*, require a known layout and record any directories
+    whose discovery could not complete.
     """
     index_dir = Path(index_dir)
-    if not index_dir.exists() or not index_dir.is_dir():
+    try:
+        entries = sorted(index_dir.iterdir(), reverse=True)
+    except FileNotFoundError:
+        return []
+    except OSError as exc:
+        if unavailable is None:
+            if isinstance(exc, NotADirectoryError):
+                return []
+            raise
+        unavailable.append(index_dir)
+        logger.warning("Could not list collections in %s: %s", index_dir, exc)
         return []
 
     collections = []
-    for entry in sorted(index_dir.iterdir()):
-        if not entry.is_dir():
-            continue
-        if resolve_chunk_layout(entry) == ChunkLayout.CHUNKS_DB:
-            collections.append(entry)
+    while entries:
+        entry = entries.pop()
+        try:
+            if not stat.S_ISDIR(entry.stat().st_mode):
+                continue
+            if entry.parent == index_dir:
+                children = descend_multimodal_container(entry)
+                if children is not None:
+                    entries.extend(reversed(children))
+                    continue
+            layout = resolve_chunk_layout(
+                entry, require_readable=unavailable is not None
+            )
+            if layout == ChunkLayout.CHUNKS_DB:
+                collections.append(entry)
+        except (OSError, ValueError) as exc:
+            if unavailable is None:
+                if isinstance(exc, FileNotFoundError):
+                    continue
+                raise
+            unavailable.append(entry)
+            logger.warning(
+                "Could not determine collection layout for %s: %s", entry, exc
+            )
     return collections
+
+
+@overload
+def count_collection_points(
+    index_dir: Path, *, include_unreadable: Literal[False] = False
+) -> Dict[str, int]: ...
+
+
+@overload
+def count_collection_points(
+    index_dir: Path, *, include_unreadable: Literal[True]
+) -> Dict[str, Optional[int]]: ...
+
+
+def count_collection_points(
+    index_dir: Path, *, include_unreadable: bool = False
+) -> Union[Dict[str, int], Dict[str, Optional[int]]]:
+    """Read CHUNKS_DB point counts by index-relative collection path.
+
+    With *include_unreadable*, an unreadable count maps to None and failed
+    discovery adds an index-level marker. Otherwise only readable counts are
+    returned.
+    A missing index dir gives ``{}``.
+    """
+    counts: Dict[str, Optional[int]] = {}
+    unavailable: List[Path] = []
+    collections = discover_chunks_db_collection_dirs(
+        index_dir, unavailable=unavailable if include_unreadable else None
+    )
+    if unavailable:
+        counts[_INDEX_DISCOVERY] = None
+    _read_point_counts(
+        index_dir, collections, counts, include_unreadable=include_unreadable
+    )
+    return counts
+
+
+def _read_point_counts(
+    index_dir: Path,
+    collections: List[Path],
+    counts: Dict[str, Optional[int]],
+    *,
+    include_unreadable: bool,
+) -> None:
+    for collection_dir in collections:
+        key = collection_dir.relative_to(index_dir).as_posix()
+        chunks_db_path = collection_dir / _CHUNKS_DB_FILENAME
+        try:
+            with ChunkStore(chunks_db_path, read_only=True) as store:
+                counts[key] = store.count()
+        except Exception as exc:  # any read failure: the count is unknown
+            if include_unreadable:
+                counts[key] = None
+            logger.warning(
+                "Point count unavailable for %s: %s: %s",
+                chunks_db_path,
+                type(exc).__name__,
+                exc,
+            )
+
+
+class SourceEmptinessInconclusiveError(RuntimeError):
+    """The authoritative source listing could not reach a verdict."""
+
+
+def _repository_is_verified_empty(
+    source_index_dir: Path,
+    delegated_source_is_empty: Optional[Callable[[Path], Optional[bool]]],
+) -> bool:
+    from code_indexer.config import ConfigManager, load_index_config
+    from code_indexer.indexing.file_finder import FileFinder
+    from code_indexer.utils.index_store import index_root
+
+    state_dir = source_index_dir.parent
+    root = state_dir.parent
+    if source_index_dir.name != "index" or index_root(root) != state_dir:
+        return False
+    # ^ invariant a None verdict from delegated_source_is_empty => pod-local source
+    if delegated_source_is_empty is not None:
+        verified = delegated_source_is_empty(root)
+        if verified is not None:
+            return verified
+
+    config_path = state_dir / "config.json"
+    if not config_path.is_file():
+        return False
+    config = load_index_config(
+        ConfigManager(config_path),
+        server_context=True,
+        require_readable_rules=True,
+    )
+    finder = FileFinder(config, require_readable_gitignore=True)
+    return not finder.has_indexable_local_file()
+
+
+def _apply_publication_rule(
+    source_index_dir: Path,
+    previous_points: Optional[Mapping[str, Optional[int]]],
+    result: RefreshIntegrityGateResult,
+    job_id: Optional[str],
+    delegated_source_is_empty: Optional[Callable[[Path], Optional[bool]]],
+) -> None:
+    if not result.passed or previous_points is None:
+        return
+
+    refreshed_points: Dict[str, Optional[int]] = {}
+    _read_point_counts(
+        source_index_dir,
+        result.checked_collections,
+        refreshed_points,
+        include_unreadable=True,
+    )
+    names = (previous_points.keys() | refreshed_points.keys()) - {_INDEX_DISCOVERY}
+    possible_collapses = {
+        name for name in names if (refreshed_points.get(name) or 0) <= 0
+    }
+    if _INDEX_DISCOVERY in previous_points and not any(
+        (count or 0) > 0 for count in refreshed_points.values()
+    ):
+        possible_collapses.add(_INDEX_DISCOVERY)
+
+    for name in sorted(names - possible_collapses):
+        before, after = previous_points.get(name), refreshed_points.get(name)
+        if (
+            before is not None
+            and after is not None
+            and after < before * _LARGE_DROP_KEEPS_LESS_THAN
+        ):
+            logger.warning(
+                "Refresh shrank %s from %d to %d points in %s -- publishing, but "
+                "verify the repository really lost that much.",
+                name,
+                before,
+                after,
+                source_index_dir,
+                extra={"correlation_id": job_id},
+            )
+    if possible_collapses:
+        _apply_emptiness_proof(
+            source_index_dir,
+            previous_points,
+            refreshed_points,
+            result,
+            delegated_source_is_empty,
+            possible_collapses,
+        )
+
+
+def _apply_emptiness_proof(
+    source_index_dir: Path,
+    previous_points: Mapping[str, Optional[int]],
+    refreshed_points: Mapping[str, Optional[int]],
+    result: RefreshIntegrityGateResult,
+    delegated_source_is_empty: Optional[Callable[[Path], Optional[bool]]],
+    possible_collapses: set[str],
+) -> None:
+    refusal_reason = REFRESH_COLLAPSE_REFUSAL_REASON
+    try:
+        verified_empty = _repository_is_verified_empty(
+            source_index_dir, delegated_source_is_empty
+        )
+    except SourceEmptinessInconclusiveError as exc:
+        verified_empty = False
+        refusal_reason = str(exc)
+    except Exception as exc:
+        verified_empty = False
+        refusal_reason = "source discovery failed during emptiness proof"
+        logger.warning(
+            "Could not list %s to judge an emptied index: %s: %s",
+            source_index_dir.parent.parent,
+            type(exc).__name__,
+            exc,
+        )
+
+    for name in sorted(possible_collapses):
+        before = previous_points.get(name)
+        after = refreshed_points.get(name, 0 if name != _INDEX_DISCOVERY else None)
+        previous = (
+            f"was {before} points"
+            if before is not None
+            else "previous count unavailable"
+        )
+        outcome = "emptied" if after == 0 else "could not compare point counts for"
+        collection = "index discovery" if name == _INDEX_DISCOVERY else name
+        if verified_empty:
+            logger.info(
+                "Refresh %s %s (%s): the repository has "
+                "nothing left to index -- publishing.",
+                outcome,
+                collection,
+                previous,
+            )
+        else:
+            result.passed = False
+            detail = (
+                f"collection collapsed from {before} points to 0"
+                if before is not None and before > 0 and after == 0
+                else "possible collection collapse (index state unavailable)"
+            )
+            result.collapse_refusals[name] = (
+                f"{detail} -- refusing to publish an emptied index; {refusal_reason}"
+            )
+            logger.error(
+                "Refresh %s %s (%s): %s -- refusing to publish.",
+                outcome,
+                collection,
+                previous,
+                refusal_reason,
+            )
 
 
 class IntegrityVerdict(str, Enum):
@@ -181,9 +454,9 @@ def check_chunks_db_integrity(chunks_db_path: Path) -> Tuple[IntegrityVerdict, s
     ``PRAGMA integrity_check`` on a genuinely fresh, read-only connection.
     Never raises: a flush or check that fails is a verdict, not an error."""
     chunks_db_path = Path(chunks_db_path)
-    if not chunks_db_path.exists():
-        return IntegrityVerdict.INCONCLUSIVE, "chunks.db does not exist"
     try:
+        if not chunks_db_path.exists():
+            return IntegrityVerdict.INCONCLUSIVE, "chunks.db does not exist"
         with ChunkStore(chunks_db_path, durable_synchronous=True) as store:
             store.flush_durable()
     except Exception as exc:
@@ -433,6 +706,9 @@ def run_refresh_integrity_gate(
     healthy_index_dir: Optional[Path],
     before_restore: Optional[Callable[[], None]] = None,
     restore_missing_stores: bool = False,
+    previous_points: Optional[Mapping[str, Optional[int]]] = None,
+    job_id: Optional[str] = None,
+    delegated_source_is_empty: Optional[Callable[[Path], Optional[bool]]] = None,
 ) -> RefreshIntegrityGateResult:
     """Run the Bug #1506 durability-flush + integrity gate against every
     CHUNKS_DB collection under *source_index_dir* (the just-mutated
@@ -485,22 +761,47 @@ def run_refresh_integrity_gate(
     this cycle gracefully. A SHARDED_JSON-only collection set (no
     ``chunks.db`` anywhere) is a clean no-op pass (``passed=True``,
     ``checked_collections=[]``).
+
+    *previous_points* -- each collection's point count BEFORE this refresh
+    indexed (:func:`count_collection_points` of the published index). A
+    collection that may have lost all its points fails the gate unless the
+    authoritative source is verified empty.
     """
     result = RefreshIntegrityGateResult(passed=True)
 
-    collections = discover_chunks_db_collection_dirs(Path(source_index_dir))
+    unavailable: List[Path] = []
+    collections = discover_chunks_db_collection_dirs(
+        source_index_dir,
+        unavailable=unavailable if previous_points is not None else None,
+    )
+    for path in unavailable:
+        result.passed = False
+        result.failures.append(
+            CollectionIntegrityFailure(
+                collection_dir=path,
+                detail=f"could not discover collections or determine layout at {path}",
+                check_inconclusive=True,
+            )
+        )
     for collection_dir in collections:
         chunks_db_path = collection_dir / _CHUNKS_DB_FILENAME
         # Story #2126: discovered as CHUNKS_DB (its layout discriminator is
         # committed) yet without a store -- lost, never pending (#2119).
-        store_missing = restore_missing_stores and not chunks_db_path.exists()
-        if store_missing:
-            detail = "chunks.db of an established collection is missing"
-        else:
-            verdict, detail = check_chunks_db_integrity(chunks_db_path)
-            if verdict is IntegrityVerdict.HEALTHY:
-                result.checked_collections.append(collection_dir)
-                continue
+        store_missing = False
+        try:
+            store_missing = restore_missing_stores and not chunks_db_path.exists()
+            if store_missing:
+                verdict, detail = (
+                    IntegrityVerdict.INCONCLUSIVE,
+                    "chunks.db of an established collection is missing",
+                )
+            else:
+                verdict, detail = check_chunks_db_integrity(chunks_db_path)
+        except OSError as exc:
+            verdict, detail = _verdict_for_raised(exc, "checking chunks.db")
+        if verdict is IntegrityVerdict.HEALTHY:
+            result.checked_collections.append(collection_dir)
+            continue
 
         result.passed = False
         failure = CollectionIntegrityFailure(
@@ -532,7 +833,7 @@ def run_refresh_integrity_gate(
             )
 
         healthy_chunks_db_path = (
-            Path(healthy_index_dir) / collection_dir.name / _CHUNKS_DB_FILENAME
+            Path(healthy_index_dir) / chunks_db_path.relative_to(source_index_dir)
             if healthy_index_dir is not None
             else None
         )
@@ -694,4 +995,11 @@ def run_refresh_integrity_gate(
 
         result.failures.append(failure)
 
+    _apply_publication_rule(
+        Path(source_index_dir),
+        previous_points,
+        result,
+        job_id,
+        delegated_source_is_empty,
+    )
     return result

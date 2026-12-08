@@ -11,7 +11,7 @@ Code intelligence - find definitions, references, dependencies, and call chains 
 [SCIP] Trace execution paths from entry point to target symbol.
 
 - Permission: `query_repos`
-- Source: [scip/scip_callchain.md](../../../src/code_indexer/server/mcp/tool_docs/scip/scip_callchain.md)
+- Source: [scip/scip_callchain.md](../../../packages/features/cidx-scip/src/cidx_scip/server/tool_docs/scip_callchain.md)
 
 | Parameter | Type | Required | Description |
 |-----------|------|----------|-------------|
@@ -25,7 +25,7 @@ Code intelligence - find definitions, references, dependencies, and call chains 
 Get SCIP workspace cleanup history (admin only).
 
 - Permission: `manage_users`
-- Source: [scip/scip_cleanup_history.md](../../../src/code_indexer/server/mcp/tool_docs/scip/scip_cleanup_history.md)
+- Source: [scip/scip_cleanup_history.md](../../../packages/features/cidx-scip/src/cidx_scip/server/tool_docs/scip_cleanup_history.md)
 
 | Parameter | Type | Required | Description |
 |-----------|------|----------|-------------|
@@ -36,7 +36,7 @@ Get SCIP workspace cleanup history (admin only).
 Get SCIP workspace cleanup job status (admin only).
 
 - Permission: `manage_users`
-- Source: [scip/scip_cleanup_status.md](../../../src/code_indexer/server/mcp/tool_docs/scip/scip_cleanup_status.md)
+- Source: [scip/scip_cleanup_status.md](../../../packages/features/cidx-scip/src/cidx_scip/server/tool_docs/scip_cleanup_status.md)
 
 No parameters.
 
@@ -45,7 +45,7 @@ No parameters.
 Trigger SCIP workspace cleanup job (admin only).
 
 - Permission: `manage_users`
-- Source: [scip/scip_cleanup_workspaces.md](../../../src/code_indexer/server/mcp/tool_docs/scip/scip_cleanup_workspaces.md)
+- Source: [scip/scip_cleanup_workspaces.md](../../../packages/features/cidx-scip/src/cidx_scip/server/tool_docs/scip_cleanup_workspaces.md)
 
 No parameters.
 
@@ -54,7 +54,7 @@ No parameters.
 [SCIP] Get smart, curated file list for understanding a symbol in context.
 
 - Permission: `query_repos`
-- Source: [scip/scip_context.md](../../../src/code_indexer/server/mcp/tool_docs/scip/scip_context.md)
+- Source: [scip/scip_context.md](../../../packages/features/cidx-scip/src/cidx_scip/server/tool_docs/scip_context.md)
 
 | Parameter | Type | Required | Description |
 |-----------|------|----------|-------------|
@@ -68,7 +68,7 @@ No parameters.
 [SCIP] Find where a symbol is defined (class, function, method, variable).
 
 - Permission: `query_repos`
-- Source: [scip/scip_definition.md](../../../src/code_indexer/server/mcp/tool_docs/scip/scip_definition.md)
+- Source: [scip/scip_definition.md](../../../packages/features/cidx-scip/src/cidx_scip/server/tool_docs/scip_definition.md)
 
 | Parameter | Type | Required | Description |
 |-----------|------|----------|-------------|
@@ -82,7 +82,7 @@ No parameters.
 [SCIP Code Intelligence] Find what a symbol depends on (imports, calls, uses).
 
 - Permission: `query_repos`
-- Source: [scip/scip_dependencies.md](../../../src/code_indexer/server/mcp/tool_docs/scip/scip_dependencies.md)
+- Source: [scip/scip_dependencies.md](../../../packages/features/cidx-scip/src/cidx_scip/server/tool_docs/scip_dependencies.md)
 
 | Parameter | Type | Required | Description |
 |-----------|------|----------|-------------|
@@ -97,7 +97,7 @@ No parameters.
 [SCIP Code Intelligence] Find what depends on a symbol (reverse dependencies).
 
 - Permission: `query_repos`
-- Source: [scip/scip_dependents.md](../../../src/code_indexer/server/mcp/tool_docs/scip/scip_dependents.md)
+- Source: [scip/scip_dependents.md](../../../packages/features/cidx-scip/src/cidx_scip/server/tool_docs/scip_dependents.md)
 
 | Parameter | Type | Required | Description |
 |-----------|------|----------|-------------|
@@ -112,7 +112,7 @@ No parameters.
 [SCIP] Recursive impact analysis - find symbols and files affected by change.
 
 - Permission: `query_repos`
-- Source: [scip/scip_impact.md](../../../src/code_indexer/server/mcp/tool_docs/scip/scip_impact.md)
+- Source: [scip/scip_impact.md](../../../packages/features/cidx-scip/src/cidx_scip/server/tool_docs/scip_impact.md)
 
 | Parameter | Type | Required | Description |
 |-----------|------|----------|-------------|
@@ -125,7 +125,7 @@ No parameters.
 Get SCIP self-healing PR creation history (admin only).
 
 - Permission: `manage_users`
-- Source: [scip/scip_pr_history.md](../../../src/code_indexer/server/mcp/tool_docs/scip/scip_pr_history.md)
+- Source: [scip/scip_pr_history.md](../../../packages/features/cidx-scip/src/cidx_scip/server/tool_docs/scip_pr_history.md)
 
 | Parameter | Type | Required | Description |
 |-----------|------|----------|-------------|
@@ -136,7 +136,7 @@ Get SCIP self-healing PR creation history (admin only).
 [SCIP] Find all places where a symbol is used (imports, calls, instances).
 
 - Permission: `query_repos`
-- Source: [scip/scip_references.md](../../../src/code_indexer/server/mcp/tool_docs/scip/scip_references.md)
+- Source: [scip/scip_references.md](../../../packages/features/cidx-scip/src/cidx_scip/server/tool_docs/scip_references.md)
 
 | Parameter | Type | Required | Description |
 |-----------|------|----------|-------------|

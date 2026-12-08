@@ -61,3 +61,9 @@ def test_secrets_reach_neither_exporter_and_request_spans_stay_out_of_langfuse()
     for attribute in ("http.target", "http.url", "url.query", "/example"):
         assert attribute not in langfuse_text
     assert "example-trace" in langfuse_text
+    assert "example-tool" in langfuse_text
+    assert "example-session" in langfuse_text
+    assert "example-completed" in langfuse_text
+    assert "example-output" in langfuse_text
+    # Completion metadata is trace-level, as update_current_trace wrote it on 3.x.
+    assert "langfuse.trace.metadata.outcome" in langfuse_text

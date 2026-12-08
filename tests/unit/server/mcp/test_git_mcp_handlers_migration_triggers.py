@@ -43,7 +43,7 @@ REPO_ALIAS = "test-repo"
 @pytest.fixture
 def activated_clone(tmp_path: Path) -> Path:
     """A real activated clone at ``<activated_repos_dir>/<user>/<alias>``
-    whose stored origin carries credentials: pull and fetch remove them from
+    whose stored origin carries credentials: push, pull and fetch remove them from
     the stored URL before any network call, so the clone must exist."""
     clone = tmp_path / "activated-repos" / USERNAME / REPO_ALIAS
     clone.mkdir(parents=True)
@@ -56,7 +56,9 @@ def activated_clone(tmp_path: Path) -> Path:
 
 
 @pytest.fixture
-def real_git_service_with_mocked_migration(activated_clone: Path):
+def real_git_service_with_mocked_migration(
+    activated_clone: Path, monkeypatch: pytest.MonkeyPatch
+):
     """
     Create REAL GitOperationsService with migration trigger mocked.
 
@@ -73,36 +75,50 @@ def real_git_service_with_mocked_migration(activated_clone: Path):
     )
 
     # Mock only the migration trigger method
-    service._trigger_migration_if_needed = MagicMock()
+    monkeypatch.setattr(service, "_trigger_migration_if_needed", MagicMock())
 
     # Mock the low-level git methods to avoid actual git operations
-    service.git_push = MagicMock(
-        return_value={
-            "success": True,
-            "pushed_commits": 2,
-            "remote": "origin",
-            "branch": "main",
-        }
+    monkeypatch.setattr(
+        service,
+        "git_push",
+        MagicMock(
+            return_value={
+                "success": True,
+                "pushed_commits": 2,
+                "remote": "origin",
+                "branch": "main",
+            }
+        ),
     )
-    service.git_pull = MagicMock(
-        return_value={
-            "success": True,
-            "fetched_commits": 1,
-            "remote": "origin",
-            "branch": "main",
-        }
+    monkeypatch.setattr(
+        service,
+        "git_pull",
+        MagicMock(
+            return_value={
+                "success": True,
+                "fetched_commits": 1,
+                "remote": "origin",
+                "branch": "main",
+            }
+        ),
     )
-    service.git_fetch = MagicMock(
-        return_value={
-            "success": True,
-            "refs_updated": 3,
-            "remote": "origin",
-        }
+    monkeypatch.setattr(
+        service,
+        "git_fetch",
+        MagicMock(
+            return_value={
+                "success": True,
+                "refs_updated": 3,
+                "remote": "origin",
+            }
+        ),
     )
 
     # Mock activated_repo_manager to return the real clone's path
-    service.activated_repo_manager.get_activated_repo_path = MagicMock(
-        return_value=str(activated_clone)
+    monkeypatch.setattr(
+        service.activated_repo_manager,
+        "get_activated_repo_path",
+        MagicMock(return_value=str(activated_clone)),
     )
 
     return service
@@ -138,7 +154,7 @@ class TestGitPushMigrationTrigger:
     """Test that git_push handler triggers migration (Bug #639)."""
 
     def test_git_push_calls_wrapper_method(
-        self, mock_user, real_git_service_with_mocked_migration, mock_repo_manager
+        self, mock_user, real_git_service_with_mocked_migration, activated_clone
     ):
         """
         Test that git_push MCP handler calls _trigger_migration_if_needed before push.
@@ -166,7 +182,7 @@ class TestGitPushMigrationTrigger:
                 "code_indexer.server.mcp.handlers._get_pat_credential_for_remote"
             ) as mock_get_pat,
         ):
-            mock_resolve.return_value = ("/tmp/test-repo", None)
+            mock_resolve.return_value = (str(activated_clone), None)
             mock_get_pat.return_value = (
                 {
                     "token": "ghp_test",
@@ -194,12 +210,12 @@ class TestGitPushMigrationTrigger:
 
             # Verify it was called with correct parameters
             call_args = real_git_service_with_mocked_migration._trigger_migration_if_needed.call_args
-            assert call_args[0][0] == "/tmp/test-repo"  # repo_path
+            assert call_args[0][0] == str(activated_clone)  # repo_path
             assert call_args[0][1] == "testuser"  # username
             assert call_args[0][2] == "test-repo"  # repo_alias
 
     def test_git_push_migration_trigger_called_before_push(
-        self, mock_user, real_git_service_with_mocked_migration, mock_repo_manager
+        self, mock_user, real_git_service_with_mocked_migration, activated_clone
     ):
         """
         Test that migration trigger is called BEFORE git_push_with_pat operation.
@@ -232,7 +248,7 @@ class TestGitPushMigrationTrigger:
                 "code_indexer.server.mcp.handlers._get_pat_credential_for_remote"
             ) as mock_get_pat,
         ):
-            mock_resolve.return_value = ("/tmp/test-repo", None)
+            mock_resolve.return_value = (str(activated_clone), None)
             mock_get_pat.return_value = (
                 {
                     "token": "ghp_test",

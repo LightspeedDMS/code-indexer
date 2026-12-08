@@ -951,9 +951,7 @@ class TestBuildSnapshotManagerActivatedReposParam:
 # ---------------------------------------------------------------------------
 
 
-_ONTAP_CLIENT_PATH = (
-    "code_indexer.server.storage.shared.ontap_flexclone_client.OntapFlexCloneClient"
-)
+_ONTAP_CLIENT_PATH = "cidx_backend_workspace.clone.OntapFlexCloneClient"
 
 
 class TestOntapBackend:

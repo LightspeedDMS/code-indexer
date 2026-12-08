@@ -51,8 +51,8 @@ from .depmap_projection import MetaProjector, render_line_aligned
 from .history_policy import _may_serve_catalog
 from .membership import ParticipantsReader, request_participants_reader
 from .path_policy import (
-    DEP_MAP_DIR,
     Decision,
+    catalog_dep_map_dir,
     DecisionKind,
     classify,
     may_be_served_unchanged,
@@ -103,13 +103,21 @@ class CatalogFileView:
     may_write: bool = False
     _participants: Optional[ParticipantsReader] = None
     _projector: Optional[MetaProjector] = None
+    _dep_map: Optional[Path] = None
+
+    def _dep_map_dir(self) -> Path:
+        """``catalog_dep_map_dir`` of the served root, resolved once per
+        request (the read mirror under a delegated content backend)."""
+        if self._dep_map is None:
+            self._dep_map = catalog_dep_map_dir(self.root)
+        return self._dep_map
 
     def _meta_projector(self) -> MetaProjector:
         """The request's projector; its model also answers membership."""
         if self._projector is None:
             self._projector = MetaProjector(
                 self.vis,
-                dep_map_dir=self.root / DEP_MAP_DIR,
+                dep_map_dir=self._dep_map_dir(),
                 universe=process_alias_universe(self.registry),
             )
         return self._projector
@@ -117,7 +125,7 @@ class CatalogFileView:
     def _members(self, domain: str) -> Optional[FrozenSet[str]]:
         if self._participants is None:
             self._participants = request_participants_reader(
-                self.root / DEP_MAP_DIR, lambda: self._meta_projector().model()
+                self._dep_map_dir(), lambda: self._meta_projector().model()
             )
         return self._participants(domain)
 
@@ -495,7 +503,11 @@ _WRITABLE = frozenset({DecisionKind.ALLOW, DecisionKind.MEMORY})
 
 
 def refuse_hidden_catalog_writes(
-    repo_path: str, paths: List[str], access: Optional[CatalogFileAccess]
+    repo_path: str,
+    paths: List[str],
+    access: Optional[CatalogFileAccess],
+    *,
+    resolve_links: bool = True,
 ) -> None:
     """Refuse a write into *repo_path* unless the caller sees every one of
     *paths* unchanged (ALLOW or MEMORY), decided on the canonical path
@@ -503,7 +515,8 @@ def refuse_hidden_catalog_writes(
     descriptions and dependency-map documents are refused alike, from the
     path shape alone (no membership model or catalog file is read). A full
     catalog writer may also write every path their read view does not deny.
-    Unrestricted requests pass unchanged.
+    Unrestricted requests pass unchanged. Use the requested path spelling
+    when the selected writer confines links on another machine.
 
     Raises:
         PermissionError: ``CATALOG_WRITE_REFUSAL``, identical whether or not
@@ -514,7 +527,7 @@ def refuse_hidden_catalog_writes(
     if view is None:
         return
     full = full_catalog_writer(view)
-    if not all(_writable(view, path, full) for path in paths):
+    if not all(_writable(view, path, full, resolve_links) for path in paths):
         raise PermissionError(CATALOG_WRITE_REFUSAL)
 
 
@@ -563,12 +576,14 @@ def restricted_catalog_view_applies(
     )
 
 
-def _writable(view: CatalogFileView, path: str, full: bool) -> bool:
+def _writable(
+    view: CatalogFileView, path: str, full: bool, resolve_links: bool
+) -> bool:
     """*full*: the caller is a full catalog writer, who may write every path
     their read view does not deny; anyone else only paths served
     unchanged."""
-    canonical = view._canonical(path)
-    if canonical is None:
+    canonical = view._canonical(path) if resolve_links else path
+    if not canonical:
         return False
     if full:
         return view.decide(canonical).kind is not DecisionKind.DENY

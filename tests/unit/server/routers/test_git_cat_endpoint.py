@@ -24,6 +24,7 @@ from fastapi.testclient import TestClient
 from code_indexer.server.app import app
 from code_indexer.server.auth.dependencies import get_current_user
 
+
 # Expected keys in the git/cat response
 _EXPECTED_KEYS = {"content", "path", "size", "rev"}
 

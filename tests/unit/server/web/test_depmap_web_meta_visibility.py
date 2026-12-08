@@ -20,7 +20,11 @@ from fastapi.responses import Response
 from fastapi.testclient import TestClient
 
 from code_indexer.server.web import auth as web_auth
-from code_indexer.server.web.dependency_map_routes import dependency_map_router
+from cidx_depmap.server.web.routes import dependency_map_router
+from tests.unit.server._depmap_feature import (
+    depmap_context_installed,
+    install_depmap_service,
+)
 from tests.shared.cidx_meta_visibility_fixture import (
     ADMIN_USER,
     ALPHA,
@@ -48,33 +52,23 @@ def fx(tmp_path_factory: pytest.TempPathFactory) -> CidxMetaFixture:
 
 
 def _web(fx: CidxMetaFixture, monkeypatch: pytest.MonkeyPatch) -> Web:
-    # Imported first: importing the server app initialises the global
-    # session manager, which the test manager then replaces.
-    from code_indexer.server import app as server_app_module
-
-    server_app = server_app_module.app  # constructed lazily on first access
     manager = web_auth.SessionManager("test-secret", SimpleNamespace(host="127.0.0.1"))
     monkeypatch.setattr(web_auth, "_session_manager", manager)
     app = FastAPI()
     app.include_router(dependency_map_router, prefix="/admin")
     dep_map_service = SimpleNamespace(cidx_meta_read_path=fx.root)
-    app.state.dependency_map_service = dep_map_service
     app.state.access_filtering_service = fx.access_service
     app.state.backend_registry = SimpleNamespace(global_repos=fx.registry)
-    # In production request.app IS the server app; mirror its state there.
-    monkeypatch.setattr(
-        server_app.state,
-        "dependency_map_service",
-        dep_map_service,
-        raising=False,
-    )
+    install_depmap_service(monkeypatch, dep_map_service)
     return app, manager
 
 
 @pytest.fixture
 def web(fx: CidxMetaFixture) -> Iterator[Web]:
     with pytest.MonkeyPatch.context() as monkeypatch:
-        yield _web(fx, monkeypatch)
+        app, manager = _web(fx, monkeypatch)
+        with depmap_context_installed(app):
+            yield app, manager
 
 
 def _client(web: Web, username: str, role: str) -> TestClient:
@@ -163,11 +157,12 @@ def test_grants_are_read_fresh_from_the_access_service(tmp_path: Path) -> None:
     fixture = _build_fixture(tmp_path)
     with pytest.MonkeyPatch.context() as monkeypatch:
         web = _web(fixture, monkeypatch)
-        client = _restricted(web)
-        before = client.get("/admin/partials/depmap-domain-explorer").text
-        assert "inventory" not in before
-        team = fixture.group_manager.get_group_by_name("fixture-team")
-        assert team is not None
-        fixture.group_manager.grant_repo_access(GAMMA, team.id, granted_by="test")
-        after = client.get("/admin/partials/depmap-domain-explorer").text
-        assert "inventory" in after
+        with depmap_context_installed(web[0]):
+            client = _restricted(web)
+            before = client.get("/admin/partials/depmap-domain-explorer").text
+            assert "inventory" not in before
+            team = fixture.group_manager.get_group_by_name("fixture-team")
+            assert team is not None
+            fixture.group_manager.grant_repo_access(GAMMA, team.id, granted_by="test")
+            after = client.get("/admin/partials/depmap-domain-explorer").text
+            assert "inventory" in after

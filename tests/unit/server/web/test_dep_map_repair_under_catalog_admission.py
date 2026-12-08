@@ -14,19 +14,29 @@ Claude dispatcher and server config it would otherwise wire.
 
 from __future__ import annotations
 
+import logging
 import os
+import sqlite3
 import stat
+from contextlib import closing
 from pathlib import Path
 from types import SimpleNamespace
-from typing import Any, Iterator, List
+from typing import Any, Iterator, List, NamedTuple
 
 import pytest
 
 from code_indexer.global_repos.refresh_scheduler import RefreshScheduler
-from code_indexer.server.services.dep_map_health_detector import DepMapHealthDetector
-from code_indexer.server.services.dep_map_index_regenerator import IndexRegenerator
-from code_indexer.server.services.dep_map_repair_executor import DepMapRepairExecutor
-from code_indexer.server.web import dependency_map_routes
+from cidx_depmap.server.dep_map_health_detector import DepMapHealthDetector
+from cidx_depmap.server.dep_map_index_regenerator import IndexRegenerator
+from cidx_depmap.server.dep_map_repair_executor import DepMapRepairExecutor
+from code_indexer.server.services.job_tracker import JobTracker
+from code_indexer.server.storage.database_manager import (
+    DatabaseSchema,
+)
+from code_indexer.server.storage.sqlite_backends.dependency_map_tracking_backend import (
+    DependencyMapTrackingBackend,
+)
+from cidx_depmap.server.web import routes as dependency_map_routes
 from tests.unit.server.services.test_dep_map_repair_json_backfill import (
     _make_domain_md,
     _make_domains_json,
@@ -36,8 +46,63 @@ from tests.utils.catalog_lock_schedulers import (
     CATALOG_LOCK_KINDS,
     catalog_lock_scheduler,
 )
+from tests.utils.live_pg import live_pg_dsn
 
 DOMAINS = ["example-domain-a", "example-domain-b"]
+REPAIR_JOB_ID = "repair"
+
+
+def _stub_repair_executor(monkeypatch: pytest.MonkeyPatch) -> IndexRegenerator:
+    regenerator = IndexRegenerator()
+    executor = DepMapRepairExecutor(
+        health_detector=DepMapHealthDetector(), index_regenerator=regenerator
+    )
+    monkeypatch.setattr(
+        dependency_map_routes, "_build_repair_executor", lambda *args: executor
+    )
+    monkeypatch.setattr(dependency_map_routes, "_get_known_repo_names", lambda: None)
+    return regenerator
+
+
+class _RepairJob(NamedTuple):
+    output_dir: Path
+    service: SimpleNamespace
+    db_path: str
+    tracker: JobTracker
+    tracking: DependencyMapTrackingBackend
+    regenerator: IndexRegenerator
+
+    def execute(self) -> None:
+        dependency_map_routes._execute_repair_body(
+            REPAIR_JOB_ID,
+            self.output_dir,
+            self.tracking,
+            self.tracker,
+            None,
+            self.service,
+        )
+
+
+def _repair_job(
+    scheduler: RefreshScheduler,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> _RepairJob:
+    db_path = str(tmp_path / "status.db")
+    DatabaseSchema(db_path).initialize_database()
+    tracker = JobTracker(db_path)
+    tracker.register_job(
+        REPAIR_JOB_ID, "dependency_map_repair", username="system", repo_alias="server"
+    )
+    regenerator = _stub_repair_executor(monkeypatch)
+    return _RepairJob(
+        _dependency_map(scheduler),
+        SimpleNamespace(_refresh_scheduler=scheduler),
+        db_path,
+        tracker,
+        DependencyMapTrackingBackend(db_path),
+        regenerator,
+    )
 
 
 @pytest.fixture(params=CATALOG_LOCK_KINDS)
@@ -52,15 +117,6 @@ def scheduler(
         return "job-1"
 
     monkeypatch.setattr(RefreshScheduler, "trigger_refresh_for_repo", _trigger)
-    monkeypatch.setattr(
-        dependency_map_routes,
-        "_build_repair_executor",
-        lambda *a: DepMapRepairExecutor(
-            health_detector=DepMapHealthDetector(),
-            index_regenerator=IndexRegenerator(),
-        ),
-    )
-    monkeypatch.setattr(dependency_map_routes, "_get_known_repo_names", lambda: None)
     real.triggered = triggered  # type: ignore[attr-defined]
     yield real
 
@@ -76,9 +132,16 @@ def _dependency_map(scheduler: RefreshScheduler) -> Path:
 
 def _repair(scheduler: RefreshScheduler, output_dir: Path) -> bool:
     service = SimpleNamespace(_refresh_scheduler=scheduler, _job_tracker=None)
-    return bool(dependency_map_routes._repair_execute(service, output_dir, None))
+    success, _ = dependency_map_routes._repair_execute(service, output_dir, None)
+    return success
 
 
+@pytest.fixture
+def repair_executor(monkeypatch: pytest.MonkeyPatch) -> None:
+    _stub_repair_executor(monkeypatch)
+
+
+@pytest.mark.usefixtures("repair_executor")
 def test_repair_under_write_mode_writes_nothing(scheduler: RefreshScheduler) -> None:
     output_dir = _dependency_map(scheduler)
     locks = scheduler.write_lock_manager
@@ -92,6 +155,7 @@ def test_repair_under_write_mode_writes_nothing(scheduler: RefreshScheduler) -> 
         assert locks.release(CATALOG, owner_name="mcp_write_mode")
 
 
+@pytest.mark.usefixtures("repair_executor")
 def test_repair_holds_the_catalog_lock_as_the_dependency_map(
     scheduler: RefreshScheduler, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -116,6 +180,7 @@ def test_repair_holds_the_catalog_lock_as_the_dependency_map(
     assert scheduler.triggered == ["cidx-meta-global"], "no catalog refresh"  # type: ignore[attr-defined]
 
 
+@pytest.mark.usefixtures("repair_executor")
 def test_repair_under_a_cooperative_holder_writes_nothing(
     scheduler: RefreshScheduler, caplog: pytest.LogCaptureFixture
 ) -> None:
@@ -156,3 +221,112 @@ def test_index_is_put_in_place_whole_at_the_catalog_mode(tmp_path: Path) -> None
     assert reader_view.read_text() == "old index\n", "rewritten in place"
     assert stat.S_IMODE(index.stat().st_mode) == 0o644
     assert sorted(p.name for p in output_dir.iterdir() if p.name.startswith(".")) == []
+
+
+@pytest.mark.parametrize("has_tracking_row", [False, True])
+def test_rejected_worker_only_fails_its_own_job(
+    scheduler: RefreshScheduler,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    has_tracking_row: bool,
+) -> None:
+    repair = _repair_job(scheduler, tmp_path, monkeypatch)
+
+    def persisted_tracking() -> list[tuple[Any, ...]]:
+        with closing(sqlite3.connect(repair.db_path)) as conn:
+            return conn.execute(
+                "SELECT status, error_message FROM dependency_map_tracking"
+            ).fetchall()
+
+    if has_tracking_row:
+        repair.tracking.get_tracking()
+        repair.tracking.update_tracking(status="running", error_message=None)
+    before = persisted_tracking()
+    locks = scheduler.write_lock_manager
+    assert locks.acquire(CATALOG, owner_name="dependency_map_service")
+    try:
+        repair.execute()
+        assert persisted_tracking() == before
+        job = repair.tracker.get_job(REPAIR_JOB_ID)
+        assert job is not None and job.status == "failed"
+        assert job.error == "Repair failed"
+        assert not (repair.output_dir / "_index.md").exists()
+    finally:
+        assert locks.release(CATALOG, owner_name="dependency_map_service")
+
+
+@pytest.mark.parametrize("scenario", ["success", "map_failure", "detector_exception"])
+def test_repair_keeps_one_terminal_outcome_when_postgres_release_times_out(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+    scenario: str,
+) -> None:
+    dsn = live_pg_dsn()
+    import psycopg
+
+    scheduler = catalog_lock_scheduler("postgres", tmp_path)
+    repair = _repair_job(scheduler, tmp_path, monkeypatch)
+    monkeypatch.setattr(scheduler, "trigger_refresh_for_repo", lambda alias: "refresh")
+    regenerate = repair.regenerator.regenerate
+    index = repair.output_dir / "_index.md"
+    repair_error = OSError("could not detect map health")
+
+    with psycopg.connect(dsn) as blocker:
+
+        def lock_lease() -> None:
+            lease = blocker.execute(
+                "SELECT operation FROM golden_repo_alias_locks "
+                "WHERE lock_key = %s FOR UPDATE",
+                (CATALOG,),
+            ).fetchone()
+            assert lease == ("dependency_map_service",)
+
+        def regenerate_and_lock_lease(out: Path) -> Path:
+            lock_lease()
+            if scenario == "map_failure":
+                index.mkdir()
+            return regenerate(out)
+
+        def fail_detection(*args: object, **kwargs: object) -> None:
+            lock_lease()
+            raise repair_error
+
+        if scenario == "detector_exception":
+            monkeypatch.setattr(DepMapHealthDetector, "detect", fail_detection)
+        else:
+            monkeypatch.setattr(
+                repair.regenerator, "regenerate", regenerate_and_lock_lease
+            )
+        try:
+            with caplog.at_level(logging.WARNING):
+                repair.execute()
+
+            assert "canceling statement due to lock timeout" in caplog.text
+            assert index.is_file() == (scenario == "success")
+            assert index.is_dir() == (scenario == "map_failure")
+            with closing(sqlite3.connect(repair.db_path)) as conn:
+                job = conn.execute(
+                    "SELECT status, error FROM background_jobs WHERE job_id = ?",
+                    (REPAIR_JOB_ID,),
+                ).fetchone()
+                shared = conn.execute(
+                    "SELECT status, error_message FROM dependency_map_tracking"
+                ).fetchone()
+            assert job == shared
+            assert job == (
+                ("completed", None)
+                if scenario == "success"
+                else ("failed", "Repair failed")
+            )
+            if scenario == "detector_exception":
+                assert str(repair_error) in caplog.text
+                assert any(
+                    record.name == dependency_map_routes.__name__
+                    and record.exc_info is not None
+                    and record.exc_info[1] is repair_error
+                    for record in caplog.records
+                )
+        finally:
+            blocker.rollback()
+            assert scheduler.release_write_lock(CATALOG, "dependency_map_service")

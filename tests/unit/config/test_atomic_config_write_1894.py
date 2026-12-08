@@ -9,6 +9,7 @@ import pytest
 
 from code_indexer import config as config_module
 from code_indexer.config import Config, ConfigManager, write_json_atomic
+from code_indexer.utils import atomic_json as atomic_json_module
 
 
 def test_config_save_keeps_previous_file_when_serialization_is_interrupted(
@@ -113,14 +114,14 @@ def test_write_json_atomic_preserves_ownership_of_existing_file(
             return _FakeStat(real_mode, foreign_uid, foreign_gid)
         return real_stat(path, *args, **kwargs)  # type: ignore[arg-type]
 
-    monkeypatch.setattr(config_module.os, "stat", fake_stat)
+    monkeypatch.setattr(atomic_json_module.os, "stat", fake_stat)
 
     chown_calls: list = []
 
     def fake_chown(path: str, uid: int, gid: int) -> None:
         chown_calls.append((path, uid, gid))
 
-    monkeypatch.setattr(config_module.os, "chown", fake_chown)
+    monkeypatch.setattr(atomic_json_module.os, "chown", fake_chown)
 
     write_json_atomic(config_path, {"marker": "updated"})
 
@@ -162,7 +163,7 @@ def test_write_json_atomic_degrades_gracefully_when_chown_denied(
     def fake_chown(path: str, uid: int, gid: int) -> None:
         raise PermissionError("Operation not permitted")
 
-    monkeypatch.setattr(config_module.os, "chown", fake_chown)
+    monkeypatch.setattr(atomic_json_module.os, "chown", fake_chown)
 
     write_json_atomic(config_path, {"marker": "updated"})  # must not raise
 
@@ -184,7 +185,7 @@ def test_write_json_atomic_new_file_does_not_attempt_ownership_restore(
     def fake_chown(path: str, uid: int, gid: int) -> None:
         chown_calls.append((path, uid, gid))
 
-    monkeypatch.setattr(config_module.os, "chown", fake_chown)
+    monkeypatch.setattr(atomic_json_module.os, "chown", fake_chown)
 
     write_json_atomic(config_path, {"marker": "fresh"})
 

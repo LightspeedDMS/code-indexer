@@ -7,15 +7,25 @@ meta directory management code.
 """
 
 import logging
+import tempfile
 import time
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Any, Optional
+from typing import Any, Optional, Protocol
 
 import yaml
 
+from code_indexer.global_repos.catalog_pending_changes import (
+    apply_pending_catalog_changes,
+    defer_description,
+    defer_removal,
+    discard_pending_if_unchanged,
+    read_pending_record,
+)
 from code_indexer.global_repos.catalog_staged_write import (
     SHARED_CATALOG_FILE_MODE,
+    STAGING_DIR_NAME,
+    VERIFY_TEMP_MARKER,
     write_catalog_file,
 )
 from code_indexer.global_repos.cidx_meta_refresh_debouncer import (  # noqa: F401
@@ -25,10 +35,12 @@ from code_indexer.global_repos.cidx_meta_refresh_debouncer import (  # noqa: F40
     ran_in_process,
 )
 from code_indexer.global_repos.repo_analyzer import RepoAnalyzer
+from code_indexer.kernel.capabilities import CatalogRefreshScheduler
 from code_indexer.utils.credential_redaction import mask_url_credentials
 from code_indexer.global_repos.write_lock_manager import (
     describe_scheduler_lock_holder,
 )
+from code_indexer.server.services import cidx_meta_content
 from code_indexer.server.services.claude_cli_manager import (
     ClaudeCliManager,
     get_claude_cli_manager,
@@ -53,7 +65,7 @@ def _describe_cidx_meta_holder(refresh_scheduler: Optional[Any]) -> str:
     LifecycleLockUnavailableError and on_repo_removed()'s lock-contention
     message hardcoded "(owner='lifecycle_writer')" -- the
     FAILED CALLER's own attempted identity, not the actual holder (e.g.
-    'dependency_map_service' running a real multi-domain Claude CLI
+    the dependency-map feature's service running a real multi-domain Claude CLI
     analysis). Delegates to the shared describe_scheduler_lock_holder()
     (write_lock_manager.py) for the real owner + hold duration -- never
     raises.
@@ -79,7 +91,7 @@ def _acquire_cidx_meta_lock_with_bounded_retry(
     the real holder. This is a fixed attempt count with a short fixed
     delay between attempts -- never an unbounded or time-based wait
     (Messi Rule #14). Deliberately does NOT narrow any lock's hold
-    window elsewhere in the system (see dependency_map_service.py and
+    window elsewhere in the system (see the dependency-map feature's service and
     the bug's final report for why that would reopen the
     RefreshScheduler/cidx-meta race Bug #1506 fixed).
     """
@@ -168,16 +180,25 @@ def set_debouncer(debouncer: Optional["CidxMetaRefreshDebouncer"]) -> None:
     _debouncer = debouncer
 
 
+class CatalogDirtySignal(Protocol):
+    def signal_dirty(self) -> None: ...
+
+
+class CatalogRefreshDebouncer(CatalogDirtySignal, Protocol):
+    def note_direct_write(self) -> int: ...
+
+    def track_submission(self, job_id: str, seq: int) -> None: ...
+
+
 def request_cidx_meta_refresh(
-    refresh_scheduler: Any, debouncer: Optional[Any] = None
+    refresh_scheduler: CatalogRefreshScheduler,
+    debouncer: Optional[CatalogRefreshDebouncer] = None,
 ) -> None:
     """Trigger a cidx-meta refresh for a writer; never raises into the writer
-    (callers run it in ``finally`` blocks). The submitted job is handed to
-    the debouncer (*debouncer*, else the module's), which owes the write
-    until the job covers it (the job may still skip, e.g. on another
-    writer's lock). A refresh already queued or running may have listed the
-    catalog before the write, so it too is handed to the debouncer, which
-    owes the refresh that follows. A refresh deferred by the failure
+    (callers run it in ``finally`` blocks). A refresh already queued or
+    running may have listed the catalog before the write, so it is handed
+    to the debouncer (*debouncer*, else the module's), which owes the
+    refresh that follows. A refresh deferred by the Bug #2022 failure
     backoff was persisted as a pending trigger, which the refresh scheduler
     fires once the backoff ends. Any other failure (store or job tracker
     unavailable) is logged at ERROR and handed to the debouncer for a
@@ -188,10 +209,6 @@ def request_cidx_meta_refresh(
     from code_indexer.server.repositories.background_jobs import DuplicateJobError
     from code_indexer.server.services.job_tracker import (
         DuplicateJobError as TrackedDuplicateJobError,
-    )
-
-    from code_indexer.global_repos.catalog_pending_changes import (
-        apply_pending_catalog_changes,
     )
 
     owed_to = debouncer if debouncer is not None else _debouncer
@@ -231,7 +248,7 @@ def request_cidx_meta_refresh(
             owed_to.signal_dirty()
 
 
-def owe_cidx_meta_refresh(debouncer: Optional[Any] = None) -> None:
+def owe_cidx_meta_refresh(debouncer: Optional[CatalogDirtySignal] = None) -> None:
     """Owe a cidx-meta refresh for a write made while the catalog write lock
     was still held (another writer's, the refresh's own publish lock, or ours
     after a failed release). A refresh requested now would skip on that lock
@@ -249,7 +266,9 @@ def owe_cidx_meta_refresh(debouncer: Optional[Any] = None) -> None:
 
 
 def refresh_after_catalog_write(
-    refresh_scheduler: Any, lock_still_held: bool, debouncer: Optional[Any] = None
+    refresh_scheduler: CatalogRefreshScheduler,
+    lock_still_held: bool,
+    debouncer: Optional[CatalogRefreshDebouncer] = None,
 ) -> None:
     """The refresh a completed catalog write needs, for every writer:
     requested now once the writer released its own lock, owed to the
@@ -260,6 +279,70 @@ def refresh_after_catalog_write(
     request_cidx_meta_refresh(refresh_scheduler, debouncer=debouncer)
 
 
+def put_repo_description(golden_repos_dir: str, repo_name: str, content: str) -> None:
+    """Publish a registered repository's description through catalog admission."""
+    from code_indexer.global_repos.lifecycle_batch_runner import (
+        LifecycleLockUnavailableError,
+    )
+
+    target = Path(golden_repos_dir) / "cidx-meta" / f"{repo_name}.md"
+    scheduler = _refresh_scheduler
+    try:
+        refresh_now = atomic_write_description(
+            target, content, refresh_scheduler=scheduler
+        )
+    except LifecycleLockUnavailableError:
+        publish_repo_description(target, content)
+        return
+    if scheduler is not None:
+        refresh_after_catalog_write(scheduler, lock_still_held=not refresh_now)
+
+
+def publish_repo_description(target_path: Path, content: str) -> None:
+    """Publish a description or park it until the catalog permits writes."""
+    from code_indexer.global_repos.catalog_lock_holder import (
+        CatalogLockedExclusively,
+        admit_catalog_write,
+    )
+    from code_indexer.global_repos.lifecycle_batch_runner import (
+        LIFECYCLE_WRITER_LOCK_OWNER,
+    )
+
+    scheduler = _refresh_scheduler
+    if scheduler is None:
+        _write_staged(target_path, content)
+        return
+
+    golden_dir = target_path.parent.parent
+    try:
+        acquired = admit_catalog_write(scheduler, LIFECYCLE_WRITER_LOCK_OWNER)
+    except CatalogLockedExclusively as refused:
+        defer_description(golden_dir, target_path.stem, content)
+        logger.info("Parked description %s: %s", target_path.name, refused)
+        owe_cidx_meta_refresh()
+        return
+
+    released = False
+    try:
+        durable = _publish_over_pending(target_path, content)
+    finally:
+        if acquired:
+            released = _release_cidx_meta_lock(scheduler)
+    refresh_after_catalog_write(scheduler, lock_still_held=not (durable and released))
+
+
+def _publish_over_pending(target_path: Path, content: str) -> bool:
+    """Write *target_path* staged, then drop the alias's pending record if it
+    is still the one read before the write (a newer parked change survives).
+    Returns whether the write is durable (see ``_write_staged``)."""
+    golden_dir = target_path.parent.parent
+    pending = read_pending_record(golden_dir, target_path.stem)
+    durable = _write_staged(target_path, content)
+    if pending is not None:
+        discard_pending_if_unchanged(golden_dir, target_path.stem, pending)
+    return durable
+
+
 def atomic_write_description(
     target_path: Path,
     content: str,
@@ -268,10 +351,12 @@ def atomic_write_description(
     """
     Write content to target_path atomically.
 
-    ``catalog_staged_write.write_catalog_file`` stages the temp file in a
-    hidden sibling of the real cidx-meta directory, fsyncs it, moves it in
+    The temp file is staged in ``_STAGING_DIR_NAME``, a hidden sibling of the
+    real cidx-meta directory (same filesystem), fsync'd, then moved into place
     with ``os.replace``: neither a snapshot copy nor the backup sync's
-    ``git add -A`` of cidx-meta can see an unfinished file. If
+    ``git add -A`` of cidx-meta can see an unfinished file. Under a delegated
+    content backend target_path is cidx-meta's SHARED content and the content
+    writer replaces it atomically instead; this pod's disk is not touched. If
     refresh_scheduler is provided, acquires the cidx-meta write lock before
     the write and releases it afterwards. Lock acquisition failure propagates
     to the caller.
@@ -313,19 +398,43 @@ def atomic_write_description(
             )
 
     released = True
-    durable = True
     try:
-        durable = write_catalog_file(
-            target_path.parent, target_path, content, mode=SHARED_CATALOG_FILE_MODE
-        )
-        from code_indexer.global_repos.catalog_pending_changes import discard_pending
-
-        # ^ invariant a direct write supersedes any parked change for the alias
-        discard_pending(target_path.parent.parent, target_path.stem)
+        durable = _publish_over_pending(target_path, content)
     finally:
         if lock_acquired:
             released = _release_cidx_meta_lock(refresh_scheduler)
     return released and durable
+
+
+def write_delegated_description(target_path: Path, content: str) -> bool:
+    """Publish through the shared writer when cidx-meta is delegated."""
+    shared = cidx_meta_content.shared_cidx_meta_for(target_path)
+    if shared is None:
+        return False
+    shared.put_text(target_path, content)
+    return True
+
+
+def delete_delegated_description(target_path: Path) -> bool:
+    """Replay a deletion through the shared writer if the catalog is delegated."""
+    shared = cidx_meta_content.shared_cidx_meta_for(target_path)
+    if shared is None:
+        return False
+    shared.delete(target_path)
+    return True
+
+
+def _write_staged(target_path: Path, content: str) -> bool:
+    """Stage *content* outside the catalog, fsync, and move it into place.
+
+    Returns False when the content is in place but the catalog directory
+    could not be fsync'd (logged): the caller then owes the refresh."""
+    if write_delegated_description(target_path, content):
+        return True
+
+    return write_catalog_file(
+        target_path.parent, target_path, content, mode=SHARED_CATALOG_FILE_MODE
+    )
 
 
 def _release_cidx_meta_lock(refresh_scheduler: Any) -> bool:
@@ -355,6 +464,13 @@ def _release_cidx_meta_lock(refresh_scheduler: Any) -> bool:
             "refresh is owed to the debouncer"
         )
     return released
+
+
+def _description_owned_by_invoker_plugin() -> bool:
+    """Whether a CLI invoker plugin, not the local claude CLI, runs analysis."""
+    from code_indexer.server.services.cli_invoker_plugin import get_invoker_factory
+
+    return get_invoker_factory() is not None
 
 
 def on_repo_added(
@@ -420,11 +536,29 @@ def on_repo_added(
         )
 
     cidx_meta_path = Path(golden_repos_dir) / "cidx-meta"
+    # Under a delegated content backend the description lands in cidx-meta's
+    # shared content (the writer creates directories); this pod's directory
+    # holds index state only and is never checked or written.
+    shared = cidx_meta_content.shared_cidx_meta(cidx_meta_path)
 
     # Ensure cidx-meta directory exists
-    if not cidx_meta_path.exists():
+    if shared is None and not cidx_meta_path.exists():
         logger.warning(
             f"cidx-meta directory does not exist at {cidx_meta_path}, cannot create .md file"
+        )
+        return
+
+    # with a CLI invoker plugin configured the deployment must NOT
+    # run the claude CLI locally (cli_invoker_plugin's contract), and the
+    # description is written by the lifecycle path, which dispatches through
+    # the plugin (GoldenRepoManager._maybe_register_lifecycle_after_registration,
+    # gated by golden_description_generation_enabled). This legacy local-CLI
+    # pass would only fail -- "Claude CLI not available on PATH" for every repo.
+    if _description_owned_by_invoker_plugin():
+        logger.info(
+            "Description for %s is generated by the lifecycle path through the "
+            "CLI invoker plugin; skipping the local Claude CLI pass",
+            repo_name,
         )
         return
 
@@ -462,35 +596,26 @@ def on_repo_added(
         cli_manager,
     )
 
-    # Story #724 v2: optional post-generation verification pass BEFORE atomic write
-    from code_indexer.server.services.config_service import (
-        get_config_service,
-    )
+    # Story #724 v2: optional post-generation verification pass BEFORE atomic
+    # write. The check is the dependency-map feature's (cidx-depmap installs
+    # it in the kernel slot at on_startup); without the feature the slot is
+    # empty and the description is written unverified.
+    from code_indexer.kernel.capabilities import DESCRIPTION_FACT_CHECK_HOST
 
-    ci_config = get_config_service().get_config().claude_integration_config
+    fact_check = DESCRIPTION_FACT_CHECK_HOST.get()
     verified_content = md_content  # default: unverified content when flag is off
 
-    if ci_config is not None and ci_config.dep_map_fact_check_enabled:
-        import tempfile
-
-        from code_indexer.global_repos.dependency_map_analyzer import (
-            DependencyMapAnalyzer,
-        )
-
-        from code_indexer.global_repos.catalog_staged_write import (
-            STAGING_DIR_NAME,
-            VERIFY_TEMP_MARKER,
-        )
-
-        # The verification input lives in the staging dir beside the catalog,
-        # never inside it: a backup stage-all must not see an unverified file.
-        staging_dir = Path(golden_repos_dir) / STAGING_DIR_NAME
-        staging_dir.mkdir(exist_ok=True)
+    if fact_check is not None and fact_check.enabled():
+        staging_dir = None
+        if shared is None:
+            # ^ hazard the backup can include an unverified input if it lives in cidx-meta
+            staging_dir = Path(golden_repos_dir) / STAGING_DIR_NAME
+            staging_dir.mkdir(exist_ok=True)
         with tempfile.NamedTemporaryFile(
             mode="w",
             prefix=f".{repo_name}{VERIFY_TEMP_MARKER}",
             suffix=".md",
-            dir=str(staging_dir),
+            dir=staging_dir,
             delete=False,
             encoding="utf-8",
         ) as tmp:
@@ -498,15 +623,11 @@ def on_repo_added(
             tmp_path = Path(tmp.name)
 
         try:
-            _analyzer = DependencyMapAnalyzer(
-                golden_repos_root=Path(golden_repos_dir),
-                cidx_meta_path=cidx_meta_path,
-                pass_timeout=ci_config.dependency_map_pass_timeout_seconds,
-            )
-            success = _analyzer.invoke_verification_pass(
+            success = fact_check.verify(
                 document_path=tmp_path,
                 repo_list=[{"alias": repo_name, "clone_path": clone_path}],
-                config=ci_config,
+                golden_repos_dir=Path(golden_repos_dir),
+                cidx_meta_path=cidx_meta_path,
             )
             if success:
                 verified_content = tmp_path.read_text(encoding="utf-8")
@@ -524,73 +645,7 @@ def on_repo_added(
         finally:
             tmp_path.unlink(missing_ok=True)
 
-    # Single atomic write with (verified or original) content — always ONCE
-    # (the content is generated once, above).
     put_repo_description(golden_repos_dir, repo_name, verified_content)
-
-
-def put_repo_description(golden_repos_dir: str, repo_name: str, content: str) -> None:
-    """Put *repo_name*'s description in cidx-meta through catalog admission
-    (taking the cidx-meta write lock through the module-level
-    _refresh_scheduler when free, else under a cooperative holder, else
-    parked until an exclusive holder releases),
-    then request or owe the catalog refresh."""
-    from code_indexer.global_repos.lifecycle_batch_runner import (
-        LifecycleLockUnavailableError,
-    )
-
-    md_file = Path(golden_repos_dir) / "cidx-meta" / f"{repo_name}.md"
-    # ^ invariant filename is the SHORT alias, never "-global" (v10.4.9 broke 10 read paths)
-    verified_content = content
-    try:
-        refresh_now = atomic_write_description(
-            md_file, verified_content, refresh_scheduler=_refresh_scheduler
-        )
-    except LifecycleLockUnavailableError as lock_busy:
-        # The lock stayed busy past the bounded retry. The description is
-        # never discarded: under a cooperative holder (a refresh, the
-        # dependency map...) it is written atomically now; under an
-        # exclusive one (write mode, the catalog backup) it is parked
-        # outside the catalog and applied once released. Either way the
-        # refresh is owed to the debouncer (one requested now would skip).
-        from code_indexer.global_repos.catalog_lock_holder import (
-            CatalogLockedExclusively,
-            admitted_catalog_write,
-        )
-        from code_indexer.global_repos.catalog_pending_changes import (
-            defer_description,
-        )
-        from code_indexer.global_repos.lifecycle_batch_runner import (
-            LIFECYCLE_WRITER_LOCK_OWNER,
-        )
-
-        try:
-            with admitted_catalog_write(
-                _refresh_scheduler, LIFECYCLE_WRITER_LOCK_OWNER
-            ):
-                atomic_write_description(
-                    md_file, verified_content, refresh_scheduler=None
-                )
-        except CatalogLockedExclusively as refused:
-            defer_description(golden_repos_dir, repo_name, verified_content)
-            logger.info(
-                f"Parked the description of {repo_name}: {refused}; it is "
-                f"applied once released"
-            )
-        else:
-            logger.info(
-                f"Created meta description file {md_file} while the cidx-meta "
-                f"write lock was held ({lock_busy}); the refresh is owed to the "
-                f"debouncer"
-            )
-        refresh_now = False
-    else:
-        logger.info(f"Created meta description file: {md_file}")
-
-    # Trigger cidx-meta reindex to make the new description searchable, once
-    # no lock of ours can still be held.
-    if _refresh_scheduler is not None:
-        refresh_after_catalog_write(_refresh_scheduler, lock_still_held=not refresh_now)
 
 
 def on_repo_removed(repo_name: str, golden_repos_dir: str) -> None:
@@ -616,90 +671,12 @@ def on_repo_removed(repo_name: str, golden_repos_dir: str) -> None:
     # DO NOT change this to use "-global" in the filename -- v10.4.9 did this
     # and broke 10 read paths, the UI, and access filtering. Fixed in v10.7.x.
     md_file = cidx_meta_path / f"{repo_name}.md"
+    shared = cidx_meta_content.shared_cidx_meta(cidx_meta_path)
 
-    from code_indexer.global_repos.catalog_pending_changes import (
-        discard_pending,
-        pending_operation,
-    )
-
-    # Delete the .md file -- also when only a parked add exists for it: a
-    # removal supersedes any pending change for the alias.
-    if md_file.exists() or pending_operation(golden_repos_dir, repo_name):
-        _lock_acquired = False
-        # True while a refresh requested now would skip on a held lock: the
-        # lock stayed busy past the bounded retry (any holder), or our own
-        # release failed. The deletion is never skipped; the refresh is then
-        # owed to the debouncer.
-        _lock_still_held = False
-        # True when an exclusive holder had the catalog: the removal is parked.
-        _parked = False
-        if _refresh_scheduler is not None:
-            from code_indexer.global_repos.lifecycle_batch_runner import (
-                LIFECYCLE_WRITER_LOCK_OWNER,
-            )
-
-            try:
-                _lock_acquired = _acquire_cidx_meta_lock_with_bounded_retry(
-                    _refresh_scheduler, LIFECYCLE_WRITER_LOCK_OWNER
-                )
-            except Exception as _lock_err:
-                logger.warning(
-                    "on_repo_removed: could not acquire write lock: %s", _lock_err
-                )
-            if not _lock_acquired:
-                _lock_still_held = True
-                from code_indexer.global_repos.catalog_lock_holder import (
-                    CatalogLockedExclusively,
-                    admit_catalog_write,
-                )
-                from code_indexer.global_repos.catalog_pending_changes import (
-                    defer_removal,
-                )
-
-                try:
-                    _lock_acquired = admit_catalog_write(
-                        _refresh_scheduler, LIFECYCLE_WRITER_LOCK_OWNER
-                    )
-                except CatalogLockedExclusively as refused:
-                    defer_removal(golden_repos_dir, repo_name)
-                    logger.info(
-                        f"Parked the removal of {md_file}: {refused}; it is "
-                        f"applied once released"
-                    )
-                    refresh_after_catalog_write(_refresh_scheduler, True)
-                    _parked = True
-                else:
-                    _lock_still_held = not _lock_acquired
-                    if _lock_still_held:
-                        logger.info(
-                            "on_repo_removed: deleting %s while the cidx-meta "
-                            "write lock is held -- %s; the refresh is owed to "
-                            "the debouncer",
-                            md_file,
-                            _describe_cidx_meta_holder(_refresh_scheduler),
-                        )
-        _deleted = False
-        try:
-            if not _parked:
-                md_file.unlink(missing_ok=True)
-                discard_pending(golden_repos_dir, repo_name)
-                _deleted = True
-                logger.info(f"Deleted meta description file: {md_file}")
-        except Exception as e:
-            logger.error(
-                f"Failed to delete meta description for {repo_name}: {e}", exc_info=True
-            )
-            # Don't crash the golden repo remove operation - log and continue
-        finally:
-            if _lock_acquired and not _release_cidx_meta_lock(_refresh_scheduler):
-                _lock_still_held = True
-
-        # Trigger cidx-meta reindex after the deletion, once the write lock is
-        # released (a refresh starting under the lock skips and owes nothing).
-        if _deleted and _refresh_scheduler is not None:
-            refresh_after_catalog_write(_refresh_scheduler, _lock_still_held)
-    else:
-        logger.debug(f"No meta description file to delete for {repo_name}")
+    try:
+        _remove_repo_description(md_file, shared)
+    except Exception:
+        logger.exception("Failed to delete meta description for %s", repo_name)
 
     # Delete tracking record (Story #190)
     if _tracking_backend is not None:
@@ -715,6 +692,145 @@ def on_repo_removed(repo_name: str, golden_repos_dir: str) -> None:
         logger.debug(
             f"Tracking backend not available, skipping tracking record deletion for {repo_name}"
         )
+
+
+def _remove_repo_description(
+    target: Path, shared: Optional[cidx_meta_content.SharedCidxMeta]
+) -> None:
+    from code_indexer.global_repos.catalog_lock_holder import (
+        CatalogLockedExclusively,
+        admit_catalog_write,
+    )
+    from code_indexer.global_repos.lifecycle_batch_runner import (
+        LIFECYCLE_WRITER_LOCK_OWNER,
+    )
+
+    golden_dir = target.parent.parent
+    alias = target.stem
+    pending = read_pending_record(golden_dir, alias)
+    exists = shared.exists(target) if shared is not None else target.exists()
+    if not exists and pending is None:
+        return
+
+    scheduler = _refresh_scheduler
+    acquired = False
+    if scheduler is not None:
+        try:
+            acquired = _acquire_cidx_meta_lock_with_bounded_retry(
+                scheduler, LIFECYCLE_WRITER_LOCK_OWNER
+            )
+        except Exception as lock_error:
+            logger.warning(
+                "on_repo_removed: could not acquire write lock: %s", lock_error
+            )
+        if not acquired:
+            try:
+                acquired = admit_catalog_write(scheduler, LIFECYCLE_WRITER_LOCK_OWNER)
+            except CatalogLockedExclusively as refused:
+                defer_removal(golden_dir, alias)
+                logger.info("Parked removal of %s: %s", target.name, refused)
+                owe_cidx_meta_refresh()
+                return
+            if not acquired:
+                logger.info(
+                    "on_repo_removed: deleting %s while the cidx-meta write lock "
+                    "is held -- %s; the refresh is owed to the debouncer",
+                    target,
+                    _describe_cidx_meta_holder(scheduler),
+                )
+
+    released = False
+    try:
+        if shared is not None:
+            if exists:
+                shared.delete(target)
+        else:
+            target.unlink(missing_ok=True)
+        if pending is not None:
+            discard_pending_if_unchanged(golden_dir, alias, pending)
+    finally:
+        if acquired:
+            released = _release_cidx_meta_lock(scheduler)
+    if scheduler is not None:
+        refresh_after_catalog_write(scheduler, lock_still_held=not released)
+
+
+def renamed_description(text: str, old: str, new: str, repo_url: Optional[str]) -> str:
+    """*text* (an ``<alias>.md`` description) naming *new* instead of *old*:
+    the frontmatter ``name:``, the ``# <alias>`` heading and, when given,
+    the repository URL (credential-masked). Everything else is kept."""
+    shown_url = mask_url_credentials(repo_url) if repo_url else None
+    lines = text.split("\n")
+    in_frontmatter = bool(lines) and lines[0].strip() == "---"
+    heading_done = False
+    for index, line in enumerate(lines):
+        if in_frontmatter and index > 0 and line.strip() == "---":
+            in_frontmatter = False
+            continue
+        if in_frontmatter:
+            if line.startswith("name:"):
+                lines[index] = f"name: {new}"
+            elif shown_url and line.startswith("url:"):
+                lines[index] = f"url: {shown_url}"
+        elif not heading_done and line.strip() == f"# {old}":
+            lines[index] = f"# {new}"
+            heading_done = True
+        elif shown_url and line.startswith("**Repository URL**:"):
+            lines[index] = f"**Repository URL**: {shown_url}"
+    return "\n".join(lines)
+
+
+def on_repo_renamed(
+    old: str, new: str, golden_repos_dir: str, repo_url: Optional[str] = None
+) -> str:
+    """move *old*'s cidx-meta description to ``<new>.md`` (its
+    name, heading and URL rewritten) and its description-refresh tracking
+    to *new*, so the renamed repository is not described again. Idempotent:
+    a description already moved is left alone. Raises when the cidx-meta
+    lock cannot be taken or the write fails (the rename reports it)."""
+    cidx_meta_path = Path(golden_repos_dir) / "cidx-meta"
+    old_md, new_md = cidx_meta_path / f"{old}.md", cidx_meta_path / f"{new}.md"
+    shared = cidx_meta_content.shared_cidx_meta(cidx_meta_path)
+    outcome = "no description"
+    if shared.exists(old_md) if shared is not None else old_md.exists():
+        locked = _refresh_scheduler is None or (
+            _acquire_cidx_meta_lock_with_bounded_retry(
+                _refresh_scheduler, "lifecycle_writer"
+            )
+        )
+        if not locked:
+            raise RuntimeError(
+                "the cidx-meta write lock is held -- "
+                + _describe_cidx_meta_holder(_refresh_scheduler)
+            )
+        try:
+            if shared is not None:
+                text = shared.read_text(old_md)
+            else:
+                text = old_md.read_text(encoding="utf-8")
+            text = renamed_description(text, old, new, repo_url)
+            if shared is not None:
+                shared.put_text(new_md, text)
+                shared.delete(old_md)
+            else:
+                new_md.write_text(text, encoding="utf-8")
+                old_md.unlink()
+            outcome = f"moved to {new_md.name}"
+        finally:
+            if _refresh_scheduler is not None:
+                _refresh_scheduler.release_write_lock(
+                    "cidx-meta", owner_name="lifecycle_writer"
+                )
+        if _refresh_scheduler is not None:
+            request_cidx_meta_refresh(_refresh_scheduler)
+    if _tracking_backend is not None:
+        record = _tracking_backend.get_tracking_record(old)
+        if record is not None:
+            if _tracking_backend.get_tracking_record(new) is None:
+                fields = {k: v for k, v in record.items() if k != "repo_alias"}
+                _tracking_backend.upsert_tracking(new, **fields)
+            _tracking_backend.delete_tracking(old)
+    return outcome
 
 
 def _find_readme(repo_path: Path) -> Optional[Path]:

@@ -11,7 +11,7 @@ Dependency-map analysis tools for impact assessment across all domains
 Find all repos that depend on a given repo across every dependency-map domain.
 
 - Permission: `query_repos`
-- Source: [depmap/depmap_find_consumers.md](../../../src/code_indexer/server/mcp/tool_docs/depmap/depmap_find_consumers.md)
+- Source: [depmap/depmap_find_consumers.md](../../../packages/features/cidx-depmap/src/cidx_depmap/server/tool_docs/depmap_find_consumers.md)
 
 | Parameter | Type | Required | Description |
 |-----------|------|----------|-------------|
@@ -22,7 +22,7 @@ Find all repos that depend on a given repo across every dependency-map domain.
 Return all domain-to-domain edges as JSON records (source, target, dependency_count, types); no rendering — pass edges to your visualization tool of choice.
 
 - Permission: `query_repos`
-- Source: [depmap/depmap_get_cross_domain_graph.md](../../../src/code_indexer/server/mcp/tool_docs/depmap/depmap_get_cross_domain_graph.md)
+- Source: [depmap/depmap_get_cross_domain_graph.md](../../../packages/features/cidx-depmap/src/cidx_depmap/server/tool_docs/depmap_get_cross_domain_graph.md)
 
 | Parameter | Type | Required | Description |
 |-----------|------|----------|-------------|
@@ -35,7 +35,7 @@ Return all domain-to-domain edges as JSON records (source, target, dependency_co
 Retrieve the structured summary for a named dependency-map domain.
 
 - Permission: `query_repos`
-- Source: [depmap/depmap_get_domain_summary.md](../../../src/code_indexer/server/mcp/tool_docs/depmap/depmap_get_domain_summary.md)
+- Source: [depmap/depmap_get_domain_summary.md](../../../packages/features/cidx-depmap/src/cidx_depmap/server/tool_docs/depmap_get_domain_summary.md)
 
 | Parameter | Type | Required | Description |
 |-----------|------|----------|-------------|
@@ -46,7 +46,7 @@ Retrieve the structured summary for a named dependency-map domain.
 Return the top-N domains ranked by cross-domain edge degree (out, in, or total); on-the-fly computation, no cache.
 
 - Permission: `query_repos`
-- Source: [depmap/depmap_get_hub_domains.md](../../../src/code_indexer/server/mcp/tool_docs/depmap/depmap_get_hub_domains.md)
+- Source: [depmap/depmap_get_hub_domains.md](../../../packages/features/cidx-depmap/src/cidx_depmap/server/tool_docs/depmap_get_hub_domains.md)
 
 | Parameter | Type | Required | Description |
 |-----------|------|----------|-------------|
@@ -58,7 +58,7 @@ Return the top-N domains ranked by cross-domain edge degree (out, in, or total);
 Find all domains that a given repo participates in, with its role in each domain.
 
 - Permission: `query_repos`
-- Source: [depmap/depmap_get_repo_domains.md](../../../src/code_indexer/server/mcp/tool_docs/depmap/depmap_get_repo_domains.md)
+- Source: [depmap/depmap_get_repo_domains.md](../../../packages/features/cidx-depmap/src/cidx_depmap/server/tool_docs/depmap_get_repo_domains.md)
 
 | Parameter | Type | Required | Description |
 |-----------|------|----------|-------------|
@@ -69,7 +69,7 @@ Find all domains that a given repo participates in, with its role in each domain
 List domains older than N days (use days_threshold=0 for a full freshness inventory); sorted most-stale first.
 
 - Permission: `query_repos`
-- Source: [depmap/depmap_get_stale_domains.md](../../../src/code_indexer/server/mcp/tool_docs/depmap/depmap_get_stale_domains.md)
+- Source: [depmap/depmap_get_stale_domains.md](../../../packages/features/cidx-depmap/src/cidx_depmap/server/tool_docs/depmap_get_stale_domains.md)
 
 | Parameter | Type | Required | Description |
 |-----------|------|----------|-------------|

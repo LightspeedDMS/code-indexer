@@ -20,6 +20,7 @@ from fastapi.testclient import TestClient
 from code_indexer.server.app import app
 from code_indexer.server.auth.dependencies import get_current_user
 
+
 _BASE = "/api/v1/repos/myrepo/git"
 
 

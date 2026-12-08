@@ -103,13 +103,13 @@ async def test_stop_cancels_and_awaits_the_sweep_task(tmp_path: Path) -> None:
 
 def test_lifespan_shutdown_stops_the_sweep() -> None:
     source = _LIFESPAN.read_text()
-    shutdown = source[source.find("\n        yield") :]
+    shutdown = source[source.index("yield  # Server is now running") :]
     assert "await stop_stored_secret_sweep(app)" in shutdown
 
 
 def test_lifespan_reads_ci_token_off_the_event_loop() -> None:
     source = _LIFESPAN.read_text()
-    startup = source[: source.find("\n        yield")]
+    startup = source[: source.index("yield  # Server is now running")]
     assert "anyio.to_thread.run_sync(\n" in startup
     assert "_read_github_token\n" in startup
     assert "github_token_data = token_manager.get_token(" not in startup
@@ -117,6 +117,6 @@ def test_lifespan_reads_ci_token_off_the_event_loop() -> None:
 
 def test_lifespan_startup_wires_key_preparation_and_sweep() -> None:
     source = _LIFESPAN.read_text()
-    startup = source[: source.find("\n        yield")]
+    startup = source[: source.index("yield  # Server is now running")]
     assert "await prepare_stored_secret_key(" in startup
     assert "start_stored_secret_sweep(" in startup

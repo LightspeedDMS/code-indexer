@@ -28,6 +28,7 @@ from typing import (
     Iterator,
     Mapping,
     Optional,
+    Protocol,
     Tuple,
 )
 
@@ -116,9 +117,11 @@ def resolve_meta_visibility(
     return MetaVisibility.restricted(access_service.get_accessible_repos(username))
 
 
-def unrestricted_caller(
-    username: str, access_service: Optional["AccessFilteringService"]
-) -> bool:
+class _AdminLookup(Protocol):
+    def is_admin_user(self, username: str, /) -> bool: ...
+
+
+def unrestricted_caller(username: str, access_service: Optional[_AdminLookup]) -> bool:
     """True exactly when ``resolve_meta_visibility`` would be unrestricted,
     without reading the caller's grants: an ``admins`` member with no
     acting-user scope. A missing access service is never unrestricted."""

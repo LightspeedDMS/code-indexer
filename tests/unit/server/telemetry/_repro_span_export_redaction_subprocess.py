@@ -94,8 +94,14 @@ def _exercise(
     span = langfuse.create_span(
         trace_id=root.id, name="example-tool", input_data={"token": input_secret}
     )
-    langfuse.end_span(span)
-    langfuse.end_trace(root)
+    assert langfuse.end_span(span)
+    assert langfuse.update_current_trace_in_context(
+        root,
+        output=f"example-output password={input_secret}",
+        metadata={"api_key": input_secret, "outcome": "example-outcome"},
+        tags=["example-completed"],
+    )
+    assert langfuse.end_trace(root)
     langfuse.flush()
 
 

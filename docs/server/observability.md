@@ -36,6 +36,13 @@ otherwise `healthy`:
 | SIEM delivery | delivery problem | never |
 | Golden-repo registry reconcile circuit breaker, HNSW orphan sweep startup, fleet migration state | warning conditions | error conditions |
 
+The background evaluation behind `/healthz` sets a 5-second SQLite busy timeout for each database write check
+after acquiring the in-process connection manager lock. A SQLite lock held longer fails the write check for that
+cycle, so the database reports a warning. Shutdown waits up to 10 seconds for the evaluation. A write check
+still waiting for the in-process lock skips the write once it acquires the lock after shutdown begins. Shutdown
+also skips later lock checks and fleet-migration quarantine cleanup. An in-progress read can keep the refresher
+running beyond the shutdown wait.
+
 The RAM, CPU and disk percentages above are defaults. They come from the runtime `health_config` settings
 (`memory_warning_threshold_percent`, `memory_critical_threshold_percent`, `disk_warning_threshold_percent`,
 `disk_critical_threshold_percent`, `cpu_sustained_threshold_percent`), editable in the Web UI, Configuration,

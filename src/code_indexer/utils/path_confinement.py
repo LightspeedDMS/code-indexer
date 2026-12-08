@@ -13,8 +13,11 @@ No re-export shim on ``FileListingService`` -- every caller imports this
 module directly.
 """
 
+import os
 from pathlib import Path
-from typing import Iterable, Optional
+from typing import Iterable, Optional, Sequence
+
+from cidx_sdk.seams.index_store import INDEX_DIRNAME
 
 # The repository's git directory. Its contents (configuration with remote
 # URLs, hooks, objects) are never served or written through a file front
@@ -98,29 +101,7 @@ def resolve_confined_path(repo_root: Path, relative_path: str) -> Path:
             too, instead of an uncaught exception reaching a REST/MCP/
             CRUD front door as a 500 or unhandled traceback.
     """
-    if not isinstance(relative_path, str):
-        raise PermissionError("Access denied")
-
-    # Proactively reject an overlong component BEFORE any syscall.
-    # Path.resolve() itself does not raise for this input -- it is the
-    # caller's next filesystem call that would raise OSError, and by
-    # then it is too late to convert cleanly.
-    #
-    # Also catches UnicodeError here (round 3 P3): a lone surrogate code
-    # point (e.g. "\ud800") is not representable in UTF-8 and makes
-    # .encode("utf-8", "surrogateescape") raise UnicodeEncodeError --
-    # "surrogateescape" only round-trips the specific U+DC80-U+DCFF range
-    # produced by *decoding* with that handler, not an arbitrary lone
-    # surrogate appearing in a caller-supplied string.
-    try:
-        for _component in relative_path.split("/"):
-            if (
-                len(_component.encode("utf-8", "surrogateescape"))
-                > MAX_CONFINED_PATH_COMPONENT_BYTES
-            ):
-                raise PermissionError("Access denied")
-    except UnicodeError as exc:
-        raise PermissionError("Access denied") from exc
+    _reject_malformed_relative_path(relative_path)
 
     try:
         repo_root_resolved = Path(repo_root).resolve()
@@ -139,7 +120,94 @@ def resolve_confined_path(repo_root: Path, relative_path: str) -> Path:
     return candidate
 
 
-def resolve_if_within_root(candidate: Path, resolved_root: Path) -> Optional[Path]:
+def _reject_malformed_relative_path(relative_path: object) -> str:
+    """Return *relative_path* as a str, or raise PermissionError for a caller
+    path no file can have.
+
+    Shared by both confinement primitives, before either touches anything: a
+    non-string (an untrusted request body can carry ``None``), a component
+    longer than ``MAX_CONFINED_PATH_COMPONENT_BYTES``, or a component that is
+    not representable in UTF-8.
+
+    Proactively rejects an overlong component BEFORE any syscall --
+    Path.resolve() itself does not raise for this input; it is the caller's
+    next filesystem call that would raise OSError, and by then it is too late
+    to convert cleanly.
+
+    Also catches UnicodeError (round 3 P3): a lone surrogate code point (e.g.
+    "\\ud800") is not representable in UTF-8 and makes
+    ``.encode("utf-8", "surrogateescape")`` raise UnicodeEncodeError --
+    "surrogateescape" only round-trips the specific U+DC80-U+DCFF range
+    produced by *decoding* with that handler, not an arbitrary lone surrogate
+    appearing in a caller-supplied string.
+    """
+    if not isinstance(relative_path, str):
+        raise PermissionError("Access denied")
+    try:
+        for _component in relative_path.split("/"):
+            if (
+                len(_component.encode("utf-8", "surrogateescape"))
+                > MAX_CONFINED_PATH_COMPONENT_BYTES
+            ):
+                raise PermissionError("Access denied")
+    except UnicodeError as exc:
+        raise PermissionError("Access denied") from exc
+    return relative_path
+
+
+def confine_relative_path(relative_path: object) -> str:
+    """Confine a caller-supplied path LEXICALLY and return its canonical form.
+
+    The sibling of :func:`resolve_confined_path` for a repository that is not
+    on this machine's disk (a delegated content backend): there is nothing to
+    ``resolve()`` against, so confinement is decided from the string alone, and
+    the result is the repo-relative POSIX form the content seam speaks.
+
+    Stricter than the resolving primitive, never looser: an absolute path, any
+    ``..`` component and an embedded NUL are refused outright, even where
+    resolving would have landed back inside the root (``a/../b``). ``.`` and
+    empty components are dropped, so ``./a//b/`` becomes ``a/b``; the root
+    itself is ``""``, which the caller decides how to treat. Symlinks cannot be
+    judged here -- the backend refuses to follow them.
+
+    Raises:
+        PermissionError: on any refusal, the type every caller already handles.
+    """
+    path = _reject_malformed_relative_path(relative_path)
+    if "\x00" in path or path.startswith("/"):
+        raise PermissionError("Access denied")
+    parts = [part for part in path.split("/") if part not in ("", ".")]
+    if ".." in parts:
+        raise PermissionError("Access denied")
+    return "/".join(parts)
+
+
+def lexical_relative_path(candidate: Path, root: Path) -> Optional[str]:
+    """``candidate``'s repo-relative POSIX path, decided from the strings alone.
+
+    For a repository that is not on this machine's disk (a delegated content
+    backend): both paths are made absolute and ``..`` is collapsed lexically,
+    nothing is read or resolved here, and symlinks cannot be judged -- the
+    backend refuses to follow them. The result is what
+    :func:`confine_relative_path` accepts; None when ``candidate`` lies
+    outside ``root``, IS ``root``, or is refused (an embedded NUL, ...).
+    A ``.git`` segment is the caller's to judge (:func:`has_git_segment`).
+    """
+    normalized = Path(os.path.normpath(Path(candidate).absolute()))
+    try:
+        relative = normalized.relative_to(os.path.normpath(Path(root).absolute()))
+    except ValueError:
+        return None
+    try:
+        confined = confine_relative_path(relative.as_posix())
+    except PermissionError:
+        return None
+    return confined or None
+
+
+def resolve_if_within_root(
+    candidate: Path, resolved_root: Path, *, strict: bool = False
+) -> Optional[Path]:
     """Resolve ``candidate`` (following symlinks, collapsing ``..``
     segments) and return the resolved path if it lies inside
     ``resolved_root``, else ``None``.
@@ -161,10 +229,8 @@ def resolve_if_within_root(candidate: Path, resolved_root: Path) -> Optional[Pat
     (a full directory walk, a batch of git-diff entries) should resolve
     the root a single time and pass the same value for every candidate.
 
-    Fails closed (returns ``None``, never raises) on any resolution
-    error, including a symlink loop (``RuntimeError`` on CPython) or a
-    permission error walking the link chain (``OSError``), and on a
-    resolved location that is not a descendant of ``resolved_root``.
+    Returns ``None`` for a location outside ``resolved_root`` and, unless
+    ``strict`` is set, for errors during resolution.
 
     Args:
         candidate: The path to check (need not exist; need not be
@@ -177,8 +243,10 @@ def resolve_if_within_root(candidate: Path, resolved_root: Path) -> Optional[Pat
         else None.
     """
     try:
-        resolved_candidate = candidate.resolve()
+        resolved_candidate = candidate.resolve(strict=strict)
     except (OSError, RuntimeError):
+        if strict:
+            raise
         return None
 
     try:
@@ -228,7 +296,9 @@ def resolves_into_git_directory(candidate: Path, resolved_root: Path) -> bool:
     )
 
 
-def is_indexable_location(candidate: Path, resolved_root: Path, confined: bool) -> bool:
+def is_indexable_location(
+    candidate: Path, resolved_root: Path, confined: bool, *, strict: bool = False
+) -> bool:
     """The indexing-side location rule for a file about to be read.
 
     Server context (``confined``): ``is_readable_within_root`` -- inside the
@@ -236,12 +306,13 @@ def is_indexable_location(candidate: Path, resolved_root: Path, confined: bool) 
     symlink may point outside the repository) except one resolving into
     the repository's own ``.git``. ``resolved_root`` must already be
     resolved."""
-    if confined:
-        return is_readable_within_root(candidate, resolved_root)
-    return not resolves_into_git_directory(candidate, resolved_root)
+    resolved = resolve_if_within_root(candidate, resolved_root, strict=strict)
+    if resolved is None:
+        return not confined
+    return not has_git_segment(resolved.relative_to(resolved_root).parts)
 
 
-INDEX_DIRECTORY_NAME = ".code-indexer"
+INDEX_DIRECTORY_NAME = INDEX_DIRNAME
 
 
 def reject_if_within_index_directory(
@@ -260,7 +331,11 @@ def reject_if_within_index_directory(
         rel = resolved_path.relative_to(Path(repo_root).resolve())
     except ValueError:
         return
-    if rel.parts and rel.parts[0].casefold() == INDEX_DIRECTORY_NAME:
+    reject_relative_index_path(rel.parts, operation)
+
+
+def reject_relative_index_path(rel_parts: Sequence[str], operation: str) -> None:
+    if rel_parts and rel_parts[0].casefold() == INDEX_DIRECTORY_NAME:
         raise PermissionError(
             f"{operation} blocked: Access to {INDEX_DIRECTORY_NAME}/ directory "
             "is forbidden"

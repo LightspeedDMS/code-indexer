@@ -30,6 +30,7 @@ from tests.unit.global_repos import test_refresh_scheduler_cancel_2012 as _cance
 # ^ external pytest registers a fixture under the module attribute name; an alias import would rename it
 pid_file = _cancel_2012.pid_file
 
+
 JOB_ID = "job-329"
 NODE = "node-1"
 REPO = "example-repo"
@@ -95,13 +96,14 @@ def _raw(dsn: str, sql: str, params: tuple) -> List[tuple]:
         return cur.fetchall() if cur.description else []
 
 
-def _insert_pending(pool: Any, job_id: str = JOB_ID) -> None:
+def _insert_pending(
+    pool: Any, job_id: str = JOB_ID, op_type: str = "global_repo_refresh"
+) -> None:
     _sql(
         pool,
         "INSERT INTO background_jobs (job_id, operation_type, status, created_at, "
-        "username, repo_alias) VALUES (%s, 'global_repo_refresh', 'pending', NOW(), "
-        "'system', %s)",
-        (job_id, ALIAS),
+        "username, repo_alias) VALUES (%s, %s, 'pending', NOW(), 'system', %s)",
+        (job_id, op_type, ALIAS),
     )
 
 
@@ -158,7 +160,8 @@ def test_reclaimed_claimed_refresh_is_fenced_and_leaves_the_row(
     install_fake_cidx(tmp_path, monkeypatch, "--fts", pid_file)
     scheduler, recorder = make_local_repo_scheduler(tmp_path)
     target = alias_target(tmp_path)
-    _insert_pending(pool)
+    # ^ why refresh_golden_repo, not global_repo_refresh; DistributedJobWorkerService excludes POD_PULL_OPS
+    _insert_pending(pool, op_type="refresh_golden_repo")
     worker = DistributedJobWorkerService(_claimer(pool), scheduler)
     run = threading.Thread(target=worker._process_one_job, daemon=True)
     run.start()

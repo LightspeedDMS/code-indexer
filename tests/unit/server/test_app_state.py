@@ -56,10 +56,34 @@ class TestAppStateAttributes:
 
         assert "semantic_query_manager" in AppState.__annotations__
 
-    def test_app_state_has_workspace_cleanup_service(self):
-        from code_indexer.server.app_state import AppState
+    def test_workspace_cleanup_service_is_installed_by_the_scip_feature(self, tmp_path):
+        # ^ see base 229cb0bac startup/app_wiring.py AppState.workspace_cleanup_service; the scip feature's on_startup owns it now
+        import sqlite3
 
-        assert "workspace_cleanup_service" in AppState.__annotations__
+        from cidx_scip.server import runtime, wiring
+        from cidx_scip.server.migrations import SCIP_MIGRATIONS
+        from cidx_scip.server.workspace_cleanup import WorkspaceCleanupService
+        from cidx_sdk.capabilities import STORAGE
+        from cidx_sdk.capability_types import STORAGE_SQLITE
+        from code_indexer import __version__
+        from code_indexer.server.features.capabilities import CoreStorageCapability
+        from code_indexer.server.features.registry import CoreFeatureContext
+
+        db = tmp_path / "cidx_server.db"
+        conn = sqlite3.connect(db)
+        for migration in SCIP_MIGRATIONS:
+            migration.apply(conn)
+        conn.commit()
+        conn.close()
+        storage = CoreStorageCapability(STORAGE_SQLITE, None, str(db))
+        ctx = CoreFeatureContext("scip", {STORAGE: lambda _: storage}, __version__)
+        wiring.start(ctx)
+        try:
+            installed = runtime.WORKSPACE_CLEANUP.get()
+            assert isinstance(installed, WorkspaceCleanupService)
+        finally:
+            wiring.stop()
+        assert runtime.WORKSPACE_CLEANUP.get() is None
 
     def test_app_state_has_group_manager(self):
         from code_indexer.server.app_state import AppState
@@ -121,10 +145,12 @@ class TestAppStateAttributes:
 
         assert "data_retention_scheduler" in AppState.__annotations__
 
-    def test_app_state_has_dependency_map_service(self):
+    def test_app_state_has_no_dependency_map_service(self):
+        """The dependency map is the cidx-depmap feature's (modular phase 4g):
+        the core's AppState names none of it."""
         from code_indexer.server.app_state import AppState
 
-        assert "dependency_map_service" in AppState.__annotations__
+        assert "dependency_map_service" not in AppState.__annotations__
 
     def test_app_state_has_self_monitoring_service(self):
         from code_indexer.server.app_state import AppState

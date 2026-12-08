@@ -5,6 +5,13 @@ Maintainer reference for the server's dependency map: the per-domain Markdown fi
 delta analysis, the coordination that keeps one analysis running at a time, and the optional git backup of
 `cidx-meta`.
 
+The dependency map is the cidx-depmap feature add-on since modular phase 4g
+([cidx-depmap](cidx-depmap.md)): the modules named below as `services/dep_map_*.py`,
+`services/dependency_map_*.py`, `web/dependency_map_routes.py` and `mcp/handlers/depmap.py` are under
+`packages/features/cidx-depmap/src/cidx_depmap/server/` now (see the moved-path table there); the document
+parsers (`dep_map_parser_tables`, `dep_map_parser_hygiene`, `dep_map_file_utils`, `dep_map_source`), the catalog
+projection and the storage backends stay in the core.
+
 All paths below are relative to `src/code_indexer/server/` unless they start with `src/`.
 
 ## Contents
@@ -193,8 +200,11 @@ content is always authoritative and nothing is ever merged from the remote.
 
 **Configuration.** Runtime setting `cidx_meta_backup` (`enabled`, `remote_url`; `CidxMetaBackupConfig` in
 `utils/config_manager.py`), saved through the Web UI config screen. Saving with a non-HTTP(S), non-`file://` URL
-requires a managed SSH key for the URL's host. Saving with a remote URL runs `CidxMetaBackupBootstrap.bootstrap()`
-immediately.
+requires a managed SSH key for the URL's host. Saving with a remote URL needs the catalog refresh scheduler (the
+catalog lock's owner): without it the save is refused and nothing is saved. Otherwise the settings are saved first, then
+`CidxMetaBackupBootstrap.bootstrap()` runs while holding the catalog write lock as the exclusive backup owner
+(`cidx_meta_backup/save_settings.py`). If the lock is busy or bootstrap fails, the settings remain saved and a catalog
+refresh is requested. The refresh retries bootstrap when backup is enabled and a remote URL is configured.
 
 **Path.** All git operations run in `<server_data_dir>/data/golden-repos/cidx-meta/`
 (`get_cidx_meta_path()`, `services/cidx_meta_backup/paths.py`), never inside a `.versioned/` snapshot.

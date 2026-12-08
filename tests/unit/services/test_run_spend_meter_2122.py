@@ -191,6 +191,7 @@ class TestFileChunkingManagerRegistration:
         """The resolver registers every regular miss (1 + max_retries each)
         and the multimodal path registers the chunk it sends; an armed meter
         then lets that multimodal input through to HTTP exactly once."""
+        from code_indexer.services.chunk_coverage import incomplete_chunk_paths
         from code_indexer.services.clean_slot_tracker import CleanSlotTracker
         from code_indexer.services.file_chunking_manager import FileChunkingManager
         from code_indexer.services.voyage_multimodal import VoyageMultimodalClient
@@ -209,11 +210,12 @@ class TestFileChunkingManagerRegistration:
         multimodal = VoyageMultimodalClient(VoyageAIConfig(model="voyage-multimodal-3"))
         meter = get_run_spend_meter()
         meter.arm()
+        store = _EmptyStore()
 
         with FileChunkingManager(
             vector_manager=_RegularBatchStub(max_retries=2),  # type: ignore[arg-type]
             chunker=chunker,  # type: ignore[arg-type]
-            vector_store_client=_EmptyStore(),
+            vector_store_client=store,
             thread_count=2,
             slot_tracker=CleanSlotTracker(max_slots=4),
             codebase_dir=tmp_path,
@@ -236,6 +238,12 @@ class TestFileChunkingManagerRegistration:
         # 2 regular misses * (1 + 2) + 1 multimodal * (1 + 0)
         assert snap.allowance == 7
         assert (snap.attempts, snap.inputs_sent) == (1, 1)
+        text_points = [
+            point for point in store.upserted if "images" not in point["payload"]
+        ]
+        assert len(text_points) == 2
+        assert incomplete_chunk_paths(text_points, None) == set()
+        assert incomplete_chunk_paths(text_points[:1], None) == {"docs.md"}
 
 
 def _instrumented(purpose: str, inputs, sent: List[int]) -> None:
@@ -676,7 +684,9 @@ class _StaticChunker:
     def __init__(self, chunks: List[Dict[str, Any]]) -> None:
         self._chunks = chunks
 
-    def chunk_file(self, file_path, repo_root=None) -> List[Dict[str, Any]]:
+    def chunk_file(
+        self, file_path, repo_root=None, *, content=None
+    ) -> List[Dict[str, Any]]:
         return [dict(chunk) for chunk in self._chunks]
 
 

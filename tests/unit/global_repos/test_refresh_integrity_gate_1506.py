@@ -23,22 +23,31 @@ module (`code_indexer.global_repos.refresh_integrity_gate`):
 
 from __future__ import annotations
 
+import errno
 import json
+import os
+import sqlite3
+import traceback
 from pathlib import Path
+from typing import Any, Iterator
 
-from code_indexer.storage.shared.chunk_layout import (
-    ChunkLayout,
-    resolve_chunk_layout,
-    write_chunks_db_discriminator,
-)
-from code_indexer.storage.sqlite_chunk_store import ChunkStore
+import pytest
 
 from code_indexer.global_repos.refresh_integrity_gate import (
+    RefreshIntegrityGateResult,
+    count_collection_points,
     discover_chunks_db_collection_dirs,
     flush_and_check_chunks_db_integrity,
     restore_chunks_db_file,
     run_refresh_integrity_gate,
 )
+from code_indexer.storage.shared.chunk_layout import (
+    MULTIMODAL_CONTAINER_DIRNAME,
+    ChunkLayout,
+    resolve_chunk_layout,
+    write_chunks_db_discriminator,
+)
+from code_indexer.storage.sqlite_chunk_store import ChunkStore
 
 
 def _write_collection_meta(collection_dir: Path) -> None:
@@ -177,6 +186,32 @@ class TestDiscoverChunksDbCollectionDirs:
         index_dir = tmp_path / "index"
         index_dir.mkdir()
         assert discover_chunks_db_collection_dirs(index_dir) == []
+
+    def test_multimodal_container_marker_stat_error_is_unknown_layout(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        index = tmp_path / "index"
+        container = index / MULTIMODAL_CONTAINER_DIRNAME
+        container.mkdir(parents=True)
+        marker = container / "collection_meta.json"
+        real_stat = Path.stat
+
+        def stat_with_marker_error(path: Path, **kwargs: Any) -> os.stat_result:
+            if path == marker:
+                raise OSError(errno.EIO, "collection marker stat failed", path)
+            return real_stat(path, **kwargs)
+
+        with monkeypatch.context() as scoped:
+            scoped.setattr(Path, "stat", stat_with_marker_error)
+            result = run_refresh_integrity_gate(
+                source_index_dir=index, healthy_index_dir=None, previous_points={}
+            )
+
+        assert not result.passed
+        assert not result.checked_collections
+        assert len(result.failures) == 1
+        assert result.failures[0].collection_dir == container
+        assert result.failures[0].check_inconclusive
 
 
 class TestFlushAndCheckChunksDbIntegrity:
@@ -479,3 +514,557 @@ class TestMetadataRestoreAfterSelfHeal:
         # stale "new commit fully indexed" claim.
         restored_metadata = json.loads(source_metadata.read_text())
         assert restored_metadata["current_commit"] == "old_sha"
+
+
+# ---------------------------------------------------------------------------
+# An emptied index is healthy SQLite: the gate must refuse it on its counts.
+# ---------------------------------------------------------------------------
+
+
+def _empty(chunks_db: Path) -> None:
+    con = sqlite3.connect(str(chunks_db))
+    con.execute("DELETE FROM chunks")
+    con.commit()
+    con.close()
+
+
+class TestCountCollectionPoints:
+    def test_counts_every_chunks_db_collection_by_name(self, tmp_path: Path) -> None:
+        index = tmp_path / "index"
+        _make_chunks_db_collection(index / "a", _real_records(7))
+        _make_chunks_db_collection(index / "b", [])
+        _make_sharded_json_collection(index / "legacy")
+        assert count_collection_points(index) == {"a": 7, "b": 0}
+        assert count_collection_points(index, include_unreadable=True) == {
+            "a": 7,
+            "b": 0,
+        }
+
+    def test_a_missing_index_dir_has_no_counts(self, tmp_path: Path) -> None:
+        assert count_collection_points(tmp_path / "nope") == {}
+
+    def test_an_unreadable_count_is_left_out_not_zero(self, tmp_path: Path) -> None:
+        """Unknown is not zero: a zero would read as a collapse."""
+        index = tmp_path / "index"
+        chunks_db = _make_chunks_db_collection(index / "a", _real_records(3))
+        chunks_db.write_bytes(b"not a database at all " * 64)
+        assert count_collection_points(index) == {}
+
+
+class TestCollapseRefusal:
+    @pytest.mark.parametrize(
+        ("side", "fault", "published_size", "refreshed_size", "decision", "nested"),
+        [
+            ("published", "layout", 20, 0, "proof", False),
+            ("published", "missing-layout", 20, 0, "proof", False),
+            ("published", "malformed-layout", 20, 0, "proof", False),
+            ("published", "layout", 20, 1, "publish", False),
+            ("published", "layout", 20, None, "proof", False),
+            ("published", "listing", 20, 0, "proof", False),
+            ("published", "listing", 20, 1, "publish", False),
+            ("published", "listing", 20, None, "proof", False),
+            ("refreshed", "layout", 20, 1, "refuse", False),
+            ("refreshed", "listing", 20, 0, "refuse", False),
+            ("refreshed", "check", 20, 1, "refuse", False),
+            ("refreshed", "check-stat", 20, 1, "refuse", False),
+            ("published", "count", 20, 1, "publish", False),
+            ("published", "count", 20, 0, "proof", False),
+            ("refreshed", "count", 20, 0, "proof", False),
+            ("refreshed", "count", 0, 0, "proof", False),
+            ("refreshed", "count", None, 1, "proof", False),
+            ("refreshed", "none", None, 0, "proof", False),
+            ("refreshed", "none", 0, 0, "proof", False),
+            ("refreshed", "none", 0, None, "proof", False),
+            ("refreshed", "none", None, None, "publish", False),
+            ("published", "none", 20, None, "proof", True),
+        ],
+    )
+    def test_publication_rule(
+        self,
+        tmp_path: Path,
+        monkeypatch: pytest.MonkeyPatch,
+        side: str,
+        fault: str,
+        published_size: int | None,
+        refreshed_size: int | None,
+        decision: str,
+        nested: bool,
+    ) -> None:
+        from code_indexer.global_repos import refresh_integrity_gate
+
+        published = tmp_path / "published" / ".code-indexer" / "index"
+        refreshed = tmp_path / "refreshed" / ".code-indexer" / "index"
+        collection = (
+            Path(MULTIMODAL_CONTAINER_DIRNAME, "coll") if nested else Path("coll")
+        )
+        for index, size in ((published, published_size), (refreshed, refreshed_size)):
+            if size is not None:
+                _make_chunks_db_collection(index / collection, _real_records(size))
+
+        fault_index = published if side == "published" else refreshed
+        fault_db = fault_index / collection / "chunks.db"
+        proof_calls: list[Path] = []
+        fault_calls: list[Path] = []
+        read_text = Path.read_text
+        iterdir = Path.iterdir
+        exists = Path.exists
+
+        def read_layout(path: Path, *args: Any, **kwargs: Any) -> str:
+            if path == fault_db.with_name("collection_meta.json") and not fault_calls:
+                fault_calls.append(path)
+                if fault == "missing-layout":
+                    raise FileNotFoundError(errno.ENOENT, "layout missing")
+                if fault == "malformed-layout":
+                    return "{invalid"
+                raise OSError(errno.EIO, "layout unreadable")
+            return read_text(path, *args, **kwargs)
+
+        def list_collections(path: Path) -> Iterator[Path]:
+            if path == fault_index and not fault_calls:
+                fault_calls.append(path)
+                raise OSError(errno.EIO, "collection listing unreadable")
+            return iterdir(path)
+
+        def store_exists(path: Path) -> bool:
+            if path == fault_db:
+                fault_calls.append(path)
+                raise OSError(errno.EIO, "store stat failed")
+            return exists(path)
+
+        def open_count(path: Path, **kwargs: Any) -> ChunkStore:
+            if path == fault_db and (fault == "check" or kwargs.get("read_only")):
+                fault_calls.append(path)
+                raise OSError(errno.EIO, "store unreadable")
+            return ChunkStore(path, **kwargs)
+
+        def prove_empty(root: Path) -> bool:
+            proof_calls.append(root)
+            return source_empty
+
+        if fault.endswith("layout"):
+            monkeypatch.setattr(Path, "read_text", read_layout)
+        elif fault == "listing":
+            monkeypatch.setattr(Path, "iterdir", list_collections)
+        elif fault == "check-stat":
+            monkeypatch.setattr(Path, "exists", store_exists)
+        elif fault != "none":
+            monkeypatch.setattr(refresh_integrity_gate, "ChunkStore", open_count)
+
+        for source_empty in (False, True):
+            fault_calls.clear()
+            proof_calls.clear()
+            before = count_collection_points(published, include_unreadable=True)
+            if nested:
+                assert before == {collection.as_posix(): published_size}
+            result = run_refresh_integrity_gate(
+                source_index_dir=refreshed,
+                healthy_index_dir=published,
+                previous_points=before,
+                restore_missing_stores=True,
+                delegated_source_is_empty=prove_empty,
+            )
+            if fault != "none":
+                assert fault_calls
+            assert proof_calls == (
+                [refreshed.parent.parent] if decision == "proof" else []
+            )
+            assert result.passed is (
+                decision == "publish" or (decision == "proof" and source_empty)
+            )
+            assert bool(result.collapse_refusals) is (
+                decision == "proof" and not source_empty
+            )
+            assert bool(result.failures) is (decision == "refuse")
+            assert all(failure.check_inconclusive for failure in result.failures)
+
+    def test_a_collection_emptied_since_publish_fails_the_gate(
+        self, tmp_path: Path
+    ) -> None:
+        index = tmp_path / "index"
+        chunks_db = _make_chunks_db_collection(index / "coll", _real_records(20))
+        before = count_collection_points(index)
+        _empty(chunks_db)
+
+        result = run_refresh_integrity_gate(
+            source_index_dir=index, healthy_index_dir=None, previous_points=before
+        )
+
+        assert result.passed is False
+        assert not result.failures
+        assert result.collapse_refusals == {
+            "coll": "collection collapsed from 20 points to 0 -- refusing to publish "
+            "an emptied index; source emptiness could not be verified"
+        }
+
+    @pytest.mark.parametrize(
+        ("files", "passes"),
+        [({}, True), ({"app.py": "def f():\n    return 1\n"}, False)],
+    )
+    def test_a_collapse_publishes_only_when_the_repository_has_nothing_to_index(
+        self, tmp_path: Path, files: dict, passes: bool
+    ) -> None:
+        from code_indexer.config import Config, ConfigManager
+
+        root = tmp_path / "repo"
+        index = root / ".code-indexer" / "index"
+        chunks_db = _make_chunks_db_collection(index / "coll", _real_records(20))
+        ConfigManager(root / ".code-indexer" / "config.json").save(
+            Config(codebase_dir=root)
+        )
+        before = count_collection_points(index)
+        _empty(chunks_db)
+        for name, text in files.items():
+            (root / name).write_text(text)
+
+        result = run_refresh_integrity_gate(
+            source_index_dir=index, healthy_index_dir=None, previous_points=before
+        )
+
+        assert result.passed is passes
+
+    @pytest.mark.parametrize("source", ["root-metadata", "external-gitignore"])
+    def test_collapse_uses_server_indexing_rules(
+        self, tmp_path: Path, source: str
+    ) -> None:
+        from code_indexer.config import Config, ConfigManager
+        from code_indexer.indexing.file_finder import FileFinder
+
+        root = tmp_path / "repo"
+        index = root / ".code-indexer" / "index"
+        chunks_db = _make_chunks_db_collection(index / "coll", _real_records(20))
+        config = Config(codebase_dir=root, file_extensions=["md"])
+        if source == "root-metadata":
+            config.exclude_dirs.remove(".code-indexer")
+            retained = index.parent / "retained.md"
+        else:
+            retained = root / "retained.md"
+            external_rules = tmp_path / "gitignore"
+            external_rules.write_text("retained.md\n")
+            (root / ".gitignore").symlink_to(external_rules)
+        retained.write_text("# Retained\n")
+        manager = ConfigManager(index.parent / "config.json")
+        manager.save(config)
+        server_config = manager.load()
+        server_config.confine_to_codebase_root()
+        assert list(FileFinder(server_config).find_files()) == [retained]
+        before = count_collection_points(index)
+        _empty(chunks_db)
+
+        result = run_refresh_integrity_gate(
+            source_index_dir=index, healthy_index_dir=None, previous_points=before
+        )
+
+        assert not result.passed
+
+    def test_collapse_refuses_when_a_source_directory_cannot_be_listed(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        from code_indexer.config import Config, ConfigManager
+
+        root = tmp_path / "repo"
+        index = root / ".code-indexer" / "index"
+        chunks_db = _make_chunks_db_collection(index / "coll", _real_records(20))
+        ConfigManager(index.parent / "config.json").save(Config(codebase_dir=root))
+        retained = root / "src"
+        retained.mkdir()
+        (retained / "retained.py").write_text("value = 1\n")
+        before = count_collection_points(index)
+        _empty(chunks_db)
+        scandir = os.scandir
+
+        def blocked(path: str | Path) -> os.ScandirIterator[str]:
+            if Path(path) == retained:
+                raise PermissionError(errno.EACCES, "Permission denied", path)
+            return scandir(path)
+
+        monkeypatch.setattr(os, "scandir", blocked)
+        result = run_refresh_integrity_gate(
+            source_index_dir=index, healthy_index_dir=None, previous_points=before
+        )
+
+        assert not result.passed
+        assert not result.failures
+        assert list(result.collapse_refusals) == ["coll"]
+
+    def test_collapse_refuses_directory_classification_error_after_preflight(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        from code_indexer.config import Config, ConfigManager
+        from code_indexer.global_repos.local_source_manifest import (
+            record_source_manifest,
+        )
+
+        root = tmp_path / "repo"
+        index = root / ".code-indexer" / "index"
+        db = _make_chunks_db_collection(index / "coll", _real_records(20))
+        ConfigManager(index.parent / "config.json").save(Config(codebase_dir=root))
+        source_dir = root / "src"
+        source_dir.mkdir()
+        retained = source_dir / "retained.md"
+        retained.write_text("# Retained\n")
+        assert record_source_manifest(str(root), None).reconcile
+        before = count_collection_points(index)
+        _empty(db)
+
+        def run_gate() -> RefreshIntegrityGateResult:
+            return run_refresh_integrity_gate(
+                source_index_dir=index, healthy_index_dir=None, previous_points=before
+            )
+
+        assert not run_gate().passed
+        real_scandir = os.scandir
+        failures = 0
+
+        class StaleDirectoryEntry:
+            def __init__(self, entry: os.DirEntry[str]) -> None:
+                self.entry = entry
+
+            def __getattr__(self, name: str) -> Any:
+                return getattr(self.entry, name)
+
+            def is_dir(self, *, follow_symlinks: bool = True) -> bool:
+                nonlocal failures
+                failures += 1
+                raise OSError(errno.ESTALE, "Stale file handle", self.entry.path)
+
+        class StaleScandir:
+            def __init__(self, entries: os.ScandirIterator[str]) -> None:
+                self.entries = entries
+
+            def __iter__(self) -> Iterator[os.DirEntry[str] | StaleDirectoryEntry]:
+                return self
+
+            def __next__(self) -> os.DirEntry[str] | StaleDirectoryEntry:
+                entry = next(self.entries)
+                if Path(entry.path) == source_dir:
+                    return StaleDirectoryEntry(entry)
+                return entry
+
+            def __enter__(self) -> StaleScandir:
+                return self
+
+            def __exit__(self, *exc: object) -> None:
+                self.entries.close()
+
+        def stale_scandir(path: str | Path) -> StaleScandir:
+            return StaleScandir(real_scandir(path))
+
+        with monkeypatch.context() as scoped:
+            scoped.setattr(os, "scandir", stale_scandir)
+            result = run_gate()
+
+        assert failures == 1
+        assert retained.read_text() == "# Retained\n"
+        assert not result.passed
+        assert not result.failures
+        assert list(result.collapse_refusals) == ["coll"]
+
+    def test_collapse_refuses_when_eligible_symlink_resolution_fails(
+        self,
+        tmp_path: Path,
+        monkeypatch: pytest.MonkeyPatch,
+        caplog: pytest.LogCaptureFixture,
+    ) -> None:
+        from code_indexer.config import Config, ConfigManager
+
+        root = tmp_path / "repo"
+        index = root / ".code-indexer" / "index"
+        db = _make_chunks_db_collection(index / "coll", _real_records(20))
+        ConfigManager(index.parent / "config.json").save(Config(codebase_dir=root))
+        target = root / "content.unknown"
+        target.write_text("# Retained\n")
+        link = root / "retained.md"
+        link.symlink_to(target)
+        before = count_collection_points(index)
+        _empty(db)
+
+        def run_gate() -> RefreshIntegrityGateResult:
+            return run_refresh_integrity_gate(
+                source_index_dir=index, healthy_index_dir=None, previous_points=before
+            )
+
+        assert not run_gate().passed
+        real_resolve = Path.resolve
+
+        def stale_resolve(path: Path, strict: bool = False) -> Path:
+            if path == link:
+                raise OSError(errno.ESTALE, "Stale file handle", path)
+            return real_resolve(path, strict=strict)
+
+        with monkeypatch.context() as scoped:
+            scoped.setattr(Path, "resolve", stale_resolve)
+            result = run_gate()
+
+        assert link.read_text() == "# Retained\n"
+        assert any(
+            record.levelname == "WARNING" and "Stale file handle" in record.getMessage()
+            for record in caplog.records
+        )
+        assert not result.passed
+        assert not result.failures
+        assert list(result.collapse_refusals) == ["coll"]
+
+    @pytest.mark.parametrize("rule_source", ["gitignore", "override"])
+    def test_collapse_refuses_when_source_eligibility_rules_cannot_be_read(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, rule_source: str
+    ) -> None:
+        from code_indexer.config import OVERRIDE_FILENAME, Config, ConfigManager
+
+        root = tmp_path / "repo"
+        index = root / ".code-indexer" / "index"
+        db = _make_chunks_db_collection(index / "coll", _real_records(20))
+        ConfigManager(index.parent / "config.json").save(Config(codebase_dir=root))
+        retained = root / "build" / "retained.md"
+        retained.parent.mkdir()
+        retained.write_text("# Retained\n")
+        if rule_source == "gitignore":
+            rules = root / ".gitignore"
+            rules.write_text("!build/\n!build/retained.md\n")
+        else:
+            rules = root / OVERRIDE_FILENAME
+            rules.write_text(
+                "add_extensions: []\n"
+                "remove_extensions: []\n"
+                "add_exclude_dirs: []\n"
+                "add_include_dirs: []\n"
+                "force_include_patterns: [build/retained.md]\n"
+                "force_exclude_patterns: []\n"
+            )
+        before = count_collection_points(index)
+        _empty(db)
+
+        def run_gate() -> RefreshIntegrityGateResult:
+            return run_refresh_integrity_gate(
+                source_index_dir=index, healthy_index_dir=None, previous_points=before
+            )
+
+        assert not run_gate().passed
+        real_open = open
+        failures = 0
+
+        def stale_open(file: Any, *args: Any, **kwargs: Any) -> Any:
+            nonlocal failures
+            if file == rules:
+                failures += 1
+                raise OSError(errno.ESTALE, "Stale file handle", rules)
+            return real_open(file, *args, **kwargs)
+
+        with monkeypatch.context() as scoped:
+            scoped.setattr("builtins.open", stale_open)
+            result = run_gate()
+
+        assert failures == 1
+        assert retained.read_text() == "# Retained\n"
+        assert not result.passed
+        assert not result.failures
+        assert list(result.collapse_refusals) == ["coll"]
+
+    @pytest.mark.parametrize("error", [errno.ESTALE, errno.EACCES, errno.EIO])
+    def test_collapse_refuses_when_a_source_eligibility_stat_fails(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, error: int
+    ) -> None:
+        from code_indexer.config import Config, ConfigManager
+        from code_indexer.indexing.file_finder import FileFinder
+
+        root = tmp_path / "repo"
+        index = root / ".code-indexer" / "index"
+        db = _make_chunks_db_collection(index / "coll", _real_records(20))
+        config = Config(codebase_dir=root)
+        ConfigManager(index.parent / "config.json").save(config)
+        retained = root / "retained.md"
+        retained.write_text("# Retained\n")
+        before = count_collection_points(index)
+        _empty(db)
+
+        def run_gate() -> RefreshIntegrityGateResult:
+            return run_refresh_integrity_gate(
+                source_index_dir=index, healthy_index_dir=None, previous_points=before
+            )
+
+        assert run_gate().passed is False
+        real_stat = Path.stat
+        visits = 0
+
+        def stat_with_eligibility_failure(path: Path, **kwargs: Any) -> os.stat_result:
+            nonlocal visits
+            if (
+                path == retained
+                and kwargs.get("follow_symlinks", True)
+                and any(
+                    frame.name in {"file_size", "_check_file_eligibility"}
+                    for frame in traceback.extract_stack(limit=8)
+                )
+            ):
+                visits += 1
+                raise OSError(error, os.strerror(error), path)
+            return real_stat(path, **kwargs)
+
+        with monkeypatch.context() as scoped:
+            scoped.setattr(Path, "stat", stat_with_eligibility_failure)
+            result = run_gate()
+            assert visits == 1
+            visits = 0
+            assert list(FileFinder(config).find_files()) == []
+            assert visits == 1
+
+        assert retained.read_text() == "# Retained\n"
+        assert result.passed is False
+        assert not result.failures
+        assert list(result.collapse_refusals) == ["coll"]
+
+    def test_a_collection_that_vanished_fails_the_gate(self, tmp_path: Path) -> None:
+        index = tmp_path / "index"
+        _make_chunks_db_collection(index / "keep", _real_records(2))
+        result = run_refresh_integrity_gate(
+            source_index_dir=index,
+            healthy_index_dir=None,
+            previous_points={"keep": 2, "gone": 5},
+        )
+        assert result.passed is False
+        assert not result.failures
+        assert list(result.collapse_refusals) == ["gone"]
+
+    def test_integrity_check_without_publication_context_passes(
+        self, tmp_path: Path
+    ) -> None:
+        index = tmp_path / "index"
+        _make_chunks_db_collection(index / "coll", [])
+        result = run_refresh_integrity_gate(
+            source_index_dir=index, healthy_index_dir=None
+        )
+        assert result.passed is True
+
+    def test_a_large_drop_publishes_but_is_logged(
+        self, tmp_path: Path, caplog: pytest.LogCaptureFixture
+    ) -> None:
+        """Only zero is refused: a real mass deletion would otherwise be
+        refused forever, since the previous count never changes."""
+        index = tmp_path / "index"
+        _make_chunks_db_collection(index / "coll", _real_records(3))
+        result = run_refresh_integrity_gate(
+            source_index_dir=index,
+            healthy_index_dir=None,
+            previous_points={"coll": 100},
+        )
+        assert result.passed is True
+        assert any(
+            "shrank coll from 100 to 3" in r.getMessage() for r in caplog.records
+        )
+
+    def test_a_large_drop_warning_names_the_index(
+        self, tmp_path: Path, caplog: pytest.LogCaptureFixture
+    ) -> None:
+        index = tmp_path / "index"
+        _make_chunks_db_collection(index / "coll", _real_records(3))
+        with caplog.at_level("WARNING"):
+            result = run_refresh_integrity_gate(
+                source_index_dir=index,
+                healthy_index_dir=None,
+                previous_points={"coll": 100},
+            )
+        assert result.passed is True
+        (warning,) = [r for r in caplog.records if r.levelname == "WARNING"]
+        assert warning.getMessage() == (
+            f"Refresh shrank coll from 100 to 3 points in {index} -- publishing, "
+            "but verify the repository really lost that much."
+        )

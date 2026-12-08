@@ -28,6 +28,13 @@ if TYPE_CHECKING:
 logger = logging.getLogger(__name__)
 
 
+class CloneBackendSelectionError(RuntimeError):
+    """The configured clone mode is unknown or lacks its required settings.
+
+    Startup refuses this; a valid mode whose service is unhealthy stays a
+    non-fatal startup error."""
+
+
 _MIN_DAEMON_VERSION = "0.2.0"
 
 
@@ -333,8 +340,8 @@ def build_snapshot_manager(
     ----------
     config:
         Server config object (ServerConfig). Must have a ``clone_backend``
-        field (str: "local", "ontap", or "cow-daemon") and optional
-        ``cow_daemon`` / ``ontap`` sub-configs.
+        field ("local", "ontap", "cow-daemon", or "delegated") and the
+        corresponding settings for non-local modes.
     versioned_base:
         Base directory for filesystem CoW snapshots and the LocalCloneBackend.
     activated_repos_dir:
@@ -417,8 +424,26 @@ def build_snapshot_manager(
             config.ontap.mount_point,
         )
 
+    elif backend_type == "delegated":
+        endpoint_config = getattr(config, "content_service", None)
+        endpoint = getattr(endpoint_config, "endpoint", None)
+        if not isinstance(endpoint, str) or not endpoint.strip():
+            raise CloneBackendSelectionError(
+                "clone_backend='delegated' requires content_service.endpoint"
+            )
+        backend = CloneBackendFactory.create(
+            clone_backend_type="delegated",
+            versioned_base=versioned_base,
+            endpoint_config=endpoint_config,
+        )
+
+    elif backend_type not in CloneBackendFactory._VALID_BACKENDS:
+        raise CloneBackendSelectionError(
+            f"Unknown clone_backend '{backend_type}'; valid: "
+            f"{', '.join(CloneBackendFactory._VALID_BACKENDS)}"
+        )
+
     else:
-        # "local" or any unrecognised value — default to local CoW
         backend = CloneBackendFactory.create(
             clone_backend_type="local",
             versioned_base=versioned_base,

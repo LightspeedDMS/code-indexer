@@ -2,7 +2,7 @@
 
 # QUERY error codes
 
-Query operations. 41 codes: 14 with a description, 27 without. Format and other subsystems: [Error Codes](README.md).
+Query operations. 42 codes: 15 with a description, 27 without. Format and other subsystems: [Error Codes](README.md).
 
 | Code | Severity | Description | Suggested action |
 |------|----------|-------------|------------------|
@@ -20,6 +20,7 @@ Query operations. 41 codes: 14 with a description, 27 without. Format and other 
 | `QUERY-MIGRATE-012` | error | FTS search error | Check FTS index |
 | `QUERY-MIGRATE-013` | warning | Partial multi-repo search failure (some repos degraded) | Check the named repos' index health; results are incomplete |
 | `QUERY-MIGRATE-014` | error | Query refused: repository access control is unavailable, so global repository access cannot be verified | Check the startup log for the group access initialization failure (APP-GENERAL-014) and restart the server once it is fixed |
+| `QUERY-MIGRATE-015` | error | SCIP query refused: repository access control is unavailable, so access to SCIP indexes cannot be verified | Check the startup log for the group access initialization failure (APP-GENERAL-014) and restart the server once it is fixed; every SCIP query is refused until then |
 
 ## Codes without a description yet (27)
 

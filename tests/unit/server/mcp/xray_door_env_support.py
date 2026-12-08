@@ -25,10 +25,10 @@ from tests.unit.server.services.search_event_recording_harness import (
 )
 
 _XRAY_MODULES = (
-    "code_indexer.server.mcp.handlers.xray._search",
-    "code_indexer.server.mcp.handlers.xray._explore",
-    "code_indexer.server.mcp.handlers.xray_batch",
-    "code_indexer.server.routes.xray_routes",
+    "cidx_xray.server.mcp.xray._search",
+    "cidx_xray.server.mcp.xray._explore",
+    "cidx_xray.server.mcp.xray_batch",
+    "cidx_xray.server.routes",
 )
 REPO_ALIAS = "example-repo-global"
 
@@ -51,10 +51,10 @@ class DoorEnv(SimpleNamespace):
         from fastapi.testclient import TestClient
 
         from code_indexer.server.auth.dependencies import get_current_user
-        from code_indexer.server.routes.xray_routes import router
+        from tests.unit.server._xray_feature import mount_xray_routes
 
         app = FastAPI()
-        app.include_router(router)
+        mount_xray_routes(app)
         app.state.search_event_log_writer = self.state.search_event_log_writer
         app.state.access_filtering_service = self.state.access_filtering_service
         app.dependency_overrides[get_current_user] = lambda: make_user(username)
@@ -74,6 +74,9 @@ def xray_door_env(tmp_path: Path, repo: Path) -> Iterator[DoorEnv]:
         stack.enter_context(patch.dict(os.environ, {"CIDX_TRIGRAM_LAZY_BUILD": "0"}))
         executor = stack.enter_context(ThreadPoolExecutor(max_workers=2))
         rec = stack.enter_context(recorder("sqlite", tmp_path))
+        stack.enter_context(
+            patch("cidx_xray.server.runtime.executor", return_value=executor)
+        )
         bjm = FakeBackgroundJobManager()
         state = SimpleNamespace(
             search_event_log_writer=rec.writer,
@@ -94,19 +97,19 @@ def xray_door_env(tmp_path: Path, repo: Path) -> Iterator[DoorEnv]:
         )
         stack.enter_context(
             patch(
-                "code_indexer.server.mcp.handlers.xray._infra._get_cidx_meta_path",
+                "cidx_xray.server.mcp.xray._infra._get_cidx_meta_path",
                 return_value=cidx_meta,
             )
         )
         stack.enter_context(
             patch(
-                "code_indexer.server.mcp.handlers.xray_batch._get_cidx_meta_path",
+                "cidx_xray.server.mcp.xray_batch._get_cidx_meta_path",
                 return_value=cidx_meta,
             )
         )
         # ^ why seeds marked ensured; seeding commits to git, not under test here
         stack.enter_context(
-            patch("code_indexer.server.mcp.handlers.xray._infra._seeds_ensured", True)
+            patch("cidx_xray.server.mcp.xray._infra._seeds_ensured", True)
         )
         for mod in _XRAY_MODULES:
             stack.enter_context(

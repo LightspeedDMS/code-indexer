@@ -11,10 +11,11 @@ from __future__ import annotations
 
 import logging
 import os
+import stat
 import tempfile
 import time
 from pathlib import Path
-from typing import NamedTuple, Tuple
+from typing import NamedTuple, Optional, Tuple, Union
 
 from code_indexer.utils.file_locking import nfs_safe_link_exclusive
 
@@ -90,10 +91,21 @@ class CatalogPublish(NamedTuple):
     identity: Tuple[int, int]
 
 
+def regular_catalog_file_identity(path: Path) -> Optional[Tuple[int, int]]:
+    """(st_dev, st_ino) of *path* when it is a regular file, else None."""
+    try:
+        info = os.lstat(path)
+    except FileNotFoundError:
+        return None
+    if not stat.S_ISREG(info.st_mode):
+        return None
+    return info.st_dev, info.st_ino
+
+
 def write_catalog_file(
     catalog_root: Path,
     target_path: Path,
-    content: str,
+    content: Union[str, bytes],
     *,
     mode: int,
     exclusive: bool = False,
@@ -116,7 +128,7 @@ def write_catalog_file(
 def publish_catalog_file(
     catalog_root: Path,
     target_path: Path,
-    content: str,
+    content: Union[str, bytes],
     *,
     mode: int,
     exclusive: bool = False,
@@ -131,10 +143,10 @@ def publish_catalog_file(
         dir=str(staging_dir), prefix=f".{target_path.name}.", suffix=".tmp"
     )
     try:
-        with os.fdopen(fd, "w", encoding="utf-8") as fh:
+        with os.fdopen(fd, "wb") as fh:
             # ^ invariant the mode is set before the move, so the file never appears wider
             os.fchmod(fh.fileno(), mode)
-            fh.write(content)
+            fh.write(content.encode("utf-8") if isinstance(content, str) else content)
             fh.flush()
             os.fsync(fh.fileno())
             staged = os.fstat(fh.fileno())

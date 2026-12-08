@@ -56,14 +56,14 @@ class TestDeploymentExecutorBranchParameter:
         assert exported.name == "release.tar"
         assert not exported.parent.exists()
         preflight.assert_called_once_with(sha, exported, True)
-        assert [call.args for call in git.call_args_list] == [
-            ("fetch", "origin", expected_branch, "--quiet"),
-            ("rev-parse", "--verify", "FETCH_HEAD^{commit}"),
-            ("rev-parse", "HEAD"),
-            ("archive", "--format=tar", f"--output={exported}", sha),
-            ("diff", "--quiet", "HEAD", "--", "pyproject.toml"),
-            ("merge-base", "--is-ancestor", "HEAD", sha),
-            ("merge", "--ff-only", sha),
+        assert [call.args[0] for call in git.call_args_list] == [
+            ["git", "fetch", "origin", expected_branch, "--quiet"],
+            ["git", "rev-parse", "--verify", "FETCH_HEAD^{commit}"],
+            ["git", "rev-parse", "HEAD"],
+            ["git", "archive", "--format=tar", f"--output={exported}", sha],
+            ["git", "diff", "--quiet", "HEAD", "--", "pyproject.toml"],
+            ["git", "merge-base", "--is-ancestor", "HEAD", sha],
+            ["git", "merge", "--ff-only", sha],
         ]
 
 

@@ -23,6 +23,13 @@ class IndexingLockError(Exception):
     pass
 
 
+class IndexingLockBusyError(IndexingLockError):
+    pass
+
+
+INDEXING_LOCK_BUSY_EXIT_CODE = 75
+
+
 class IndexingLock:
     """
     Heartbeat-based locking mechanism for indexing operations.
@@ -76,7 +83,7 @@ class IndexingLock:
                     started_at = existing_lock.get("started_at", 0)
                     duration = time.time() - started_at
 
-                    raise IndexingLockError(
+                    raise IndexingLockBusyError(
                         f"Indexing already in progress (PID: {pid}, running for {duration:.1f}s). "
                         f"Please wait for the current operation to complete or use 'cidx status' to check progress."
                     )
@@ -143,7 +150,11 @@ class IndexingLock:
         except Exception as e:
             logger.warning(f"Failed to update heartbeat: {e}")
 
-    def _read_heartbeat(self) -> Optional[Dict[str, Any]]:
+    def is_held(self) -> bool:
+        heartbeat = self._read_heartbeat(log_errors=False)
+        return heartbeat is not None and self._is_heartbeat_active(heartbeat)
+
+    def _read_heartbeat(self, *, log_errors: bool = True) -> Optional[Dict[str, Any]]:
         """Read heartbeat data from file."""
         try:
             if self.heartbeat_path.exists():
@@ -153,7 +164,8 @@ class IndexingLock:
                     if isinstance(data, dict):
                         return data
         except Exception as e:
-            logger.warning(f"Failed to read heartbeat file: {e}")
+            if log_errors:
+                logger.warning(f"Failed to read heartbeat file: {e}")
         return None
 
     def _is_heartbeat_active(self, heartbeat_data: Dict[str, Any]) -> bool:

@@ -76,7 +76,7 @@ use xray_core::compiler::compile_evaluator;
 /// directory.
 fn doc_path() -> PathBuf {
     PathBuf::from(env!("CARGO_MANIFEST_DIR")).join(
-        "../../src/code_indexer/server/mcp/tool_docs/search/analyze_graph.md",
+        "../../packages/features/cidx-xray/src/cidx_xray/server/tool_docs/analyze_graph.md",
     )
 }
 

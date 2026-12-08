@@ -32,7 +32,6 @@ import numpy as np
 import pytest
 
 from code_indexer.config import Config
-from code_indexer.indexing.fixed_size_chunker import FixedSizeChunker
 from code_indexer.services.file_identifier import FileIdentifier
 from code_indexer.services.embedding_provider import (
     BatchEmbeddingResult,
@@ -43,23 +42,10 @@ from code_indexer.services.high_throughput_processor import HighThroughputProces
 from code_indexer.storage.filesystem_vector_store import FilesystemVectorStore
 from code_indexer.storage.sqlite_chunk_store import ChunkStoreUnavailableError
 
+from tests.integration.services.chunker_fakes import CountingFixedSizeChunker
+
 VECTOR_DIM = 8
 FAKE_MODEL_TOKEN_LIMIT = 120_000
-
-
-class _CountingFixedSizeChunker(FixedSizeChunker):
-    """Real FixedSizeChunker subclass (not a mock/monkeypatch) that records
-    every chunk_file() call, then delegates to the real algorithm via
-    super(). This test expects the call list to stay empty (the preflight
-    check must abort before any file is chunked)."""
-
-    def __init__(self, config, calls: List[Path]) -> None:
-        super().__init__(config)
-        self._calls = calls
-
-    def chunk_file(self, file_path: Path, repo_root: Optional[Path] = None):
-        self._calls.append(file_path)
-        return super().chunk_file(file_path, repo_root=repo_root)
 
 
 class _CountingFileIdentifier(FileIdentifier):
@@ -75,9 +61,14 @@ class _CountingFileIdentifier(FileIdentifier):
         super().__init__(project_dir, config)
         self._calls = calls
 
-    def get_file_metadata(self, file_path: Path):
+    def get_file_metadata(
+        self,
+        file_path: Path,
+        content: Optional[bytes] = None,
+        defer_content_hash: bool = False,
+    ) -> Dict[str, Any]:
         self._calls.append(file_path)
-        return super().get_file_metadata(file_path)
+        return super().get_file_metadata(file_path, content, defer_content_hash)
 
 
 class DeterministicFakeEmbeddingProvider(EmbeddingProvider):
@@ -210,7 +201,7 @@ class TestBug1746Change4PreflightWiring:
             )
 
             chunk_file_calls: List[Path] = []
-            processor.fixed_size_chunker = _CountingFixedSizeChunker(
+            processor.fixed_size_chunker = CountingFixedSizeChunker(
                 config, chunk_file_calls
             )
 

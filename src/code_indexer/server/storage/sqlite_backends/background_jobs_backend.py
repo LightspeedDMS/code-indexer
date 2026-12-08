@@ -13,7 +13,7 @@ from typing import Any, Dict, List, Optional
 import psutil
 
 from ..database_manager import DatabaseConnectionManager
-from ..shared.job_status_filter import statuses_for_filter
+from ..shared.job_status_filter import active_repo_job_query, statuses_for_filter
 
 logger = logging.getLogger(__name__)
 
@@ -81,6 +81,7 @@ def _owning_worker_process_is_alive(executing_pid: Optional[int]) -> bool:
             "Bug #1563: liveness probe for owning worker pid %s raised; "
             "treating as alive (conservative)",
             executing_pid,
+            exc_info=True,
         )
         return True
 
@@ -899,6 +900,16 @@ class BackgroundJobsSqliteBackend:
         if count > 0:
             logger.info(f"Cleaned up {count} orphaned jobs on server startup")
         return count
+
+    def has_active_repo_job(
+        self,
+        aliases: tuple[str, str],
+        operations: tuple[str, ...],
+        operation_prefix: str,
+    ) -> bool:
+        sql, params = active_repo_job_query("?", aliases, operations, operation_prefix)
+        with self._conn_manager.guarded_connection() as conn:
+            return conn.execute(sql, params).fetchone() is not None
 
     def find_active_job_by_type_and_alias(
         self,

@@ -25,6 +25,7 @@ from code_indexer.server.services.git_operations_service import (
     git_operations_service,
 )
 
+
 _BASE = "/api/v1/repos/myrepo/git"
 
 

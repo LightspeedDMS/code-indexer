@@ -14,6 +14,8 @@ import time
 
 import pytest
 
+from tests.unit.server._xray_feature import xray_dispatch_policy_installed
+
 from code_indexer.server.auth.user_manager import User, UserRole
 from datetime import datetime
 from code_indexer.server.mcp.protocol import _invoke_handler, _resolve_handler_timeout
@@ -383,11 +385,11 @@ class TestAnalyzeGraphIsDeadlineExempt:
     10..600s range is unreachable in practice."""
 
     def test_analyze_graph_is_a_member_of_the_exempt_set(self) -> None:
-        from code_indexer.server.mcp.protocol import (
-            _ASYNC_DISPATCH_TIMEOUT_EXEMPT_TOOLS,
-        )
+        from code_indexer.server.mcp.protocol import _tool_manages_own_timeout
 
-        assert "analyze_graph" in _ASYNC_DISPATCH_TIMEOUT_EXEMPT_TOOLS, (
+        with xray_dispatch_policy_installed():
+            exempt = _tool_manages_own_timeout("analyze_graph")
+        assert exempt, (
             "analyze_graph must be exempt from the generic MCP dispatch "
             "deadline -- it owns and validates its own [10, 600]s "
             "timeout_seconds bound (mcp/handlers/xray_graph.py), and an "
@@ -413,16 +415,17 @@ class TestAnalyzeGraphIsDeadlineExempt:
         user = _make_user()
         sig = inspect.signature(slow_analyze_graph_handler)
 
-        result = await _invoke_handler(
-            handler=slow_analyze_graph_handler,
-            arguments={},
-            user=user,
-            session_state=None,
-            sig=sig,
-            is_async=True,
-            timeout_seconds=_SHORT_ASYNC_DEADLINE_SECONDS,
-            tool_name="analyze_graph",
-        )
+        with xray_dispatch_policy_installed():
+            result = await _invoke_handler(
+                handler=slow_analyze_graph_handler,
+                arguments={},
+                user=user,
+                session_state=None,
+                sig=sig,
+                is_async=True,
+                timeout_seconds=_SHORT_ASYNC_DEADLINE_SECONDS,
+                tool_name="analyze_graph",
+            )
 
         assert result == {
             "ok": True,

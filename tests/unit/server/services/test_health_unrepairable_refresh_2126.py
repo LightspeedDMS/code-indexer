@@ -23,7 +23,12 @@ import pytest
 from code_indexer.global_repos.refresh_failure_recovery import (
     begin_refresh_cycle,
     record_failure_backoff,
+    record_publish_gate_failure,
     resolve_after_publish,
+)
+from code_indexer.global_repos.refresh_integrity_gate import (
+    CollectionIntegrityFailure,
+    RefreshIntegrityGateResult,
 )
 from code_indexer.server.models.api_models import (
     HealthStatus,
@@ -117,6 +122,58 @@ def test_verified_publish_clears_the_reason(metadata: Any) -> None:
     resolve_after_publish(metadata, ALIAS, covered)
 
     status, reasons = _status(_registry(golden_repo_metadata=metadata))
+    assert status == HealthStatus.HEALTHY, reasons
+    assert _refresh_reasons(reasons) == []
+
+
+@pytest.mark.parametrize(
+    ("gate", "reason"),
+    [
+        (
+            RefreshIntegrityGateResult(
+                passed=False,
+                collapse_refusals={"coll": "collection collapsed from 20 points to 0"},
+            ),
+            "source emptiness could not be verified",
+        ),
+        (
+            RefreshIntegrityGateResult(
+                passed=False,
+                failures=[
+                    CollectionIntegrityFailure(
+                        Path("index"), "discovery unavailable", check_inconclusive=True
+                    )
+                ],
+            ),
+            "publish integrity check inconclusive",
+        ),
+    ],
+)
+def test_publication_refusal_degrades_health_until_verified_publish(
+    metadata: Any, gate: RefreshIntegrityGateResult, reason: str
+) -> None:
+    record_publish_gate_failure(
+        metadata, ALIAS, gate, source_path="/working", current_target="/published"
+    )
+    registry = _registry(golden_repo_metadata=metadata)
+
+    status, reasons = _status(registry)
+
+    assert status == HealthStatus.DEGRADED, reasons
+    named = _refresh_reasons(reasons)
+    assert len(named) == 1
+    assert reason in named[0]
+    assert "needs an operator" not in named[0]
+    assert metadata.get_refresh_integrity_failure_state(ALIAS) is None
+    assert (
+        metadata.get_refresh_failure_backoff_state(ALIAS)["consecutive_failure_count"]
+        == 1
+    )
+
+    _regate, covered = begin_refresh_cycle(metadata, ALIAS)
+    resolve_after_publish(metadata, ALIAS, covered)
+
+    status, reasons = _status(registry)
     assert status == HealthStatus.HEALTHY, reasons
     assert _refresh_reasons(reasons) == []
 

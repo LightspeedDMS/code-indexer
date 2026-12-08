@@ -8,6 +8,10 @@ from unittest.mock import MagicMock, patch
 import pytest
 
 from code_indexer.config import Config
+from code_indexer.services.chunk_coverage import (
+    CHUNK_COVERAGE_KEY,
+    CHUNK_COVERAGE_VERSION,
+)
 from code_indexer.services.smart_indexer import SmartIndexer
 
 
@@ -15,7 +19,7 @@ def _create_git_repo(path: Path) -> str:
     """Create a minimal git repo with one initial commit."""
     subprocess.run(["git", "init", str(path)], check=True, capture_output=True)
     subprocess.run(
-        ["git", "-C", str(path), "config", "user.email", "test@test.com"],
+        ["git", "-C", str(path), "config", "user.email", "test@example.com"],
         check=True,
         capture_output=True,
     )
@@ -215,6 +219,8 @@ class TestFtsBootstrap:
         meta["current_file_index"] = 0
         # Watermark tells incremental path this commit is already indexed.
         meta["branch_commit_watermarks"] = {current_branch: head_commit}
+        # an index already checked for files missing chunks.
+        meta[CHUNK_COVERAGE_KEY] = CHUNK_COVERAGE_VERSION
         indexer.progressive_metadata._save_metadata()
 
     def test_populate_fts_called_when_create_new_fts_and_nothing_to_index(
@@ -546,7 +552,7 @@ class TestResumePathReanchoring:
     ``ProgressiveMetadata.set_files_to_index`` as ABSOLUTE strings carrying the
     NFS *mount* prefix (e.g. ``/mnt/cow-storage/golden-repos/<repo>/...``).
     On resume the current ``config.codebase_dir`` is the daemon-LOCAL prefix
-    (e.g. ``/home/opuser/cow-storage/golden-repos/<repo>``). The old code
+    (e.g. ``/srv/example/storage/golden-repos/<repo>``). The old code
     used the stored absolute path verbatim, so
     ``file_path.relative_to(config.codebase_dir)`` raised
     ``ValueError: ... is not in the subpath of ...`` ->
@@ -562,7 +568,7 @@ class TestResumePathReanchoring:
         returned path lives under the daemon-local codebase_dir.
         """
         repo_leaf = "langfuse_Claude_Code"
-        codebase_dir = Path(f"/home/opuser/cow-storage/golden-repos/{repo_leaf}")
+        codebase_dir = Path(f"/srv/example/storage/golden-repos/{repo_leaf}")
         stored_path = f"/mnt/cow-storage/golden-repos/{repo_leaf}/trace.json"
 
         reanchored = SmartIndexer._reanchor_resume_path(stored_path, codebase_dir)
@@ -574,7 +580,7 @@ class TestResumePathReanchoring:
     def test_reanchors_nested_file_with_correct_relative_subpath(self) -> None:
         """A nested file under the stale prefix re-anchors with full subpath."""
         repo_leaf = "langfuse_Claude_Code"
-        codebase_dir = Path(f"/home/opuser/cow-storage/golden-repos/{repo_leaf}")
+        codebase_dir = Path(f"/srv/example/storage/golden-repos/{repo_leaf}")
         stored_path = f"/mnt/cow-storage/golden-repos/{repo_leaf}/sub/dir/deep.json"
 
         reanchored = SmartIndexer._reanchor_resume_path(stored_path, codebase_dir)
@@ -583,7 +589,7 @@ class TestResumePathReanchoring:
 
     def test_relative_stored_path_joins_to_codebase_dir(self) -> None:
         """A stored RELATIVE path joins to codebase_dir (legacy behavior kept)."""
-        codebase_dir = Path("/home/opuser/cow-storage/golden-repos/repo")
+        codebase_dir = Path("/srv/example/storage/golden-repos/repo")
 
         reanchored = SmartIndexer._reanchor_resume_path("sub/x.py", codebase_dir)
 
@@ -605,7 +611,7 @@ class TestResumePathReanchoring:
         with the current codebase_dir, it is returned unchanged so the
         downstream ``.exists()`` filter (and, if it survives, a genuine
         relative_to error) still surfaces -- never fabricate a wrong mapping."""
-        codebase_dir = Path("/home/opuser/cow-storage/golden-repos/repo")
+        codebase_dir = Path("/srv/example/storage/golden-repos/repo")
         stored_path = "/completely/unrelated/elsewhere/file.py"
 
         reanchored = SmartIndexer._reanchor_resume_path(stored_path, codebase_dir)

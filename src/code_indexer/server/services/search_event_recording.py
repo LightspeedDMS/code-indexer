@@ -51,6 +51,7 @@ from typing import (
     cast,
 )
 
+from code_indexer.kernel.capabilities import XRayEventRecorder
 from code_indexer.server.models.query import SEARCH_MODES
 from code_indexer.server.services import search_event_outcomes as outcomes
 from code_indexer.server.services.search_event_context import (
@@ -1090,14 +1091,14 @@ class XRayRecorder:
 _Engine = TypeVar("_Engine")
 
 
-def xray_engine_started(recorder: XRayRecorder, engine: _Engine) -> _Engine:
+def xray_engine_started(recorder: XRayEventRecorder, engine: _Engine) -> _Engine:
     # ^ order engine constructed (the argument) before started(); a failed constructor marks nothing
     recorder.started()
     return engine
 
 
 def run_recorded_xray(
-    record_event: XRayRecorder,
+    record_event: XRayEventRecorder,
     run: Callable[[], Dict[str, Any]],
     cancelled: Optional[Callable[[], bool]],
 ) -> Dict[str, Any]:

@@ -23,6 +23,8 @@ from fastapi.responses import HTMLResponse
 from fastapi.routing import APIRoute
 from fastapi.testclient import TestClient
 
+from code_indexer.server.auth.dependencies import get_current_admin_user_hybrid
+
 from code_indexer.global_repos import meta_description_hook
 from code_indexer.global_repos.write_lock_manager import WriteLockManager
 
@@ -55,6 +57,9 @@ def _client(
     from code_indexer.server.web import routes
 
     app = FastAPI()
+    app.dependency_overrides[get_current_admin_user_hybrid] = lambda: SimpleNamespace(
+        username="example-admin"
+    )
     app.include_router(routes.web_router, prefix="/admin")
     for route in routes.web_router.routes:
         if not isinstance(route, APIRoute):

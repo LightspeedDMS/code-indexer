@@ -23,7 +23,7 @@ from typing import Any, Dict, List, Optional
 
 import psutil
 
-from ..shared.job_status_filter import statuses_for_filter
+from ..shared.job_status_filter import active_repo_job_query, statuses_for_filter
 from .connection_pool import ConnectionPool
 
 # ---------------------------------------------------------------------------
@@ -148,6 +148,7 @@ def _owning_worker_process_is_alive(executing_pid: Optional[int]) -> bool:
             "Bug #1563: liveness probe for owning worker pid %s raised; "
             "treating as alive (conservative)",
             executing_pid,
+            exc_info=True,
         )
         return True
 
@@ -1058,6 +1059,18 @@ class BackgroundJobsPostgresBackend:
         if count > 0:
             logger.info("Cleaned up %d orphaned jobs on server startup", count)
         return count
+
+    def has_active_repo_job(
+        self,
+        aliases: tuple[str, str],
+        operations: tuple[str, ...],
+        operation_prefix: str,
+    ) -> bool:
+        sql, params = active_repo_job_query("%s", aliases, operations, operation_prefix)
+        with self._pool.connection() as conn:
+            with conn.cursor() as cur:
+                cur.execute(sql, params)
+                return cur.fetchone() is not None
 
     def find_active_job_by_type_and_alias(
         self,

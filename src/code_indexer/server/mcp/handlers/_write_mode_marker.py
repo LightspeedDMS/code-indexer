@@ -1,87 +1,25 @@
-"""Write-mode marker and lock outcome for the catalog write-mode tools.
-
-The marker (``golden_repos_dir/.write_mode/{alias}.json``, shared storage)
-records the write lock's owner token at enter, so the exit -- on whichever
-worker serves it -- releases exactly that lock. It is a release capability,
-so it is written private to the service user (directory 0700, file 0600).
-"""
+"""Persist and use the lock token for MCP catalog write mode."""
 
 from __future__ import annotations
 
-import json
 import logging
-import os
-import stat
-import uuid
 from pathlib import Path
-from typing import Any, Callable, Dict, Optional, Tuple
+from typing import Any, Callable, Dict, Optional
+
+from code_indexer.global_repos.control_plane_metadata import MetadataSnapshot
+from code_indexer.global_repos.write_mode_marker_cleanup import (
+    WRITE_MODE_OWNER as WRITE_MODE_OWNER,
+    marker_owner_token,
+)
+from code_indexer.global_repos.write_mode_markers import WriteModeMarkers
 
 logger = logging.getLogger(__name__)
-
-WRITE_MODE_OWNER = "mcp_write_mode"
-_MARKER_DIR_MODE = 0o700
-_MARKER_FILE_MODE = 0o600
-
-
-def marker_path(golden_repos_dir: Path, alias: str) -> Path:
-    return Path(golden_repos_dir) / ".write_mode" / f"{alias}.json"
-
-
-def parse_marker(text: str) -> Tuple[Optional[Dict[str, Any]], Optional[str]]:
-    """A marker's text as a dict, or (None, why it could not be used)."""
-    try:
-        data = json.loads(text)
-    except ValueError as exc:
-        return None, f"unreadable write-mode marker ({type(exc).__name__})"
-    if not isinstance(data, dict):
-        return None, "write-mode marker is not a JSON object"
-    return data, None
 
 
 def write_marker(
     golden_repos_dir: Path, alias: str, source_path: str, owner_token: str
 ) -> None:
-    """Atomically write a private marker (0600 in a 0700 directory)."""
-    from datetime import datetime, timezone
-
-    target = marker_path(golden_repos_dir, alias)
-    target.parent.mkdir(mode=_MARKER_DIR_MODE, parents=True, exist_ok=True)
-    if stat.S_IMODE(target.parent.stat().st_mode) != _MARKER_DIR_MODE:
-        os.chmod(target.parent, _MARKER_DIR_MODE)
-    payload = json.dumps(
-        {
-            "alias": alias,
-            "source_path": source_path,
-            "owner_token": owner_token,
-            "entered_at": datetime.now(timezone.utc).isoformat(),
-        },
-        indent=2,
-    ).encode()
-    temporary = target.with_name(f".{target.name}.{uuid.uuid4().hex}.tmp")
-    fd = os.open(
-        str(temporary), os.O_CREAT | os.O_EXCL | os.O_WRONLY, _MARKER_FILE_MODE
-    )
-    try:
-        try:
-            os.write(fd, payload)
-            os.fsync(fd)
-        finally:
-            os.close(fd)
-        os.replace(str(temporary), str(target))
-    except BaseException:
-        temporary.unlink(missing_ok=True)
-        raise
-
-
-def read_marker(
-    golden_repos_dir: Path, alias: str
-) -> Tuple[Optional[Dict[str, Any]], Optional[str]]:
-    """The marker as a dict, or (None, why it could not be used)."""
-    try:
-        text = marker_path(golden_repos_dir, alias).read_text()
-    except OSError as exc:
-        return None, f"unreadable write-mode marker ({type(exc).__name__})"
-    return parse_marker(text)
+    WriteModeMarkers(golden_repos_dir).enter_by_alias(alias, source_path, owner_token)
 
 
 def renew_write_mode_lease(
@@ -98,34 +36,33 @@ def renew_write_mode_lease(
         WriteModeLockUnavailableError,
     )
 
-    marker, problem = read_marker(golden_repos_dir, alias)
-    token = marker.get("owner_token") if marker else None
-    if not isinstance(token, str) or not token:
-        logger.warning(
-            "Write-mode lease for %s not renewed: %s",
-            alias,
-            problem or "marker carries no lock token",
-        )
-        return False
     try:
+        token = marker_owner_token(
+            WriteModeMarkers(golden_repos_dir).get_by_alias(alias)
+        )
+        if token is None:
+            logger.warning(
+                "Write-mode lease for %s not renewed: marker carries no lock token",
+                alias,
+            )
+            return False
         return bool(
             refresh_scheduler.write_lock_manager.renew(
                 alias, owner_name=WRITE_MODE_OWNER, owner_token=token
             )
         )
-    except AliasLockOwnershipLostError as exc:
-        logger.warning("Write-mode lease for %s not renewed: %s", alias, exc)
+    except AliasLockOwnershipLostError:
+        logger.warning("Write-mode lease for %s not renewed: ownership lost", alias)
         return False
     except Exception as exc:
         logger.warning(
-            "Write-mode lease for %s not renewed: lock store error: %s: %s",
+            "Write-mode lease for %s not renewed: store error (%s)",
             alias,
             type(exc).__name__,
-            exc,
         )
         raise WriteModeLockUnavailableError(
             "The write-mode lock store is unavailable; retry. Nothing was written."
-        ) from exc
+        ) from None
 
 
 def renew_app_write_mode_lease(golden_repos_dir: Path, alias: str) -> bool:
@@ -146,6 +83,8 @@ def finish_write_mode(
     golden_repos_dir: Path,
     alias: str,
     stop_watch: Callable[[str], None],
+    *,
+    snapshot: Optional[MetadataSnapshot] = None,
 ) -> Dict[str, Any]:
     """End write mode: release the lock with the marker's token, then remove
     the marker, stop its auto-watch and refresh. The marker is removed only
@@ -153,45 +92,37 @@ def finish_write_mode(
     and only while it is still the marker this exit read (a newer session's
     marker is kept); a release that fails or is refused, or a failed
     refresh, is an error -- never reported as a completed refresh."""
-    from code_indexer.global_repos.write_mode_marker_cleanup import (
-        remove_marker_if_unchanged,
-    )
-
-    path = marker_path(golden_repos_dir, alias)
-    evaluated: Optional[str]
-    marker: Optional[Dict[str, Any]]
-    problem: Optional[str]
-    try:
-        evaluated = path.read_text()
-    except OSError as exc:
-        evaluated = None
-        marker, problem = None, f"unreadable write-mode marker ({type(exc).__name__})"
-    else:
-        marker, problem = parse_marker(evaluated)
-    source_path = marker.get("source_path") if marker else None
-
-    def drop_marker() -> None:
-        if evaluated is not None and remove_marker_if_unchanged(path, evaluated):
-            if source_path:
-                stop_watch(source_path)
-
-    token = marker.get("owner_token") if marker else None
-    if not isinstance(token, str) or not token:
-        drop_marker()
-        reason = problem or "write-mode marker carries no lock token"
-        logger.warning(
-            "exit_write_mode for %s: %s; its write lock is released only when "
-            "its lease lapses",
-            repo_alias,
-            reason,
+    markers = WriteModeMarkers(golden_repos_dir)
+    if snapshot is None:
+        snapshot = markers.snapshot(alias)
+    if snapshot is None:
+        logger.warning("exit_write_mode: no marker for %r", repo_alias)
+        return {
+            "success": True,
+            "warning": f"Write mode was not active for '{repo_alias}'",
+            "message": "not in write mode — nothing to exit",
+        }
+    document = snapshot.document
+    token = marker_owner_token(document)
+    if token is None:
+        markers.remove_if_unchanged(alias, snapshot)
+        reason = (
+            "unreadable write-mode marker"
+            if document is None
+            else "write-mode marker carries no lock token"
         )
+        logger.warning("exit_write_mode for %s: %s", repo_alias, reason)
         return {"success": False, "error": f"{reason}; write lock not released"}
     try:
         released = refresh_scheduler.release_write_lock(
             alias, owner_name=WRITE_MODE_OWNER, owner_token=token
         )
     except Exception as exc:
-        logger.warning("exit_write_mode for %s: release failed: %s", repo_alias, exc)
+        logger.warning(
+            "exit_write_mode for %s: release failed (%s)",
+            repo_alias,
+            type(exc).__name__,
+        )
         return {
             "success": False,
             "error": (
@@ -199,9 +130,7 @@ def finish_write_mode(
                 f"write mode is still active, call exit_write_mode again"
             ),
         }
-    if released:
-        drop_marker()
-    else:
+    if not released:
         return {
             "success": False,
             "error": (
@@ -209,6 +138,10 @@ def finish_write_mode(
                 f"(its lease lapsed and another writer holds it); refresh not run"
             ),
         }
+    if markers.remove_if_unchanged(alias, snapshot):
+        source_path = document.get("source_path") if document else None
+        if isinstance(source_path, str) and source_path:
+            stop_watch(source_path)
     result = refresh_scheduler._execute_refresh(repo_alias) or {}
     if not result.get("success"):
         return {

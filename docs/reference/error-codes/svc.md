@@ -2,7 +2,7 @@
 
 # SVC error codes
 
-Service operations. 51 codes: 12 with a description, 39 without. Format and other subsystems: [Error Codes](README.md).
+Service operations. 53 codes: 14 with a description, 39 without. Format and other subsystems: [Error Codes](README.md).
 
 | Code | Severity | Description | Suggested action |
 |------|----------|-------------|------------------|
@@ -18,6 +18,8 @@ Service operations. 51 codes: 12 with a description, 39 without. Format and othe
 | `SVC-MIGRATE-008` | warning | Service operation warning | Review service state |
 | `SVC-MIGRATE-009` | error | Reindex job execution error | Review stack trace |
 | `SVC-MIGRATE-010` | error | Index type execution error | Review indexing logs |
+| `SVC-REINDEX-001` | error | Reindex of an activated copy after a cidx write could not be enqueued | Check the background job manager and the copy's registration; run trigger_reindex |
+| `SVC-REINDEX-002` | error | Deferred reindex after a cidx write gave up waiting for a busy reindex | Run trigger_reindex for the copy once the running reindex finishes |
 
 ## Codes without a description yet (39)
 

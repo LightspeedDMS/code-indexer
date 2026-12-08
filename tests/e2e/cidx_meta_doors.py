@@ -16,8 +16,6 @@ import uuid
 from dataclasses import dataclass, field
 from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple
 
-import httpx
-
 from tests.e2e.cidx_meta_world import (
     CATALOG,
     CATALOG_GLOBAL,
@@ -34,7 +32,7 @@ from tests.e2e.cidx_meta_world import (
     rest,
     web_session,
 )
-from tests.e2e.helpers import wait_for_job
+from tests.e2e.helpers import SyncClient, wait_for_job
 from tests.e2e.log_audit_claims import (
     CLAIM_SETTLE_SECONDS,
     LogClaim,
@@ -73,7 +71,7 @@ CORRELATION_HEADER = "X-Correlation-ID"
 # claimed when a wiki door's own request logged it (a copy logged off the
 # request thread names no resource and is left to the log audit).
 WIKI_FRONT_MATTER_LOG = exact(
-    "code_indexer.server.wiki.wiki_service",
+    "cidx_wiki.server.wiki_service",
     "Failed to parse front matter, treating as plain content",
 )
 
@@ -86,7 +84,7 @@ class Caller:
     restricted: bool
     admin_user: str
     admin_password: str
-    _web: Dict[bool, httpx.Client] = field(default_factory=dict)
+    _web: Dict[bool, SyncClient] = field(default_factory=dict)
 
     def headers(self) -> dict:
         source = self.world.restricted if self.restricted else self.world.admin

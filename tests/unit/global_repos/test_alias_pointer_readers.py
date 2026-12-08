@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import json
 from pathlib import Path
+from typing import Optional
 
 import pytest
 
@@ -74,3 +75,51 @@ def test_valid_pointer_gives_its_target_to_every_reader(tmp_path: Path) -> None:
     assert read_alias_pointer_strict(aliases, ALIAS) == "/srv/example"
     assert read_alias_from_disk(aliases, ALIAS) == "/srv/example"
     assert AliasManager(str(aliases)).read_alias(ALIAS) == "/srv/example"
+
+
+@pytest.fixture(scope="module")
+def registry_template(tmp_path_factory: pytest.TempPathFactory) -> Path:
+    from tests.utils.control_plane_metadata_fixtures import build_schema_template
+
+    return build_schema_template(tmp_path_factory.mktemp("registry-template"))
+
+
+def _registry_read(tmp_path: Path, template: Path, aliases: Path) -> Optional[str]:
+    from code_indexer.global_repos.control_plane_metadata import ControlPlaneMetadata
+    from tests.utils.control_plane_metadata_fixtures import (
+        scoped_install,
+        sqlite_backend_from_template,
+    )
+
+    backend = sqlite_backend_from_template(template, tmp_path)
+    metadata = ControlPlaneMetadata(aliases.parent, backend=backend)
+    assert not metadata.reads_files() and not metadata.import_complete
+    with scoped_install(metadata):
+        return read_alias_pointer_strict(aliases, ALIAS)
+
+
+@pytest.mark.parametrize("pointer", UNREADABLE + [NON_STRING_TARGET])
+def test_strict_reader_raises_on_registry_miss_read_through(
+    tmp_path: Path, registry_template: Path, pointer: str
+) -> None:
+    aliases = _aliases(tmp_path, pointer)
+
+    with pytest.raises(AliasPointerUnusable):
+        _registry_read(tmp_path, registry_template, aliases)
+
+
+def test_registry_miss_without_a_pointer_file_is_none(
+    tmp_path: Path, registry_template: Path
+) -> None:
+    aliases = tmp_path / "golden-repos" / "aliases"
+    aliases.mkdir(parents=True)
+
+    assert _registry_read(tmp_path, registry_template, aliases) is None
+
+
+def test_registry_miss_reads_a_valid_pointer_file(
+    tmp_path: Path, registry_template: Path
+) -> None:
+    aliases = _aliases(tmp_path, json.dumps({"target_path": "/srv/example"}))
+
+    assert _registry_read(tmp_path, registry_template, aliases) == "/srv/example"

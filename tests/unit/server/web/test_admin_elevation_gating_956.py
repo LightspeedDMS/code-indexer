@@ -30,11 +30,15 @@ import inspect
 import tempfile
 import uuid
 from pathlib import Path
-from typing import Optional, cast
+from typing import cast
 
 import httpx
 import pytest
+from fastapi.routing import APIRoute
 from fastapi.testclient import TestClient
+
+from code_indexer.server.utils.route_table import iter_routes
+from tests.utils.route_registration import find_route
 
 # ---------------------------------------------------------------------------
 # Constants
@@ -142,7 +146,7 @@ def _admin_routers():
     """Return all routers that handle /admin-prefixed mutation endpoints."""
     from code_indexer.server.web.routes import web_router
     from code_indexer.server.web.repo_category_routes import repo_category_web_router
-    from code_indexer.server.web.dependency_map_routes import dependency_map_router
+    from cidx_depmap.server.web.routes import dependency_map_router
     from code_indexer.server.routers.research_assistant import (
         router as research_assistant_router,
     )
@@ -167,38 +171,19 @@ def _admin_routers():
 
 def _find_ungated_admin_mutations(routers) -> list:
     """Return list of 'METHOD path' strings for ungated non-exempt mutation routes."""
-    from fastapi.routing import APIRoute
-
     ungated = []
     for router in routers:
-        for route in router.routes:
+        for route_path, route in iter_routes(router.routes):
             if not isinstance(route, APIRoute):
                 continue
             for method in route.methods or []:
                 if method.upper() not in ("POST", "PUT", "DELETE", "PATCH"):
                     continue
-                if _is_exempt(method, route.path):
+                if _is_exempt(method, route_path):
                     continue
                 if not _route_has_elevation_dep(route):
-                    ungated.append(f"{method.upper()} {route.path}")
+                    ungated.append(f"{method.upper()} {route_path}")
     return ungated
-
-
-def _find_route(path: str, method: Optional[str] = None):
-    """Return the first APIRoute in web_router matching path (and method)."""
-    from fastapi.routing import APIRoute
-
-    from code_indexer.server.web.routes import web_router
-
-    for route in web_router.routes:
-        if not isinstance(route, APIRoute):
-            continue
-        if route.path != path:
-            continue
-        if method is not None and method.upper() not in (route.methods or []):
-            continue
-        return route
-    return None
 
 
 def _is_exempt(method: str, path: str) -> bool:
@@ -286,8 +271,11 @@ class TestAdminElevationGating:
     )
     def test_user_mutation_routes_require_elevation(self, path: str):
         """Each user-management POST route must have require_elevation wired."""
-        route = _find_route(path, method="POST")
+        from code_indexer.server.web.routes import web_router
+
+        route = find_route(web_router, path, method="POST")
         assert route is not None, f"POST {path!r} not registered in web_router"
+        assert isinstance(route, APIRoute)
         assert _route_has_elevation_dep(route), (
             f"POST {path} is missing require_elevation() dependency."
         )
@@ -299,8 +287,11 @@ class TestAdminElevationGating:
         Without gating, an unelevated admin could disable the kill switch
         itself and bypass all future elevation checks.
         """
-        route = _find_route("/config/{section}", method="POST")
+        from code_indexer.server.web.routes import web_router
+
+        route = find_route(web_router, "/config/{section}", method="POST")
         assert route is not None, "POST /config/{section} not found in web_router"
+        assert isinstance(route, APIRoute)
         assert _route_has_elevation_dep(route), (
             "POST /config/{section} must have require_elevation() — "
             "it covers the totp_elevation kill-switch config section."
@@ -310,8 +301,11 @@ class TestAdminElevationGating:
     def test_dependency_gated_reads_require_elevation(self, method: str, path: str):
         """Each GET read in _DEPENDENCY_ELEVATION_GATED_READS has
         require_elevation() wired (decorator deps or param Depends)."""
-        route = _find_route(path, method=method)
+        from code_indexer.server.web.routes import web_router
+
+        route = find_route(web_router, path, method=method)
         assert route is not None, f"{method} {path!r} not registered in web_router"
+        assert isinstance(route, APIRoute)
         assert _route_has_elevation_dep(route), (
             f"{method} {path} is missing require_elevation() dependency."
         )
@@ -364,13 +358,13 @@ class TestAdminElevationGating:
         Gating the elevation form creates a circular dependency where elevation
         is required to reach the elevation form.
         """
-        from fastapi.routing import APIRoute
-
         from code_indexer.server.web import elevation_web_routes
+        from code_indexer.server.web.routes import web_router
 
         # GET /admin/logout must not be elevation-gated
-        logout_route = _find_route("/logout", method="GET")
+        logout_route = find_route(web_router, "/logout", method="GET")
         assert logout_route is not None, "GET /logout not found in web_router"
+        assert isinstance(logout_route, APIRoute)
         assert not _route_has_elevation_dep(logout_route), (
             "GET /logout must NOT have require_elevation — "
             "gating logout creates a session-termination deadlock."
@@ -380,9 +374,9 @@ class TestAdminElevationGating:
         # Verify GET specifically (not POST or any other method).
         elev_routes = [
             r
-            for r in elevation_web_routes.router.routes
+            for route_path, r in iter_routes(elevation_web_routes.router.routes)
             if isinstance(r, APIRoute)
-            and r.path == "/admin/elevate"
+            and route_path == "/admin/elevate"
             and "GET" in (r.methods or set())
         ]
         assert elev_routes, (

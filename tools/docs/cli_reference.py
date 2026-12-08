@@ -30,6 +30,8 @@ STANDALONE_PAGE = "commands.md"
 
 _BACKSPACE_MARKERS = ("\b", "\\b")  # click's "do not rewrap" paragraph marker
 _ANCHOR_DROP = re.compile(r"[^a-z0-9 _-]")
+# ^ external click >= 8.3 marks "no default" with click.core.UNSET, click < 8.3 with None; test:test_option_rows
+_CLICK_UNSET = getattr(click.core, "UNSET", None)
 
 Entry = Tuple[click.Command, click.Context, int]
 
@@ -110,7 +112,7 @@ def _default_text(param: click.Parameter) -> str:
     default = param.default
     if callable(default):
         return "(computed at runtime)"
-    if default is None or default == () or default == []:
+    if default is None or default is _CLICK_UNSET or default == () or default == []:
         return ""
     if isinstance(param, click.Option) and param.is_flag and default is False:
         return ""

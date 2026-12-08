@@ -70,6 +70,34 @@ def alias() -> str:
     return f"example-repo-{uuid.uuid4().hex[:12]}"
 
 
+class TestExactTokenProbe:
+    def test_is_held_by_names_only_the_exact_live_token(
+        self, make_node: MakeNode, alias: str
+    ) -> None:
+        node_a, node_b = make_node(), make_node()
+        assert node_a.acquire(alias, owner_name=_SHARED_OWNER, owner_token="session-a")
+        try:
+            assert node_b.is_held_by(alias, _SHARED_OWNER, "session-a")
+            assert not node_b.is_held_by(alias, _SHARED_OWNER, "session-b")
+            assert not node_b.is_held_by(alias, "other_owner", "session-a")
+        finally:
+            assert node_a.release(alias, owner_name=_SHARED_OWNER)
+        assert not node_b.is_held_by(alias, _SHARED_OWNER, "session-a")
+
+    def test_is_held_by_reads_the_file_lock_without_evicting(
+        self, tmp_path: Path, alias: str
+    ) -> None:
+        node = AliasLockCoordinator(golden_repos_dir=tmp_path)
+        assert node.acquire(alias, owner_name=_SHARED_OWNER, owner_token="session-f")
+        try:
+            assert node.is_held_by(alias, _SHARED_OWNER, "session-f")
+            assert not node.is_held_by(alias, _SHARED_OWNER, "session-g")
+            assert not node.is_held_by(alias, "other_owner", "session-f")
+            assert len(list(tmp_path.rglob(f"{alias}.lock"))) == 1
+        finally:
+            assert node.release(alias, owner_name=_SHARED_OWNER)
+
+
 class TestOnlyTheAcquirerReleasesOrRenews:
     def test_non_acquiring_node_cannot_release_a_lock_under_the_same_owner(
         self, make_node: MakeNode, alias: str

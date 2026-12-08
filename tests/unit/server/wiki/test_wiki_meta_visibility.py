@@ -20,10 +20,9 @@ from fastapi import FastAPI
 from fastapi.testclient import TestClient
 
 from code_indexer.global_repos.alias_manager import AliasManager
-from code_indexer.server.auth.dependencies import get_current_user_hybrid
 from code_indexer.server.auth.user_manager import User, UserRole
 from code_indexer.server.storage.database_manager import DatabaseConnectionManager
-from code_indexer.server.wiki import routes as wiki_routes
+from cidx_wiki.server import routes as wiki_routes
 from tests.shared.cidx_meta_visibility_fixture import (
     ADMIN_USER,
     ALPHA,
@@ -98,10 +97,11 @@ def test_only_the_canonical_spelling_of_a_visible_file_is_served(
     from code_indexer.server.services.cidx_meta_access.universe_provider import (
         process_alias_universe,
     )
-    from code_indexer.server.wiki.catalog_wiki import (
+    from code_indexer.server.features.access_projection import CoreCatalogArticleView
+    from code_indexer.server.services.cidx_meta_access.catalog_wiki import (
         CatalogWikiView,
-        served_relative_path,
     )
+    from cidx_wiki.server.catalog_view import served_relative_path
 
     vis = resolve_meta_visibility(RESTRICTED_USER, fx.access_service)
     view = CatalogWikiView(
@@ -115,9 +115,9 @@ def test_only_the_canonical_spelling_of_a_visible_file_is_served(
         fx.root,
     )
     canonical = "xray-patterns/__any__/diagram.png"
-    assert served_relative_path(view, canonical)[1] == canonical
+    assert served_relative_path(CoreCatalogArticleView(view), canonical) == canonical
     with pytest.raises(HTTPException) as refused:
-        served_relative_path(view, spelling)
+        served_relative_path(CoreCatalogArticleView(view), spelling)
     assert refused.value.status_code == 404
 
 
@@ -165,7 +165,7 @@ class _Wiki:
         )
         overrides = self.app.dependency_overrides
         overrides[wiki_routes.get_wiki_user_hybrid] = lambda: user
-        overrides[get_current_user_hybrid] = lambda: user
+        overrides[wiki_routes.get_current_user_hybrid] = lambda: user
         return TestClient(self.app)
 
 
@@ -173,8 +173,11 @@ class _Wiki:
 def wiki(fx: CidxMetaFixture, tmp_path: Path) -> Iterator[_Wiki]:
     wiki_routes._reset_wiki_cache()
     w = _Wiki(fx, tmp_path)
+    from tests.unit.server._wiki_feature import wiki_context_installed
+
     try:
-        yield w
+        with wiki_context_installed(w.app):
+            yield w
     finally:
         wiki_routes._reset_wiki_cache()
         DatabaseConnectionManager.get_instance(w.db_path).close_all()
@@ -315,6 +318,25 @@ def test_every_wiki_route_applies_the_catalog_gate(
     for template, urls in _ROUTE_REQUESTS.items():
         for url in urls:
             response = client.get(url)
+            assert CANARY not in response.text, (template, url, response.text)
+            assert GAMMA not in response.text, (template, url, response.text)
+
+
+def test_every_wiki_route_refuses_without_a_feature_context(
+    wiki: _Wiki, fx: CidxMetaFixture, tmp_path: Path
+) -> None:
+    from cidx_wiki.server import runtime
+
+    _activate_catalog_copy(wiki, fx, tmp_path)
+    runtime.CONTEXT.uninstall()
+    restricted = wiki.client(RESTRICTED_USER)
+    admin = wiki.client(ADMIN_USER)
+    for template, urls in _ROUTE_REQUESTS.items():
+        # ^ why admin on /u routes, not the restricted caller; its owner-grant check answers 404 before the catalog gate
+        client = admin if template.startswith("/u/") else restricted
+        for url in urls:
+            response = client.get(url)
+            assert response.status_code == 503, (template, url, response.text)
             assert CANARY not in response.text, (template, url, response.text)
             assert GAMMA not in response.text, (template, url, response.text)
 

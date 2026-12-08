@@ -45,10 +45,10 @@ _KINDS = [
     ),
 ]
 _XRAY_MODULES = (
-    "code_indexer.server.mcp.handlers.xray._search",
-    "code_indexer.server.mcp.handlers.xray._explore",
-    "code_indexer.server.mcp.handlers.xray_batch",
-    "code_indexer.server.routes.xray_routes",
+    "cidx_xray.server.mcp.xray._search",
+    "cidx_xray.server.mcp.xray._explore",
+    "cidx_xray.server.mcp.xray_batch",
+    "cidx_xray.server.routes",
 )
 _AUDIT_ACTION = "xray_evaluator_executed"
 _REPO = "example-repo-global"
@@ -99,17 +99,22 @@ def env(request, tmp_path) -> Iterator[DoorEnv]:
         )
         # ^ why List[Any], not inferred; patch() of mixed `new` values infers object (no start/stop)
         patches: List[Any] = [
+            patch("cidx_xray.server.runtime.executor", return_value=executor),
+            patch(
+                "cidx_xray.server.runtime.cell_limiter",
+                side_effect=lambda: state.xray_cell_limiter,
+            ),
             patch("code_indexer.server.mcp.handlers._utils.app_module", app_module),
             patch(
-                "code_indexer.server.mcp.handlers.xray._infra._get_cidx_meta_path",
+                "cidx_xray.server.mcp.xray._infra._get_cidx_meta_path",
                 return_value=cidx_meta,
             ),
             patch(
-                "code_indexer.server.mcp.handlers.xray_batch._get_cidx_meta_path",
+                "cidx_xray.server.mcp.xray_batch._get_cidx_meta_path",
                 return_value=cidx_meta,
             ),
             # ^ why seeds marked ensured; seeding commits to git, not under test here
-            patch("code_indexer.server.mcp.handlers.xray._infra._seeds_ensured", True),
+            patch("cidx_xray.server.mcp.xray._infra._seeds_ensured", True),
         ] + [
             patch(f"{mod}._resolve_repo_path", return_value=str(repo))
             for mod in _XRAY_MODULES
@@ -147,7 +152,7 @@ def _mcp_body(response: Dict[str, Any]) -> Dict[str, Any]:
 
 class TestMcpXraySearch:
     def test_mcp_xray_search_records_hash_and_one_audit_event(self, env):
-        from code_indexer.server.mcp.handlers.xray import handle_xray_search
+        from cidx_xray.server.mcp.xray import handle_xray_search
 
         body = _mcp_body(
             _run_async(
@@ -182,7 +187,7 @@ class TestMcpXraySearch:
         assert ALWAYS_MATCH_EVALUATOR not in env.audit.all_raw_text()
 
     def test_mcp_xray_search_with_stored_pattern_records_its_name(self, env):
-        from code_indexer.server.mcp.handlers.xray import handle_xray_search
+        from cidx_xray.server.mcp.xray import handle_xray_search
 
         _store_pattern(env.cidx_meta)
         body = _mcp_body(
@@ -226,7 +231,7 @@ def _store_pattern(cidx_meta: Path) -> None:
 
 class TestMcpXrayExplore:
     def test_mcp_xray_explore_records_hash_and_one_audit_event(self, env):
-        from code_indexer.server.mcp.handlers.xray import handle_xray_explore
+        from cidx_xray.server.mcp.xray import handle_xray_explore
 
         body = _mcp_body(
             _run_async(
@@ -259,10 +264,10 @@ def _rest_client(env: DoorEnv, username: str) -> Any:
     from fastapi.testclient import TestClient
 
     from code_indexer.server.auth.dependencies import get_current_user
-    from code_indexer.server.routes.xray_routes import router
+    from tests.unit.server._xray_feature import mount_xray_routes
 
     app = FastAPI()
-    app.include_router(router)
+    mount_xray_routes(app)
     app.state.search_event_log_writer = env.state.search_event_log_writer
     app.state.access_filtering_service = env.state.access_filtering_service
     app.dependency_overrides[get_current_user] = lambda: make_user(username)
@@ -309,7 +314,7 @@ _BATCH_SCANS = [
 
 class TestXrayBatch:
     def test_mcp_batch_row_per_repository_lists_every_scans_hash(self, env):
-        from code_indexer.server.mcp.handlers.xray_batch import (
+        from cidx_xray.server.mcp.xray_batch import (
             handle_xray_search_batch,
         )
 
@@ -372,8 +377,8 @@ _SEARCH = {
 
 class TestOutcomes:
     def test_job_that_raises_audits_a_failure_with_the_hash(self, env):
-        from code_indexer.server.mcp.handlers.xray import handle_xray_search
-        from code_indexer.xray.search_engine import XRaySearchEngine
+        from cidx_xray.server.mcp.xray import handle_xray_search
+        from cidx_xray.search_engine import XRaySearchEngine
 
         def _boom(self: Any, **_: Any) -> Any:
             raise RuntimeError("engine crashed")
@@ -392,7 +397,7 @@ class TestOutcomes:
         assert audit.details["evaluator_sha256s"] == [_sha(ALWAYS_MATCH_EVALUATOR)]
 
     def test_cancelled_job_records_neither_row_nor_audit(self, env):
-        from code_indexer.server.mcp.handlers.xray import handle_xray_search
+        from cidx_xray.server.mcp.xray import handle_xray_search
 
         env.tracker.start_error = "cancelled"
         _run_async(handle_xray_search(dict(_SEARCH), make_user("grace")))
@@ -481,7 +486,7 @@ class _OneSlotLimiter:
 
 class TestBatchExecutedOnly:
     def test_batch_row_lists_only_scans_whose_evaluator_ran(self, env):
-        from code_indexer.server.mcp.handlers.xray_batch import (
+        from cidx_xray.server.mcp.xray_batch import (
             handle_xray_search_batch,
         )
 
@@ -502,7 +507,7 @@ class TestBatchExecutedOnly:
 
 
 def _batch(env: DoorEnv, aliases: Any, scans: List[Dict[str, Any]]) -> None:
-    from code_indexer.server.mcp.handlers.xray_batch import handle_xray_search_batch
+    from cidx_xray.server.mcp.xray_batch import handle_xray_search_batch
 
     body = _mcp_body(
         handle_xray_search_batch(
@@ -515,7 +520,7 @@ def _batch(env: DoorEnv, aliases: Any, scans: List[Dict[str, Any]]) -> None:
 
 class TestBatchAuditOnlyWhatRan:
     def test_engine_construction_failure_names_no_evaluator(self, env):
-        from code_indexer.xray.search_engine import XRaySearchEngine
+        from cidx_xray.search_engine import XRaySearchEngine
 
         def _cannot_construct(self: Any, *args: Any, **kwargs: Any) -> None:
             raise RuntimeError("engine unavailable")
@@ -588,7 +593,7 @@ def _write_pattern(cidx_meta: Path, scope: str, source: str, extra: str = "") ->
 
 def _prepared(env: DoorEnv, alias: str, params: Any = None) -> str:
     """The evaluator the pattern service hands the engine for this alias."""
-    from code_indexer.server.services.xray_pattern_service import XrayPatternService
+    from cidx_xray.server.pattern_service import XrayPatternService
 
     code, _ = XrayPatternService(env.cidx_meta).resolve_and_prepare_pattern(
         repo_alias=alias, pattern_name=_PATTERN, pattern_params=params
@@ -629,7 +634,7 @@ class TestBatchResolvedSources:
 
 class TestAuditAttribution:
     def test_request_attribution_reaches_the_audit_row_across_the_worker_hop(self, env):
-        from code_indexer.server.mcp.handlers.xray import handle_xray_search
+        from cidx_xray.server.mcp.xray import handle_xray_search
         from code_indexer.server.middleware.audit_request_context import (
             AuditRequestContext,
             bind_audit_request_context,
@@ -669,8 +674,8 @@ def _assert_failure_names_no_evaluator(env: DoorEnv) -> None:
 
 class TestSingleDoorsRecordOnlyStartedRuns:
     def test_mcp_xray_search_engine_construction_failure(self, env):
-        from code_indexer.server.mcp.handlers.xray import handle_xray_search
-        from code_indexer.xray.search_engine import XRaySearchEngine
+        from cidx_xray.server.mcp.xray import handle_xray_search
+        from cidx_xray.search_engine import XRaySearchEngine
 
         with patch.object(XRaySearchEngine, "__init__", _cannot_construct):
             with pytest.raises(RuntimeError):
@@ -679,8 +684,8 @@ class TestSingleDoorsRecordOnlyStartedRuns:
         _assert_failure_names_no_evaluator(env)
 
     def test_mcp_xray_explore_engine_construction_failure(self, env):
-        from code_indexer.server.mcp.handlers.xray import handle_xray_explore
-        from code_indexer.xray.search_engine import XRaySearchEngine
+        from cidx_xray.server.mcp.xray import handle_xray_explore
+        from cidx_xray.search_engine import XRaySearchEngine
 
         with patch.object(XRaySearchEngine, "__init__", _cannot_construct):
             with pytest.raises(RuntimeError):
@@ -689,7 +694,7 @@ class TestSingleDoorsRecordOnlyStartedRuns:
         _assert_failure_names_no_evaluator(env)
 
     def test_rest_xray_search_engine_construction_failure(self, env):
-        from code_indexer.xray.search_engine import XRaySearchEngine
+        from cidx_xray.search_engine import XRaySearchEngine
 
         response = _rest_client(env, "dave").post(
             "/api/xray/search",

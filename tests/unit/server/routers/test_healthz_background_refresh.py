@@ -17,7 +17,7 @@ import time
 from datetime import datetime, timezone
 from pathlib import Path
 from types import ModuleType
-from typing import Callable, Dict, Iterator, List
+from typing import Callable, Dict, List
 from unittest.mock import patch
 
 import pytest
@@ -107,15 +107,6 @@ class _ScriptedHealthService:
         self.clock.now += self.advance
         self.completed += 1
         return _response(HealthStatus.HEALTHY)
-
-
-@pytest.fixture
-def inline_misc() -> Iterator[ModuleType]:
-    module = importlib.import_module(INLINE_MISC_MODULE_PATH)
-    module._reset_healthz_cache()
-    yield module
-    module.stop_healthz_refresher()
-    module._reset_healthz_cache()
 
 
 def _wait_until(predicate: Callable[[], bool], failure_message: str) -> None:
@@ -321,3 +312,83 @@ def test_real_lifespan_runs_the_refresher_while_serving_and_stops_it(
     assert seen.get("running") is True
     assert inline_misc._healthz_refresher_stop is None
     _wait_until(lambda: not _refresher_alive(inline_misc), "refresher did not stop")
+
+
+@pytest.mark.parametrize("fails_while_serving", [False, True])
+def test_real_lifespan_joins_inflight_healthz_off_loop(
+    inline_misc,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    fails_while_serving: bool,
+) -> None:
+    from tests.unit.server.startup.test_lifespan_queue_logging_teardown import (
+        _run_lifespan,
+    )
+
+    fake = _FailsAfterReleaseHealthService()
+    real_join = threading.Thread.join
+    joiners: List[int] = []
+    serving_thread: List[int] = []
+
+    def join(thread: threading.Thread, timeout: float | None = None) -> None:
+        if thread.name == inline_misc.HEALTHZ_REFRESHER_THREAD_NAME:
+            joiners.append(threading.get_ident())
+            fake.release.set()
+        real_join(thread, timeout)
+
+    async def serve(_app) -> None:
+        assert await asyncio.to_thread(fake.entered.wait, WAIT_BOUND_SECONDS)
+        serving_thread.append(threading.get_ident())
+        if fails_while_serving:
+            raise RuntimeError("failure while serving")
+
+    monkeypatch.setattr(threading.Thread, "join", join)
+    try:
+        with patch(HEALTH_SERVICE_PATCH_TARGET, fake):
+            raised, _, _ = _run_lifespan(tmp_path / "server", monkeypatch, {}, serve)
+        if fails_while_serving:
+            assert isinstance(raised, RuntimeError)
+        else:
+            assert raised is None
+        assert len(joiners) == 1
+        assert joiners[0] != serving_thread[0]
+        assert not _refresher_alive(inline_misc)
+    finally:
+        fake.release.set()
+
+
+def test_real_refresher_uses_lifespan_app_without_building_another_app(
+    inline_misc, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from tests.unit.server.startup.test_lifespan_queue_logging_teardown import (
+        _run_lifespan,
+    )
+
+    app_module = importlib.import_module("code_indexer.server.app")
+    release = threading.Event()
+    evaluated = threading.Event()
+    unexpected_builds: List[str] = []
+    evaluate = inline_misc._refresh_healthz_status
+
+    def gated_evaluate(stop: threading.Event) -> None:
+        if release.wait(WAIT_BOUND_SECONDS):
+            evaluate(stop)
+            evaluated.set()
+
+    def reject_build():
+        unexpected_builds.append(threading.current_thread().name)
+        raise AssertionError("health aggregation attempted to initialize another app")
+
+    async def serve(_app) -> None:
+        with monkeypatch.context() as patch:
+            patch.setattr(app_module, "_initialized", False)
+            patch.delitem(vars(app_module), "app", raising=False)
+            patch.delitem(vars(app_module), "background_job_manager", raising=False)
+            patch.setattr(app_module, "create_app", reject_build)
+            release.set()
+            assert await asyncio.to_thread(evaluated.wait, WAIT_BOUND_SECONDS)
+            assert not unexpected_builds
+
+    monkeypatch.setattr(inline_misc, "_refresh_healthz_status", gated_evaluate)
+    raised, _, _ = _run_lifespan(tmp_path / "server", monkeypatch, {}, serve)
+    assert raised is None, repr(raised)

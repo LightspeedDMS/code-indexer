@@ -34,8 +34,7 @@ is never inspected.
 
 Fail-closed contract
 ---------------------
-``resolve_chunk_layout`` NEVER raises and NEVER guesses. Any of the
-following resolve to ``ChunkLayout.SHARDED_JSON``:
+By default, any of the following resolve to ``ChunkLayout.SHARDED_JSON``:
 
 - ``collection_meta.json`` missing, empty, not valid JSON, or not
   decodable as UTF-8 text.
@@ -79,6 +78,7 @@ from code_indexer.utils.file_locking import nfs_safe_fsync
 #: Current discriminator schema version. Bump only on a genuine breaking
 #: change to the ``chunks_db`` sub-object shape.
 CHUNK_LAYOUT_DISCRIMINATOR_VERSION = 1
+MULTIMODAL_CONTAINER_DIRNAME = "multimodal_index"
 
 _COLLECTION_META_FILENAME = "collection_meta.json"
 _DISCRIMINATOR_KEY = "chunks_db"
@@ -97,21 +97,42 @@ class ChunkLayout(Enum):
     CHUNKS_DB = "chunks_db"
 
 
+def descend_multimodal_container(directory: Path) -> Optional[list[Path]]:
+    """Return the legacy container's child entries, or None for a collection."""
+    if directory.name != MULTIMODAL_CONTAINER_DIRNAME:
+        return None
+
+    for marker in (_COLLECTION_META_FILENAME, "chunks.db"):
+        try:
+            (directory / marker).stat(follow_symlinks=False)
+        except FileNotFoundError:
+            continue
+        return None
+
+    children = sorted(directory.iterdir())
+    if any(child.match("vector_*.json") for child in children):
+        return None
+    return children
+
+
 def resolve_chunk_layout(
     collection_dir: Union[str, Path],
     *,
     cached_meta: Any = _NOT_PROVIDED,
+    require_readable: bool = False,
 ) -> ChunkLayout:
     """Return the :class:`ChunkLayout` for ``collection_dir``.
 
     Fails CLOSED to ``ChunkLayout.SHARDED_JSON`` on any absent, malformed, or
-    invalid discriminator -- this function never raises and never guesses.
+    invalid discriminator by default.
     This is the ONLY function in the codebase authorized to make this
     decision; callers must never independently probe for ``chunks.db``'s
     existence or hand-check the ``chunks_db`` field.
 
     Args:
         collection_dir: Collection directory to resolve.
+        require_readable: Raise if metadata cannot identify a layout. A valid
+            object without a discriminator identifies the legacy layout.
         cached_meta: Story #1492 AC1 -- optional PRE-PARSED
             ``collection_meta.json`` content (e.g. from
             ``storage.shared.collection_meta_cache.CollectionMetaCache``).
@@ -127,31 +148,36 @@ def resolve_chunk_layout(
         try:
             content = meta_path.read_text()
         except (OSError, UnicodeDecodeError):
-            return ChunkLayout.SHARDED_JSON
-
-        if not content.strip():
+            if require_readable:
+                raise
             return ChunkLayout.SHARDED_JSON
 
         try:
             meta: Optional[Dict[str, Any]] = json.loads(content)
         except json.JSONDecodeError:
+            if require_readable:
+                raise
             return ChunkLayout.SHARDED_JSON
     else:
         meta = cached_meta
 
     if not isinstance(meta, dict):
+        if require_readable:
+            raise ValueError("collection metadata must be an object")
+        return ChunkLayout.SHARDED_JSON
+
+    if _DISCRIMINATOR_KEY not in meta:
         return ChunkLayout.SHARDED_JSON
 
     discriminator = meta.get(_DISCRIMINATOR_KEY)
-    if not isinstance(discriminator, dict):
-        return ChunkLayout.SHARDED_JSON
-
-    version = discriminator.get("version")
+    version = discriminator.get("version") if isinstance(discriminator, dict) else None
     # bool is a subclass of int in Python -- explicitly exclude it so a
     # stray `"version": true` is never mistaken for a valid integer.
     if isinstance(version, int) and not isinstance(version, bool) and version >= 1:
         return ChunkLayout.CHUNKS_DB
 
+    if require_readable:
+        raise ValueError("invalid chunks_db layout discriminator")
     return ChunkLayout.SHARDED_JSON
 
 

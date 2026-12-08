@@ -94,6 +94,16 @@ def discard_pending(golden_repos_dir: Union[str, Path], alias: str) -> None:
     _record(golden_repos_dir, alias).unlink(missing_ok=True)
 
 
+def read_pending_record(
+    golden_repos_dir: Union[str, Path], alias: str
+) -> Optional[bytes]:
+    """Read the exact queue record for comparison after publishing."""
+    try:
+        return _record(golden_repos_dir, alias).read_bytes()
+    except FileNotFoundError:
+        return None
+
+
 def _record_of(claim: Path) -> Path:
     return claim.with_name(claim.name.split(_CLAIM)[0])
 
@@ -120,15 +130,40 @@ def _put_back(claim: Path) -> None:
     claim.unlink(missing_ok=True)
 
 
+def discard_pending_if_unchanged(
+    golden_repos_dir: Union[str, Path], alias: str, expected: bytes
+) -> None:
+    """Claim and compare before deleting so a concurrent replacement survives."""
+    claim = _claim(_record(golden_repos_dir, alias))
+    if claim is None:
+        return
+    matched = False
+    try:
+        matched = claim.read_bytes() == expected
+    finally:
+        if matched:
+            claim.unlink(missing_ok=True)
+        else:
+            _put_back(claim)
+
+
 def _apply(catalog: Path, claim: Path) -> None:
+    from code_indexer.global_repos.meta_description_hook import (
+        delete_delegated_description,
+        write_delegated_description,
+    )
+
     record = json.loads(claim.read_text("utf-8"))
     target = catalog / f"{_record_of(claim).name[: -len(_RECORD)]}.md"
     if record["op"] == OP_ADD:
-        if not write_catalog_file(
+        durable = write_delegated_description(
+            target, record["content"]
+        ) or write_catalog_file(
             catalog, target, record["content"], mode=SHARED_CATALOG_FILE_MODE
-        ):
+        )
+        if not durable:
             logger.warning(f"Parked change for {target.name} applied, not yet durable")
-    else:
+    elif not delete_delegated_description(target):
         target.unlink(missing_ok=True)
     logger.info(f"Applied parked catalog change for {target.name}")
 

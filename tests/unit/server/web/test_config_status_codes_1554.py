@@ -129,6 +129,44 @@ def config_csrf(client, admin_session):
     return _scrape_csrf_token(resp.text)
 
 
+@pytest.mark.parametrize("matches", [True, False])
+def test_signed_csrf_validation_logs_no_token_material(
+    matches: bool, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    import logging
+
+    from fastapi import Request, Response
+    from itsdangerous import URLSafeTimedSerializer
+
+    from code_indexer.server.web.pages import _shared
+
+    monkeypatch.setattr(
+        _shared, "_get_csrf_serializer", lambda: URLSafeTimedSerializer("fixture-key")
+    )
+    stored = "synthetic-stored-token-with-suffix"
+    submitted = stored if matches else "synthetic-mismatched-token-with-suffix"
+    response = Response()
+    _shared.set_csrf_cookie(response, stored)
+    cookie = response.headers["set-cookie"].split(";", 1)[0].encode()
+    request = Request({"type": "http", "headers": [(b"cookie", cookie)]})
+
+    with caplog.at_level(logging.DEBUG, logger=_shared.logger.name):
+        assert _shared.validate_login_csrf_token(request, submitted) is matches
+
+    messages = [
+        record.getMessage()
+        for record in caplog.records
+        if record.name == _shared.logger.name
+    ]
+    assert messages
+    assert not any(
+        token[start : start + 8] in message
+        for token in (stored, submitted)
+        for start in range(len(token) - 7)
+        for message in messages
+    )
+
+
 @pytest.mark.slow
 @pytest.mark.timeout(_TEST_TIMEOUT)
 class TestCSRFRejectionStatusCode:

@@ -240,7 +240,10 @@ def _seed_rows(store) -> Dict[str, int]:
 
 @pytest.fixture(scope="module")
 def page_env(tmp_path_factory) -> Iterator[dict]:
+    from tests.unit.server._startup_sweeps import disable_startup_fts_sweep
+
     data_dir = tmp_path_factory.mktemp("audit_page_server")
+    disable_startup_fts_sweep(data_dir)
     with patch.dict("os.environ", {"CIDX_SERVER_DATA_DIR": str(data_dir)}):
         from code_indexer.server.app import create_app
         from code_indexer.server.services.config_service import reset_config_service

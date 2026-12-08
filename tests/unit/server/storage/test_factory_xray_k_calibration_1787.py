@@ -1,113 +1,112 @@
-"""Tests for the xray_k_calibration BackendRegistry field (Story #1787 S2
-amendment AC16, dual-review defect H4/H6 remediation).
-
-SqliteKCalibrationBackend / XrayGraphKCalibrationPostgresBackend both
-already existed with full unit/live-PG coverage, but neither was ever
-wired into BackendRegistry -- StorageFactory.create_backends() never
-constructed either one, so a running server (SQLite or PostgreSQL) had
-no way to obtain a shared K-calibration store at all. This is the exact
-Bug #1665 registered-but-unwired shape: a backend that is fully correct
-in isolation with zero callers.
-
-This wires a dedicated `xray_k_calibration.db` SQLite file (mirroring
-`query_embedding_cache.db`'s own dedicated-file precedent, per
-k_calibration_store.py's own docstring: "a dedicated DB file... so
-calibration writes never contend with main server state") in SQLite
-mode, and the shared general ConnectionPool in PostgreSQL mode
-(mirroring embedding_call_stats's own established pattern).
-"""
+"""X-Ray's calibration provider uses the database selected by the server."""
 
 from __future__ import annotations
 
+import sqlite3
+from contextlib import closing
 from pathlib import Path
-from unittest.mock import MagicMock, patch
 
 import pytest
+from fastapi import FastAPI
+
+from cidx_xray.server.graph_governor.k_calibration_postgres import (
+    XrayGraphKCalibrationPostgresBackend,
+)
+from cidx_xray.server.graph_governor.k_calibration_store import (
+    KCalibrationSample,
+    SqliteKCalibrationBackend,
+    get_xray_k_provider,
+)
+from code_indexer.server.features.capabilities import (
+    CoreStorageCapability,
+    build_core_capabilities,
+)
+from code_indexer.server.features.migrations import run_feature_migrations
+from code_indexer.server.features.registry import FeatureRegistry
+from code_indexer.server.storage.factory import StorageFactory
+from code_indexer.server.storage.postgres.connection_pool import ConnectionPool
+from tests.utils.in_tree_features import loaded_in_tree_features
+from tests.utils.live_pg import live_pg_dsn, private_schema
 
 
-class TestBackendRegistryHasXrayKCalibrationField:
-    def test_field_exists_and_defaults_to_none(self) -> None:
-        import dataclasses
+@pytest.mark.parametrize("mode", ["sqlite", "postgres"])
+def test_xray_lifecycle_calibrates_in_shared_storage(tmp_path: Path, mode: str) -> None:
+    if mode == "postgres":
+        live_dsn = live_pg_dsn()
+        from psycopg.conninfo import make_conninfo
 
-        from code_indexer.server.storage.factory import BackendRegistry
-
-        fields_by_name = {f.name: f for f in dataclasses.fields(BackendRegistry)}
-        assert "xray_k_calibration" in fields_by_name
-        assert fields_by_name["xray_k_calibration"].default is None
-
-
-class TestSqliteModeConstructsRealBackend:
-    def test_sqlite_mode_wires_a_real_functional_backend(self, tmp_path: Path) -> None:
-        from code_indexer.server.storage.factory import StorageFactory
-        from code_indexer.server.services.xray_graph_governor.k_calibration_store import (
-            KCalibrationSample,
-            SqliteKCalibrationBackend,
+        from code_indexer.server.storage.postgres.migrations.runner import (
+            MigrationRunner,
         )
 
-        registry = StorageFactory.create_backends(config={}, data_dir=str(tmp_path))
+        # ^ external private_schema loses empty authority in socket URIs => use keyword conninfo
+        dsn = make_conninfo(live_dsn, application_name="xray_calibration_test")
+        with private_schema(dsn, "xray_k_", "") as scoped_dsn:
+            with MigrationRunner(scoped_dsn) as runner:
+                runner.run()
+            _check_calibration(tmp_path, mode, scoped_dsn)
+    else:
+        _check_calibration(tmp_path, mode, "")
 
-        assert isinstance(registry.xray_k_calibration, SqliteKCalibrationBackend)
 
-        # Anti-Mock: prove it's a REAL, functional backend -- round-trip a
-        # sample through the actual SQLite table, not just an isinstance
-        # check.
-        registry.xray_k_calibration.record_sample(
-            KCalibrationSample(
-                language="java",
-                source_bytes=1000,
-                decls=1,
-                call_sites=1,
-                candidate_edges=1,
-                actual_peak_rss=19000,
-            )
+def _check_calibration(data_dir: Path, mode: str, dsn: str) -> None:
+    db_path = data_dir / "cidx_server.db"
+    backends = StorageFactory.create_backends(
+        {"storage_mode": mode, "postgres_dsn": dsn}, data_dir=str(data_dir)
+    )
+    try:
+        (xray,) = [
+            feature
+            for feature in loaded_in_tree_features()
+            if feature.manifest.name == "xray"
+        ]
+        run_feature_migrations(
+            [xray], storage_mode=mode, postgres_dsn=dsn, sqlite_path=str(db_path)
         )
-        assert registry.xray_k_calibration.get_k("java") == 19.0
-
-    def test_sqlite_mode_uses_a_dedicated_db_file_not_the_shared_one(
-        self, tmp_path: Path
-    ) -> None:
-        """Must use its OWN dedicated db file (matching
-        SqliteKCalibrationBackend's own docstring contract) -- never the
-        shared cidx_server.db other backends in this registry target,
-        so calibration writes never contend with main server state."""
-        from code_indexer.server.storage.factory import StorageFactory
-
-        registry = StorageFactory.create_backends(config={}, data_dir=str(tmp_path))
-
-        assert registry.xray_k_calibration._db_path == str(
-            tmp_path / "xray_k_calibration.db"
+        app = FastAPI()
+        capabilities = build_core_capabilities(
+            app,
+            {
+                "backend_registry": backends,
+                "storage_mode": mode,
+                "db_path_str": str(db_path),
+            },
         )
-
-
-class TestPostgresModeConstructsRealBackendType:
-    def test_postgres_mode_wires_backend_bound_to_the_general_pool(self) -> None:
-        """Mocks ONLY the network boundary (ConnectionPool) -- the wiring
-        logic under test (which pool gets passed to which backend
-        constructor) runs for real."""
-        fake_pool = MagicMock()
-
-        with patch(
-            "code_indexer.server.storage.postgres.connection_pool.ConnectionPool",
-            return_value=fake_pool,
-        ):
-            from code_indexer.server.storage.factory import StorageFactory
-            from code_indexer.server.storage.postgres.xray_graph_k_calibration_backend import (
-                XrayGraphKCalibrationPostgresBackend,
-            )
-
-            registry = StorageFactory._create_postgres_backends(
-                {"postgres_dsn": "postgresql://x"}
-            )
-
-        assert isinstance(
-            registry.xray_k_calibration, XrayGraphKCalibrationPostgresBackend
+        features = FeatureRegistry(
+            [xray], installed=["xray"], capabilities=capabilities, core_version="test"
         )
-        # Must be bound to the SAME general pool other backends share, not
-        # a second isolated pool.
-        assert registry.xray_k_calibration._pool is registry.connection_pool
+        app.state.feature_registry = features
+        features.start()
+        try:
+            _assert_calibrated(data_dir, backends.connection_pool)
+        finally:
+            features.stop()
+    finally:
+        for pool in (backends.connection_pool, backends.critical_connection_pool):
+            if pool is not None:
+                pool.close()
 
 
-if __name__ == "__main__":
-    import sys
+def _assert_calibrated(data_dir: Path, pool: object) -> None:
+    provider = get_xray_k_provider()
+    assert provider is not None
+    store = provider._store
+    if pool is None:
+        assert isinstance(store, SqliteKCalibrationBackend)
+    else:
+        assert isinstance(pool, ConnectionPool)
+        assert isinstance(store, XrayGraphKCalibrationPostgresBackend)
+        assert isinstance(store._pool, CoreStorageCapability)
+        assert store._pool._pool is pool
 
-    sys.exit(pytest.main([__file__, "-v"]))
+    store.record_sample(KCalibrationSample("java", 1000, 1, 1, 1, 19000))
+    assert provider.get_k("java", conservative_default=100) == 19.0
+
+    query = "SELECT actual_peak_rss FROM xray_graph_k_calibration_samples"
+    if pool is None:
+        with closing(sqlite3.connect(data_dir / "cidx_server.db")) as conn:
+            assert conn.execute(query).fetchone() == (19000,)
+        assert not (data_dir / "xray_k_calibration.db").exists()
+    else:
+        with pool.connection() as conn:
+            assert conn.execute(query).fetchone() == (19000,)

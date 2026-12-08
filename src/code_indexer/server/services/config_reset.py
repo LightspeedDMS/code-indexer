@@ -70,6 +70,7 @@ PRESERVED_SECURITY_FIELDS: Tuple[Tuple[Optional[str], str], ...] = (
     ("password_security", WHOLE_SECTION),
     ("password_expiry_config", WHOLE_SECTION),
     ("oidc_provider_config", WHOLE_SECTION),
+    ("trusted_gateway_config", WHOLE_SECTION),
     ("siem_delivery_config", WHOLE_SECTION),
     ("claude_integration_config", "ra_curl_allowed_cidrs"),
     # How the stored credentials are used (api key vs subscription).

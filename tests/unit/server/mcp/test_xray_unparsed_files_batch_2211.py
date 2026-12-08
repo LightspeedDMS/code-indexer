@@ -28,8 +28,8 @@ def _run_batch(
     from tests.unit.xray.conftest import require_xray_cli_binary
 
     require_xray_cli_binary()
-    from code_indexer.server.mcp.handlers.xray_batch import handle_xray_search_batch
-    from code_indexer.xray.rust_backend import RustNativeBackend
+    from cidx_xray.server.mcp.xray_batch import handle_xray_search_batch
+    from cidx_xray.rust_backend import RustNativeBackend
     from tests.unit.server.services.search_event_recording_harness import make_user
 
     repo = tmp_path / "repo"

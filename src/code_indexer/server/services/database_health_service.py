@@ -1,9 +1,10 @@
 """
-Database Health Service for monitoring all 8 central databases.
+Database Health Service for monitoring the central databases.
 
 Story #712: Dashboard Refinements - Database Health Honeycomb
 Story #3: Removed search_config.db and file_content_limits.db (migrated to config.json)
-         Added scip_audit.db for SCIP indexing audit tracking
+         Added scip_audit.db for SCIP indexing audit tracking (removed again:
+         the cidx-scip feature keeps the table in the server database)
 Story #505: Storage-mode-aware health - skip migrated DBs in postgres mode,
             add PostgreSQL health entry instead.
 
@@ -20,11 +21,13 @@ import os
 import sqlite3
 import threading
 import time
+from contextlib import contextmanager
+from contextvars import ContextVar
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from enum import Enum
 from pathlib import Path
-from typing import Dict, List, Optional, Tuple
+from typing import Callable, Dict, Iterator, List, Optional, Tuple
 
 from code_indexer.server.storage.database_manager import DatabaseConnectionManager
 
@@ -32,6 +35,56 @@ from code_indexer.server.storage.database_manager import DatabaseConnectionManag
 CACHE_TTL_SECONDS = 60
 
 logger = logging.getLogger(__name__)
+
+
+@dataclass(frozen=True)
+class _HealthWriteGuard:
+    stop: threading.Event
+    busy_timeout_seconds: float
+
+
+_health_write_guard: ContextVar[Optional[_HealthWriteGuard]] = ContextVar(
+    "health_write_guard", default=None
+)
+
+
+@contextmanager
+def guarding_health_writes(
+    stop: threading.Event, busy_timeout_seconds: float
+) -> Iterator[None]:
+    token = _health_write_guard.set(_HealthWriteGuard(stop, busy_timeout_seconds))
+    try:
+        yield
+    finally:
+        _health_write_guard.reset(token)
+
+
+def health_writes_stopped() -> bool:
+    guard = _health_write_guard.get()
+    return guard is not None and guard.stop.is_set()
+
+
+def _run_health_write(
+    db_path: str, operation: Callable[[sqlite3.Connection], None]
+) -> bool:
+    manager = DatabaseConnectionManager.get_instance(db_path)
+    guard = _health_write_guard.get()
+    if guard is None:
+        manager.execute_atomic(operation)
+        return True
+    with manager.guarded_connection() as conn:
+        # ^ order recheck stop after the manager lock; the lock wait can outlast the lifespan join
+        if guard.stop.is_set():
+            return False
+        previous_ms = int(conn.execute("PRAGMA busy_timeout").fetchone()[0])
+        # ^ invariant only this thread's connection changes; other callers keep the manager's busy timeout
+        conn.execute(f"PRAGMA busy_timeout = {int(guard.busy_timeout_seconds * 1000)}")
+        try:
+            manager.execute_atomic(operation)
+        finally:
+            conn.execute(f"PRAGMA busy_timeout = {previous_ms}")
+    return True
+
 
 # Story #505: Databases migrated to PostgreSQL in cluster mode.
 # These SQLite files are no longer used when storage_mode == "postgres".
@@ -43,7 +96,6 @@ POSTGRES_MIGRATED_DATABASES = frozenset(
         "payload_cache.db",
         "groups.db",
         "oauth.db",
-        "scip_audit.db",
         "refresh_tokens.db",
         "query_embedding_cache.db",
     }
@@ -183,14 +235,14 @@ class DatabaseHealthResult:
 
 # Database file to display name mapping (central server databases only)
 # Story #3: Removed search_config.db and file_content_limits.db (migrated to config.json)
-# Added scip_audit.db for SCIP indexing audit tracking
+# scip_audit.db left with the cidx-scip feature (its table is in the server
+# database since modular phase 4d)
 DATABASE_DISPLAY_NAMES: Dict[str, str] = {
     "cidx_server.db": "Main Server",
     "oauth.db": "OAuth",
     "refresh_tokens.db": "Refresh Tokens",
     "logs.db": "Logs",
     "groups.db": "Groups",
-    "scip_audit.db": "SCIP Audit",
     "payload_cache.db": "Payload Cache",
     "api_metrics.db": "API Metrics",
     "query_embedding_cache.db": "Embedding Cache",
@@ -532,9 +584,16 @@ class DatabaseHealthService:
                     (now,),
                 )
 
-            DatabaseConnectionManager.get_instance(db_path).execute_atomic(_do_write)
+            if health_writes_stopped() or not _run_health_write(db_path, _do_write):
+                return CheckResult(
+                    passed=False, error_message="Write skipped: shutdown in progress"
+                )
             return CheckResult(passed=True)
         except Exception as e:
+            if _health_write_guard.get() is not None:
+                logger.info(
+                    "Bounded health write to %s gave up: %s", Path(db_path).name, e
+                )
             return CheckResult(passed=False, error_message=f"Write failed: {e}")
 
     @staticmethod
@@ -571,6 +630,10 @@ class DatabaseHealthService:
         thread-local connection. This isolated connection is opened, used,
         and closed entirely within this method.
         """
+        if health_writes_stopped():
+            return CheckResult(
+                passed=False, error_message="Lock check skipped: shutdown in progress"
+            )
         conn = None
         try:
             conn = sqlite3.connect(db_path, timeout=1.0)

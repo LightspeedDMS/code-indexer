@@ -33,7 +33,8 @@
 # Two phases, mirroring the fast-automation.sh / server-fast-automation.sh split, run AT
 # THE SAME TIME, each as N parallel chunks split by file from the previous run's
 # --durations=0 logs (scripts/unit_lane_chunks.py, shared with the two fast lanes):
-#   Phase 1 (non-server): tests/unit/ minus tests/unit/infrastructure/ and, UNCONDITIONALLY,
+#   Phase 1 (non-server): the X-Ray backup guard and tests/unit/ minus
+#                          tests/unit/infrastructure/ and, UNCONDITIONALLY,
 #                          tests/unit/server/ -- regardless of --paths, closing every
 #                          ancestor/traversal bypass (e.g. --paths tests/unit, --paths tests/,
 #                          --paths .) in one place. NOT fast's scripts/unit_lane_ignores.txt:
@@ -116,7 +117,10 @@ fi
 # ---------------------------------------------------------------------------
 ONLY_PHASE=""
 SLOW_PYTEST_TIMEOUT="${SLOW_PYTEST_TIMEOUT:-120}"
-PHASE1_PATHS="tests/unit/"
+PHASE1_PATHS=(
+    tests/unit/
+    packages/features/cidx-xray/tests/test_xray_backup_publish_lock.py
+)
 CHUNKS=4
 DRY_RUN=0
 
@@ -159,9 +163,9 @@ while [[ $# -gt 0 ]]; do
                 echo "ERROR: --paths requires a single path value" >&2
                 exit 1
             fi
-            PHASE1_PATHS="$2"
-            if [[ ! -e "$PHASE1_PATHS" ]]; then
-                echo "ERROR: --paths target does not exist: $PHASE1_PATHS" >&2
+            PHASE1_PATHS=("$2")
+            if [[ ! -e "${PHASE1_PATHS[0]}" ]]; then
+                echo "ERROR: --paths target does not exist: ${PHASE1_PATHS[0]}" >&2
                 exit 1
             fi
             # Reject a target that IS (or is nested under) tests/unit/server/. This is
@@ -173,7 +177,7 @@ while [[ $# -gt 0 ]]; do
             # (pytest tests/unit/server/ --ignore=tests/unit/server/ still collected
             # every server test). realpath closes relative traversal (tests/unit/x/../
             # server) and absolute-path variants of the same bypass.
-            RESOLVED_PHASE1_PATH="$(realpath "$PHASE1_PATHS")"
+            RESOLVED_PHASE1_PATH="$(realpath "${PHASE1_PATHS[0]}")"
             RESOLVED_SERVER_TREE="$(realpath "tests/unit/server")"
             case "$RESOLVED_PHASE1_PATH" in
                 "$RESOLVED_SERVER_TREE"|"$RESOLVED_SERVER_TREE"/*)
@@ -227,7 +231,7 @@ _phase_plan_args() {
         # ^ invariant tests/unit/server/ ignored whatever --paths says; never needs the server env
         # ^ why own ignores, not scripts/unit_lane_ignores.txt; slow tests in fast-ignored files must run
         PHASE_PLAN_ARGS+=(
-            --paths "$PHASE1_PATHS"
+            --paths "${PHASE1_PATHS[@]}"
             --ignore tests/unit/server/
             --ignore tests/unit/infrastructure/
             --history-glob 'slow-automation-phase1-*.log'

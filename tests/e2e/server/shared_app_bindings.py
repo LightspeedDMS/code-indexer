@@ -42,7 +42,6 @@ _GUARDED_APP_MODULE_ATTRS = (
     "activated_repo_manager",
     "repository_listing_manager",
     "semantic_query_manager",
-    "workspace_cleanup_service",
     "_server_hnsw_cache",
     "_server_fts_cache",
 )
@@ -91,7 +90,10 @@ def _audit_bindings() -> Dict[str, _Binding]:
     }
 
 
-def _lifespan_service_bindings(state: Any) -> Dict[str, _Binding]:
+def _lifespan_service_bindings() -> Dict[str, _Binding]:
+    from cidx_xray.server import runtime
+    from cidx_xray.server.graph_governor import cache_proxy, k_calibration_store
+
     from code_indexer.global_repos import meta_description_hook as mdh
     from code_indexer.server.services import (
         coalescer_registry,
@@ -108,18 +110,17 @@ def _lifespan_service_bindings(state: Any) -> Dict[str, _Binding]:
         else:
             tmbr.set_temporal_metadata_backend_factory(factory)
 
-    def state_attr(name: str) -> _Binding:
-        return (
-            lambda: getattr(state, name, None),
-            lambda value: setattr(state, name, value),
-        )
-
     return {
-        # lifespan.py:852 set_xray_executor mirrors onto the singleton app
-        # (the shared app) / :5339 _xray_executor.shutdown()
-        "xray_executor": state_attr("xray_executor"),
-        # lifespan.py:886 set_xray_cell_limiter (same mirror)
-        "xray_cell_limiter": state_attr("xray_cell_limiter"),
+        "xray_executor": (runtime.EXECUTOR.get, runtime.EXECUTOR.install),
+        "xray_cell_limiter": (runtime.CELL_LIMITER.get, runtime.CELL_LIMITER.install),
+        "xray_graph_cache": (
+            cache_proxy.get_xray_graph_cache,
+            cache_proxy.set_xray_graph_cache,
+        ),
+        "xray_k_provider": (
+            k_calibration_store.get_xray_k_provider,
+            k_calibration_store.set_xray_k_provider,
+        ),
         # lifespan.py:1057 set_... / :5284 writer.stop(), :5285 clear_...
         "search_embed_event_writer": (
             search_embed_event_emit.get_search_embed_event_writer,
@@ -209,7 +210,59 @@ def _bind_file_crud_write_mode_dirs(value: Tuple[Any, Dict[str, Path]]) -> None:
     file_crud_service.set_golden_repos_dir(golden_repos_dir)
 
 
+def _slot_binding(slot: Any) -> _Binding:
+    def write(value: Any) -> None:
+        if value is None:
+            slot.uninstall()
+        else:
+            slot.install(value)
+
+    return (slot.get, write)
+
+
+# The feature slots each started feature fills and its on_shutdown empties.
+_FEATURE_SLOT_BINDINGS = (
+    "wiki_context",
+    "depmap_context",
+    "depmap_service",
+    "depmap_description_fact_check",
+    "memory_context",
+    "memory_store",
+    "scip_context",
+    "scip_audit_repository",
+)
+
+
+def _feature_slot_bindings() -> Dict[str, _Binding]:
+    from cidx_depmap.server import runtime as depmap
+    from cidx_memory.server import runtime as memory
+    from cidx_scip.server import runtime as scip
+    from cidx_wiki.server import runtime as wiki
+
+    from code_indexer.kernel import capabilities
+
+    slots = dict(
+        zip(
+            _FEATURE_SLOT_BINDINGS,
+            (
+                wiki.CONTEXT,
+                depmap.CONTEXT,
+                depmap.SERVICE,
+                capabilities.DESCRIPTION_FACT_CHECK_HOST,
+                memory.CONTEXT,
+                memory.STORE,
+                scip.CONTEXT,
+                scip.AUDIT_REPOSITORY,
+            ),
+        )
+    )
+    return {name: _slot_binding(slot) for name, slot in slots.items()}
+
+
 def _create_app_bindings() -> Dict[str, _Binding]:
+    from cidx_scip.server.runtime import WORKSPACE_CLEANUP
+
+    from code_indexer.global_repos import control_plane_metadata
     from code_indexer.server import app as app_module
     from code_indexer.server.web import auth as web_auth
     from code_indexer.server.auth.elevated_session_manager import (
@@ -220,25 +273,17 @@ def _create_app_bindings() -> Dict[str, _Binding]:
     from code_indexer.server.services.mcp_self_registration_service import (
         MCPSelfRegistrationService,
     )
-    from code_indexer.server.services.xray_graph_governor import (
-        cache_proxy,
-        k_calibration_store,
-    )
 
     bindings: Dict[str, _Binding] = {
+        "scip_workspace_cleanup": (WORKSPACE_CLEANUP.get, WORKSPACE_CLEANUP.install),
+        "control_plane_metadata": (
+            control_plane_metadata.installed_control_plane_metadata,
+            control_plane_metadata.install_control_plane_metadata,
+        ),
         # service_init.py:335 set_instance / lifespan.py:5627 shutdown()
         "latency_tracker": (
             dependency_latency_tracker.get_instance,
             dependency_latency_tracker.set_instance,
-        ),
-        # service_init.py:195, :426, :687, :721 (rebound by every create_app)
-        "xray_graph_cache": (
-            cache_proxy.get_xray_graph_cache,
-            cache_proxy.set_xray_graph_cache,
-        ),
-        "xray_k_provider": (
-            k_calibration_store.get_xray_k_provider,
-            k_calibration_store.set_xray_k_provider,
         ),
         "category_service": _module_attr(
             repo_categories, "_category_service", repo_categories.set_category_service
@@ -284,7 +329,7 @@ def _create_app_bindings() -> Dict[str, _Binding]:
     return bindings
 
 
-def _app_wiring_bindings(shared_app: FastAPI) -> Dict[str, _Binding]:
+def _app_wiring_bindings() -> Dict[str, _Binding]:
     """(read, write) for every process-wide binding the shared app installs.
 
     Comments name where src sets / clears each one.  Not listed, on purpose:
@@ -297,7 +342,8 @@ def _app_wiring_bindings(shared_app: FastAPI) -> Dict[str, _Binding]:
     """
     return {
         **_audit_bindings(),
-        **_lifespan_service_bindings(shared_app.state),
+        **_lifespan_service_bindings(),
+        **_feature_slot_bindings(),
         **_create_app_bindings(),
     }
 
@@ -325,12 +371,6 @@ _STATE_OWNED_BINDINGS = {
     },
 }
 
-# Invariant is PRESENCE (and, where noted, liveness) only: the shared app
-# holds no independent reference to compare identity against.  The X-Ray
-# executor/limiter are app.state itself (the binding IS the owner; the
-# executor is also checked not shut down); the graph cache and K provider
-# are held only by their module singletons; TOTP, the coalescer registry and
-# the query-embedding cache are held only by the lifespan's locals.
 _PRESENCE_ONLY_BINDINGS = (
     "xray_executor",
     "xray_cell_limiter",
@@ -339,6 +379,7 @@ _PRESENCE_ONLY_BINDINGS = (
     "totp_service",
     "coalescer_registry",
     "query_embedding_cache",
+    *_FEATURE_SLOT_BINDINGS,
 )
 
 
@@ -359,6 +400,14 @@ def _assert_bindings_are_shared_apps_own(
     pairs.update(
         {
             "singleton app": (vars(app_module).get("app"), shared_app),
+            "scip_workspace_cleanup": (
+                getattr(values["scip_workspace_cleanup"], "job_manager", None),
+                getattr(state, "background_job_manager", None),
+            ),
+            "control_plane_metadata": (
+                getattr(values["control_plane_metadata"], "backend", None),
+                getattr(state.backend_registry, "control_plane_metadata", None),
+            ),
             "audit_capture_sink": (values["audit_capture_sink"][0], audit_service),
             "password_audit_logger": (values["password_audit_logger"], audit_service),
             "meta_hook_tracking_backend": (
@@ -416,6 +465,10 @@ def _assert_write_mode_dirs_are_shared_apps(
     """Write mode checks markers and writes the catalog in the shared app's
     own golden repos dir -- the dir enter_write_mode writes markers under."""
     own = Path(getattr(shared_app.state, "golden_repos_dir"))
+    metadata = values["control_plane_metadata"]
+    assert metadata is not None and metadata.golden_repos_dir == own, (
+        f"control-plane metadata does not serve the shared app's {own}"
+    )
     marker_dir, exceptions = values[_WRITE_MODE_BINDING]
     assert marker_dir is not None and Path(marker_dir) == own, (
         f"{_WRITE_MODE_BINDING}: marker dir {marker_dir!r} is not the shared "

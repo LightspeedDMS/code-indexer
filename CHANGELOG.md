@@ -5,6 +5,13 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased]
+
+### Upgrade notes
+
+- Server: an unknown `clone_backend` value in `config.json` (for example a misspelling) now refuses server startup with an error naming the valid values; it used to fall back silently to `local`. `delegated` also requires `content_service.endpoint`.
+- Indexing: the dual routing of image-bearing chunks to both the text index and the multimodal index, introduced during this development cycle, is withdrawn. With a multimodal client configured, an image-bearing chunk is embedded once, into the multimodal index only, as in 12.103.0, and a file whose only image cannot be embedded fails with nothing stored.
+
 ## [12.106.0] - 2026-12-06
 
 ### Upgrade notes

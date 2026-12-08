@@ -12,7 +12,7 @@ import logging
 from opentelemetry.instrumentation.logging.handler import LoggingHandler
 from opentelemetry.sdk._logs import LoggerProvider
 from opentelemetry.sdk._logs.export import (
-    InMemoryLogExporter,
+    InMemoryLogRecordExporter,
     SimpleLogRecordProcessor,
 )
 
@@ -22,7 +22,7 @@ SECRET = "ExampleLogSecret123"
 
 
 def test_bridge_exports_secret_masked_in_body_and_attributes() -> None:
-    exporter = InMemoryLogExporter()
+    exporter = InMemoryLogRecordExporter()
     provider = LoggerProvider()
     provider.add_log_record_processor(SimpleLogRecordProcessor(exporter))
     handler = ContextAwareLogBridgeHandler(
@@ -59,7 +59,7 @@ def test_bridge_exports_secret_masked_in_body_and_attributes() -> None:
 
 
 def test_bridge_exports_no_secret_from_a_logged_exception() -> None:
-    exporter = InMemoryLogExporter()
+    exporter = InMemoryLogRecordExporter()
     provider = LoggerProvider()
     provider.add_log_record_processor(SimpleLogRecordProcessor(exporter))
     handler = ContextAwareLogBridgeHandler(

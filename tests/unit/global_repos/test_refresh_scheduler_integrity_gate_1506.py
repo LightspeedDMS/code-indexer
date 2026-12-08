@@ -33,17 +33,31 @@ Reuses the exact fixture/mocking pattern already established by
 test_refresh_scheduler_cleanup_guard.py.
 """
 
+import errno
 import json
+import sqlite3
 import logging
 from pathlib import Path
 from unittest.mock import MagicMock, Mock, patch
 
 import pytest
+from cidx_backend_workspace.clone import LocalCloneBackend
 
+from code_indexer.config import CohereConfig, Config, ConfigManager
+from code_indexer.global_repos import refresh_integrity_gate
 from code_indexer.global_repos.refresh_scheduler import RefreshScheduler
 from code_indexer.global_repos.query_tracker import QueryTracker
 from code_indexer.global_repos.cleanup_manager import CleanupManager
+from code_indexer.server.storage.database_manager import DatabaseSchema
+from code_indexer.server.storage.shared.snapshot_manager import VersionedSnapshotManager
+from code_indexer.server.storage.sqlite_backends.golden_repo_metadata_backend import (
+    GoldenRepoMetadataSqliteBackend,
+)
+from code_indexer.services.chunk_migration_cli import enumerate_migration_targets
+from code_indexer.services.cohere_embedding import CohereEmbeddingProvider
+from code_indexer.storage.filesystem_vector_store import FilesystemVectorStore
 from code_indexer.storage.shared.chunk_layout import (
+    MULTIMODAL_CONTAINER_DIRNAME,
     ChunkLayout,
     resolve_chunk_layout,
     write_chunks_db_discriminator,
@@ -138,6 +152,7 @@ def mock_registry():
 def mock_golden_repo_metadata():
     backend = Mock()
     backend.record_refresh_integrity_failure.return_value = 1
+    backend.record_refresh_failure_backoff.return_value = 1
     backend.get_refresh_integrity_failure_state.return_value = None
     # Bug #2022: no failure backoff recorded (a bare Mock would read as one).
     backend.get_refresh_failure_backoff_state.return_value = None
@@ -183,7 +198,9 @@ def scheduler(
     )
 
 
-def _run_refresh(scheduler, golden_repos_dir, current_target, new_versioned_path):
+def _run_refresh(
+    scheduler, golden_repos_dir, current_target, new_versioned_path, index_effect=None
+):
     alias_name = "my-repo-global"
     master_path = str(golden_repos_dir / "my-repo")
     (golden_repos_dir / "my-repo").mkdir(parents=True, exist_ok=True)
@@ -200,7 +217,7 @@ def _run_refresh(scheduler, golden_repos_dir, current_target, new_versioned_path
         patch.object(scheduler.alias_manager, "swap_alias") as mock_swap_alias,
         patch.object(scheduler, "_detect_existing_indexes", return_value={}),
         patch.object(scheduler, "_reconcile_registry_with_filesystem"),
-        patch.object(scheduler, "_index_source"),
+        patch.object(scheduler, "_index_source", side_effect=index_effect),
         patch.object(
             scheduler, "_create_snapshot", return_value=new_versioned_path
         ) as mock_create_snapshot,
@@ -489,6 +506,8 @@ def _run_create_new_index(
     mock_golden_repo_metadata,
     alias_name,
     source_path,
+    on_index=None,
+    existing_alias_target=None,
 ):
     """Exercises the REAL, unmocked _create_new_index() -> _index_source()
     -> (gate) -> _create_snapshot() orchestration (Codex review Finding 5).
@@ -526,6 +545,13 @@ def _run_create_new_index(
         mock_golden_repo_metadata,
         snapshot_manager=mock_snapshot_manager,
     )
+    if existing_alias_target is not None:
+        scheduler.alias_manager.create_alias(alias_name, existing_alias_target)
+
+    def _index_process(*args, **kwargs):
+        if on_index is not None:
+            on_index()
+        return 50
 
     raised = None
     result_path = None
@@ -536,7 +562,7 @@ def _run_create_new_index(
         ),
         patch(
             "code_indexer.services.progress_subprocess_runner.run_with_popen_progress",
-            return_value=50,
+            side_effect=_index_process,
         ),
         patch(
             "subprocess.run",
@@ -933,3 +959,289 @@ class TestQuarantineBookkeepingFailureLogging:
             "Swallowed reset-failure bookkeeping exception must be logged "
             "at ERROR (was WARNING) with alias + exception detail"
         )
+
+
+@pytest.mark.parametrize("store_state", ["healthy", "unreadable", "corrupt"])
+def test_refresh_publishes_only_verified_nested_multimodal_store(
+    scheduler: RefreshScheduler,
+    golden_repos_dir: Path,
+    mock_registry: Mock,
+    monkeypatch: pytest.MonkeyPatch,
+    store_state: str,
+) -> None:
+    alias = "my-repo-global"
+    source = golden_repos_dir / "my-repo"
+    previous = golden_repos_dir / ".versioned/my-repo/v_1700000000"
+    index = Path(".code-indexer/index")
+    container = MULTIMODAL_CONTAINER_DIRNAME
+    nested = Path(container) / "coll"
+    for repo in (source, previous):
+        _make_chunks_db_collection(repo / index / "coll", _real_records(7))
+        store = FilesystemVectorStore(base_path=repo / index, project_root=repo)
+        assert store.create_collection("coll", 4, subdirectory=container)
+        assert store.create_collection("legacy", 4, subdirectory=container)
+        assert not (repo / index / container / "collection_meta.json").exists()
+        with ChunkStore(repo / index / nested / "chunks.db") as chunks:
+            chunks.write_batch(_real_records(20))
+        write_chunks_db_discriminator(repo / index / nested)
+    ConfigManager(source / ".code-indexer/config.json").save(
+        Config(codebase_dir=source)
+    )
+    (source / "retained.py").write_text("value = 1\n")
+
+    mock_registry.get_global_repo.return_value.update(
+        repo_url="local://my-repo", clone_path=str(source)
+    )
+    root = str(golden_repos_dir)
+    scheduler._snapshot_manager = VersionedSnapshotManager(
+        versioned_base=root, clone_backend=LocalCloneBackend(versioned_base=root)
+    )
+    metadata_path = str(golden_repos_dir / "golden-registry.db")
+    DatabaseSchema(db_path=metadata_path).initialize_database()
+    metadata = GoldenRepoMetadataSqliteBackend(metadata_path)
+    metadata.ensure_table_exists()
+    scheduler.golden_repo_metadata = metadata
+    scheduler.alias_manager.create_alias(alias, str(previous))
+    if store_state == "healthy":
+        metadata.record_refresh_failure_backoff(alias, "previous refresh failed")
+
+    working_db = source / index / nested / "chunks.db"
+
+    def index_source(**_kwargs: object) -> None:
+        with ChunkStore(working_db) as chunks:
+            chunks.write_batch(_real_records(21))
+        if store_state == "corrupt":
+            working_db.write_bytes(b"not a SQLite database")
+
+    def open_chunks(path: Path, **kwargs: bool) -> ChunkStore:
+        if path == working_db:
+            raise OSError(errno.EIO, "store unreadable")
+        return ChunkStore(path, **kwargs)
+
+    if store_state == "unreadable":
+        monkeypatch.setattr(refresh_integrity_gate, "ChunkStore", open_chunks)
+
+    with (
+        patch.object(scheduler, "_has_local_changes", return_value=True),
+        patch.object(scheduler, "_check_extension_drift", return_value=False),
+        patch.object(scheduler, "_index_source", side_effect=index_source),
+        patch.object(scheduler, "_fix_snapshot_config"),
+        patch.object(scheduler, "_detect_existing_indexes", return_value={}),
+        patch.object(scheduler, "_reconcile_registry_with_filesystem"),
+        patch.object(
+            refresh_integrity_gate,
+            "_repository_is_verified_empty",
+            wraps=refresh_integrity_gate._repository_is_verified_empty,
+        ) as proof,
+    ):
+        result = scheduler._execute_refresh(alias)
+
+    target = scheduler.alias_manager.read_alias(alias)
+    assert target is not None
+    backoff = metadata.get_refresh_failure_backoff_state(alias)
+    strikes = metadata.get_refresh_integrity_failure_state(alias)
+    assert result["success"] is (store_state == "healthy"), result
+    proof.assert_not_called()
+    assert (Path(target) != previous) is (store_state == "healthy")
+    assert refresh_integrity_gate.count_collection_points(Path(target) / index) == {
+        "coll": 7,
+        nested.as_posix(): 21 if store_state == "healthy" else 20,
+    }
+    if store_state == "unreadable":
+        assert backoff is not None
+        assert backoff["consecutive_failure_count"] == 1
+        assert metadata.list_refresh_publication_refusals() == [
+            (alias, refresh_integrity_gate.REFRESH_INTEGRITY_UNAVAILABLE_REASON)
+        ]
+        assert "store unreadable" in result["integrity_gate_detail"]
+    elif store_state == "healthy":
+        assert backoff is None
+    if store_state == "corrupt":
+        assert strikes is not None
+        assert strikes["consecutive_failure_count"] == 1
+        with ChunkStore(working_db, read_only=True) as restored:
+            assert restored.count() == 20
+    else:
+        assert strikes is None
+
+
+def test_refresh_checks_top_level_collection_named_multimodal_index(
+    scheduler: RefreshScheduler, golden_repos_dir: Path, mock_registry: Mock
+) -> None:
+    alias = "my-repo-global"
+    source = golden_repos_dir / "my-repo"
+    previous = golden_repos_dir / ".versioned/my-repo/v_1700000000"
+    index = Path(".code-indexer/index")
+    model = MULTIMODAL_CONTAINER_DIRNAME
+    for repo in (source, previous):
+        config = Config(codebase_dir=repo, embedding_provider="cohere")
+        config.cohere = CohereConfig(model=model, api_key="fixture-value")
+        provider = CohereEmbeddingProvider(config.cohere)
+        store = FilesystemVectorStore(base_path=repo / index, project_root=repo)
+        assert store.ensure_provider_aware_collection(config, provider) == model
+        collection = repo / index / model
+        with ChunkStore(collection / "chunks.db") as chunks:
+            chunks.write_batch(_real_records(20))
+        write_chunks_db_discriminator(collection)
+        ConfigManager(repo / ".code-indexer/config.json").save(config)
+    retained_source = source / "retained.py"
+    retained_source.write_text("value = 1\n")
+    working_db = source / index / model / "chunks.db"
+
+    mock_registry.get_global_repo.return_value.update(
+        repo_url="local://my-repo", clone_path=str(source)
+    )
+    root = str(golden_repos_dir)
+    scheduler._snapshot_manager = VersionedSnapshotManager(
+        versioned_base=root, clone_backend=LocalCloneBackend(versioned_base=root)
+    )
+    scheduler.alias_manager.create_alias(alias, str(previous))
+
+    with (
+        patch.object(scheduler, "_has_local_changes", return_value=True),
+        patch.object(scheduler, "_check_extension_drift", return_value=False),
+        patch.object(
+            scheduler, "_index_source", side_effect=_empty_the_collection(working_db)
+        ),
+        patch.object(scheduler, "_fix_snapshot_config"),
+        patch.object(scheduler, "_detect_existing_indexes", return_value={}),
+        patch.object(scheduler, "_reconcile_registry_with_filesystem"),
+        patch.object(
+            refresh_integrity_gate,
+            "check_chunks_db_integrity",
+            wraps=refresh_integrity_gate.check_chunks_db_integrity,
+        ) as verify,
+        patch.object(
+            refresh_integrity_gate,
+            "_repository_is_verified_empty",
+            wraps=refresh_integrity_gate._repository_is_verified_empty,
+        ) as proof,
+    ):
+        result = scheduler._execute_refresh(alias)
+
+    assert result["success"] is False, result
+    verify.assert_called_once_with(working_db)
+    proof.assert_called_once()
+    assert retained_source.is_file()
+    target = scheduler.alias_manager.read_alias(alias)
+    assert target == str(previous)
+    with ChunkStore(previous / index / model / "chunks.db", read_only=True) as served:
+        assert served.count() == 20
+    assert enumerate_migration_targets(source / index).semantic == [
+        source / index / model
+    ]
+
+
+def _empty_the_collection(chunks_db: Path):
+    """What a reconcile pass did on a pod without the repository: every chunk
+    deleted, nothing re-indexed -- a structurally healthy, empty chunks.db."""
+
+    def effect(*args, **kwargs):
+        con = sqlite3.connect(str(chunks_db))
+        con.execute("DELETE FROM chunks")
+        con.commit()
+        con.close()
+
+    return effect
+
+
+class TestAnEmptiedIndexIsNotPublished:
+    """An emptied index passes the integrity check (it is valid SQLite), and
+    publishing it serves zero results until the next good refresh."""
+
+    def test_a_collection_emptied_by_indexing_is_not_published(
+        self, scheduler, golden_repos_dir, mock_golden_repo_metadata
+    ):
+        """The incident: the alias still points at the directory being
+        re-indexed, so the previous count must be read BEFORE indexing."""
+        master_path = golden_repos_dir / "my-repo"
+        chunks_db = _make_chunks_db_collection(
+            master_path / ".code-indexer" / "index" / "coll", _real_records(20)
+        )
+
+        new_versioned = str(golden_repos_dir / ".versioned" / "my-repo" / "v_2000000")
+        result, mock_create_snapshot, mock_swap_alias = _run_refresh(
+            scheduler,
+            golden_repos_dir,
+            str(master_path),
+            new_versioned,
+            index_effect=_empty_the_collection(chunks_db),
+        )
+
+        mock_create_snapshot.assert_not_called()
+        mock_swap_alias.assert_not_called()
+        assert result["success"] is False
+        assert "collapsed from 20 points to 0" in result["integrity_gate_detail"]
+        mock_golden_repo_metadata.record_refresh_integrity_failure.assert_not_called()
+        mock_golden_repo_metadata.record_refresh_failure_backoff.assert_called_once()
+        mock_golden_repo_metadata.mark_refresh_trigger_pending.assert_not_called()
+        mock_golden_repo_metadata.record_owed_refresh_retry.assert_not_called()
+
+    @pytest.mark.parametrize("source_empty", [True, False])
+    def test_an_already_empty_index_publishes_only_with_verified_empty_source(
+        self, scheduler, golden_repos_dir, mock_golden_repo_metadata, source_empty
+    ):
+        master_path = golden_repos_dir / "my-repo"
+        chunks_db = _make_chunks_db_collection(
+            master_path / ".code-indexer" / "index" / "coll", []
+        )
+        ConfigManager(master_path / ".code-indexer" / "config.json").save(
+            Config(codebase_dir=master_path)
+        )
+        if not source_empty:
+            (master_path / "retained.py").write_text("value = 1\n")
+
+        new_versioned = str(golden_repos_dir / ".versioned" / "my-repo" / "v_2000000")
+        result, mock_create_snapshot, mock_swap_alias = _run_refresh(
+            scheduler,
+            golden_repos_dir,
+            str(master_path),
+            new_versioned,
+            index_effect=_empty_the_collection(chunks_db),
+        )
+
+        assert result["success"] is source_empty
+        if source_empty:
+            mock_create_snapshot.assert_called_once()
+            mock_swap_alias.assert_called_once()
+            mock_golden_repo_metadata.record_refresh_failure_backoff.assert_not_called()
+        else:
+            mock_create_snapshot.assert_not_called()
+            mock_swap_alias.assert_not_called()
+            mock_golden_repo_metadata.record_refresh_failure_backoff.assert_called_once()
+        mock_golden_repo_metadata.record_refresh_integrity_failure.assert_not_called()
+
+
+class TestCreateNewIndexRefusesAnEmptiedIndex:
+    """The legacy delegator reads the published counts before indexing too."""
+
+    def test_an_index_emptied_by_indexing_raises_instead_of_publishing(
+        self,
+        golden_repos_dir,
+        mock_config_source,
+        mock_query_tracker,
+        mock_cleanup_manager,
+        mock_registry,
+        mock_golden_repo_metadata,
+    ):
+        alias_name = "my-repo-global"
+        source_path = golden_repos_dir / "my-repo"
+        chunks_db = _make_chunks_db_collection(
+            source_path / ".code-indexer" / "index" / "coll", _real_records(20)
+        )
+
+        _, result_path, raised = _run_create_new_index(
+            golden_repos_dir,
+            mock_config_source,
+            mock_query_tracker,
+            mock_cleanup_manager,
+            mock_registry,
+            mock_golden_repo_metadata,
+            alias_name,
+            str(source_path),
+            on_index=_empty_the_collection(chunks_db),
+            existing_alias_target=str(source_path),
+        )
+
+        assert result_path is None
+        assert raised is not None and "collapsed from 20 points to 0" in str(raised)

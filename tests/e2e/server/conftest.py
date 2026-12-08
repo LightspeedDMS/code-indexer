@@ -36,7 +36,11 @@ from fastapi import FastAPI
 from fastapi.testclient import TestClient
 
 from code_indexer.server.services.auto_watch_manager import auto_watch_manager
-from tests.e2e.helpers import _auth_headers, require_voyage_key
+from tests.e2e.helpers import (
+    E2E_ENABLED_FEATURES,
+    _auth_headers,
+    require_voyage_key,
+)
 from tests.e2e.server.shared_app_bindings import (
     _app_wiring_bindings,
     _assert_auth_stores_in_shared_data_dir,
@@ -68,7 +72,8 @@ def isolated_server_data_dir(
     config.json (lifespan.py:658), which only a ConfigService built for this
     dir would otherwise write -- the process-wide singleton may already
     exist for another dir, and then startup logs APP-GENERAL-008.  So
-    config.json is written first: *config*, or a minimal one.  The env var
+    config.json is written first: *config*, or a minimal one (with every
+    feature enabled).  The env var
     is unguarded by a lock: this suite runs single-threaded and sequential.
 
     The ConfigService singleton is bound to *data_dir* explicitly: the
@@ -79,12 +84,21 @@ def isolated_server_data_dir(
     singleton is restored on exit.
     """
     from code_indexer.server.services import config_service as config_module
+    from code_indexer.server.utils.config_manager import ServerConfig
 
     previous_data_dir = os.environ.get("CIDX_SERVER_DATA_DIR")
     previous_service = config_module._config_service
     data_dir.mkdir(parents=True, exist_ok=True)
-    bootstrap = config if config is not None else {"server_dir": str(data_dir)}
-    (data_dir / "config.json").write_text(json.dumps(bootstrap))
+    if config is None:
+        defaults = ServerConfig(server_dir=str(data_dir))
+        config = {
+            "server_dir": defaults.server_dir,
+            "enabled_features": E2E_ENABLED_FEATURES,
+            "host": defaults.host,
+            "port": defaults.port,
+            "workers": defaults.workers,
+        }
+    (data_dir / "config.json").write_text(json.dumps(config))
     os.environ["CIDX_SERVER_DATA_DIR"] = str(data_dir)
     try:
         config_module.set_config_service(config_module.ConfigService(str(data_dir)))
@@ -234,7 +248,7 @@ def _golden_app_wiring_snapshot(
     """
     shared_app = test_client.app
     assert isinstance(shared_app, FastAPI), type(shared_app)
-    bindings = _app_wiring_bindings(shared_app)
+    bindings = _app_wiring_bindings()
     values = {name: read() for name, (read, _write) in bindings.items()}
     _assert_bindings_are_shared_apps_own(values, shared_app)
     _assert_auth_stores_in_shared_data_dir(values, shared_app, test_client_data_dir)
@@ -436,6 +450,10 @@ def test_client_data_dir(tmp_path_factory) -> Iterator[Path]:
     (or removes) the env var on teardown to avoid leaking mutable process state.
     """
     d = tmp_path_factory.mktemp("cidx_testclient_data")
+    # Every feature enabled, as on a deployed server (see E2E_ENABLED_FEATURES).
+    (d / "config.json").write_text(
+        json.dumps({"server_dir": str(d), "enabled_features": E2E_ENABLED_FEATURES})
+    )
     previous = os.environ.get("CIDX_SERVER_DATA_DIR")
     os.environ["CIDX_SERVER_DATA_DIR"] = str(d)
     # Phase 3 is a REST/MCP functional suite; watch-mode (Phase 2's concern) is

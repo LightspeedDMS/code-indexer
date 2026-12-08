@@ -55,7 +55,7 @@ class DependencyMapTrackingBackend:
             # Initialize singleton row
             def operation(conn):
                 conn.execute(
-                    """INSERT INTO dependency_map_tracking (id, status)
+                    """INSERT OR IGNORE INTO dependency_map_tracking (id, status)
                        VALUES (1, 'pending')"""
                 )
                 return None

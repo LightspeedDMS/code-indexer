@@ -36,7 +36,12 @@ _PATTERN = (
 
 @pytest.fixture(scope="module")
 def client(tmp_path_factory: pytest.TempPathFactory) -> Iterator[TestClient]:
-    with isolated_app(tmp_path_factory.mktemp("store-pattern-app")) as app:
+    from tests.unit.server._xray_feature import xray_tools_installed
+
+    with (
+        isolated_app(tmp_path_factory.mktemp("store-pattern-app")) as app,
+        xray_tools_installed(),
+    ):
         accounts: UserManager = app.state.user_manager
         accounts.create_user(READER, PASSWORD, UserRole.NORMAL_USER)
         accounts.create_user(WRITER, PASSWORD, UserRole.POWER_USER)
@@ -49,7 +54,7 @@ def cidx_meta(tmp_path: Path) -> Iterator[Path]:
     meta.mkdir()
     subprocess.run(["git", "init", "-q"], cwd=meta, check=True)
     with patch(
-        "code_indexer.server.mcp.handlers.xray._store_pattern._get_cidx_meta_path",
+        "cidx_xray.server.mcp.xray._store_pattern._get_cidx_meta_path",
         return_value=meta,
     ):
         yield meta

@@ -475,7 +475,7 @@ LOG_AUDIT_ALLOWLIST: List[str] = [
 LOG_AUDIT_EXACT_ALLOWLIST: List[Tuple[str, str]] = [
     # Wiki doors render the fixture's deliberately unparsable "reports" domain.
     (
-        "code_indexer.server.wiki.wiki_service",
+        "cidx_wiki.server.wiki_service",
         r"Failed to parse front matter, treating as plain content",
     ),
     # mcp_search_temporal admin control: temporal query on a catalog with no

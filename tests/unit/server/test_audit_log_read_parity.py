@@ -200,7 +200,10 @@ class Doors:
 
 @pytest.fixture(scope="module")
 def doors(tmp_path_factory) -> Iterator[Doors]:
+    from tests.unit.server._startup_sweeps import disable_startup_fts_sweep
+
     data_dir = tmp_path_factory.mktemp("audit_parity_server")
+    disable_startup_fts_sweep(data_dir)
     env = {
         "CIDX_SERVER_DATA_DIR": str(data_dir),
         "CIDX_DATA_DIR": str(data_dir / "cidx"),

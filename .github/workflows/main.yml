@@ -11,15 +11,23 @@ permissions:
   contents: write  # Allow creating tags and releases
   actions: read    # Allow reading workflow runs
 
+# ^ why PR-scoped cancellation; superseded PR runs waste runner minutes
+# ^ why unique group per push; a shared group can cancel a version-bump run and lose the tag
+concurrency:
+  group: ${{ github.event_name == 'pull_request' && format('pr-{0}', github.event.pull_request.number) || format('run-{0}', github.run_id) }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
 jobs:
   test:
-    # ^ coupled legacy_triggers with lint, rust, check-version (aliases); = the on: set before secret-scan widened it
-    if: &legacy_triggers ${{ (github.event_name == 'push' && contains(fromJSON('["refs/heads/master","refs/heads/main","refs/heads/develop","refs/heads/development","refs/heads/staging"]'), github.ref)) || (github.event_name == 'pull_request' && contains(fromJSON('["master","main"]'), github.base_ref)) }}
-    #^ why ubuntu-24.04, not ubuntu-latest; latest = 26.04 has no Python 3.9 for setup-python
+    # ^ coupled legacy_triggers with lint, rust, check-version; gates on pushes to key branches and PRs into master/main/development
+    if: &legacy_triggers ${{ (github.event_name == 'push' && contains(fromJSON('["refs/heads/master","refs/heads/main","refs/heads/develop","refs/heads/development","refs/heads/staging"]'), github.ref)) || (github.event_name == 'pull_request' && contains(fromJSON('["master","main","development"]'), github.base_ref)) }}
+    permissions:
+      contents: read
     runs-on: ubuntu-24.04
     strategy:
       matrix:
-        python-version: ['3.9', '3.10', '3.11', '3.12']
+        # ^ coupled floor with pyproject.toml:requires-python; 3.10 is the lowest supported
+        python-version: ['3.10', '3.11', '3.12']
 
     steps:
     - uses: actions/checkout@v4
@@ -43,7 +51,8 @@ jobs:
 
   lint:
     if: *legacy_triggers
-    #^ coupled Python 3.9 (mypy python_version) with ubuntu-24.04; ubuntu-latest = 26.04 lacks 3.9
+    permissions:
+      contents: read
     runs-on: ubuntu-24.04
 
     steps:
@@ -51,19 +60,12 @@ jobs:
       with:
         submodules: recursive
 
-    # MUST be 3.9 -- it is what [tool.mypy] python_version targets in pyproject.toml
-    # AND what developers actually run ./lint.sh on locally. Because that config also
-    # sets no_site_packages = false, mypy PARSES third-party sources under the 3.9
-    # target; a newer interpreter installs modern dependencies (e.g. anyio) that use
-    # match statements, which a 3.9 target cannot parse, and the gate dies on
-    # site-packages instead of on our code. Verified: a 3.11 lint job failed with
-    # "anyio/_core/_tasks.py: Pattern matching is only supported in Python 3.10 and
-    # greater" while the identical tree passed locally on 3.9. Keep this in sync with
-    # [tool.mypy] python_version.
-    - name: Set up Python 3.9
+    # ^ coupled lint Python with pyproject.toml:[tool.mypy] python_version = 3.10
+    # ^ external mypy parses site-packages under its target (no_site_packages = false) => a newer interpreter's deps can fail to parse
+    - name: Set up Python 3.10
       uses: actions/setup-python@v5
       with:
-        python-version: '3.9'
+        python-version: '3.10'
 
     - name: Install dependencies
       run: |
@@ -193,6 +195,85 @@ jobs:
           --only-verified --fail --fail-on-scan-errors --no-update --json \
           | jq -r '"FINDING trufflehog detector=\(.DetectorName) commit=\(.SourceMetadata.Data.Git.commit // "-") line=\(.SourceMetadata.Data.Git.line // "-") (path withheld; run trufflehog locally)"'
 
+    # ^ security patterns from the DISCLOSURE_PATTERNS secret (never from the tree)
+    # ^ why missing or comment-only secret => warning skip, not job failure; owner decision #2136; gitleaks and trufflehog still block
+    # ^ hazard `|| true` on a git read => failed read scans nothing and passes; reads go to files under set -e
+    # ^ hazard header state cleared only at @@ => an added line shaped like `+++ x` would be read as a file header and skipped
+    # ^ security log prints a label only for a finding, never a pattern or matched content; public logs outlive history rewrites
+    - name: Disclosure scan (private patterns, per-commit, redacted)
+      if: ${{ !cancelled() && steps.range.outcome == 'success' }}
+      env:
+        LOG_OPTS: ${{ steps.range.outputs.log_opts }}
+        DISCLOSURE_PATTERNS: ${{ secrets.DISCLOSURE_PATTERNS }}
+        IS_FORK_PR: ${{ github.event.pull_request.head.repo.fork == true }}
+      run: |
+        set -euo pipefail
+        export LANGUAGE=C LC_MESSAGES=C
+        labels=(); regexes=(); lineno=0
+        while IFS= read -r line || [ -n "$line" ]; do
+          lineno=$((lineno + 1))
+          line="${line%$'\r'}"
+          [[ "$line" =~ ^[[:space:]]*(#|$) ]] && continue
+          label="${line%%=*}"; regex="${line#*=}"
+          if [ "$label" = "$line" ] || [ -z "$label" ] || [ -z "$regex" ]; then
+            printf '::warning::Ignoring malformed DISCLOSURE_PATTERNS line %d\n' "$lineno"
+            continue
+          fi
+          rc_check=0; grep -qE -e "$regex" </dev/null 2>/dev/null || rc_check=$?
+          if [ "$rc_check" -ge 2 ]; then
+            printf '::warning::Ignoring malformed DISCLOSURE_PATTERNS line %d (invalid regex)\n' "$lineno"
+            continue
+          fi
+          labels+=("$label"); regexes+=("$regex")
+        done <<< "${DISCLOSURE_PATTERNS:-}"
+        if [ "${#labels[@]}" -eq 0 ]; then
+          if [ "$IS_FORK_PR" = "true" ]; then
+            echo "::notice::Disclosure scan skipped — fork PRs receive no secrets"
+          else
+            echo "::warning::Disclosure scan skipped — DISCLOSURE_PATTERNS secret is missing or holds no label=regex line"
+          fi
+          exit 0
+        fi
+        if [ -z "${LOG_OPTS:-}" ]; then
+          echo "::error::Disclosure scan has no commit range — failing closed"
+          exit 1
+        fi
+        work="$(mktemp -d)"
+        trap 'rm -rf -- "$work"' EXIT
+        git log -p --no-renames --diff-merges=first-parent --format= "$LOG_OPTS" > "$work/log.patch"
+        awk '/^diff / { header = 1; next } /^@@/ { header = 0; next } !header && /^\+/ { print substr($0, 2) }' \
+          "$work/log.patch" > "$work/added"
+        git log --format=%B "$LOG_OPTS" > "$work/messages"
+        git -c core.quotePath=false log -z --name-only --no-renames --diff-merges=first-parent \
+          --diff-filter=ACMR --format= "$LOG_OPTS" > "$work/names.z"
+        tr '\0' '\n' < "$work/names.z" > "$work/names"
+        found=0
+        for i in "${!labels[@]}"; do
+          label="${labels[$i]}"; regex="${regexes[$i]}"
+          set +e
+          grep -qE -e "$regex" -- "$work/added" 2> "$work/diff.err"; rc_diff=$?
+          grep -qE -e "$regex" -- "$work/messages" 2> "$work/messages.err"; rc_msg=$?
+          grep -qE -e "$regex" -- "$work/names" 2> "$work/names.err"; rc_name=$?
+          set -e
+          if [ "$rc_diff" -ge 2 ] || [ "$rc_msg" -ge 2 ] || [ "$rc_name" -ge 2 ]; then
+            printf '::error::Disclosure scan could not read its inputs (grep exit %d/%d/%d) — failing closed\n' \
+              "$rc_diff" "$rc_msg" "$rc_name"
+            # ^ security a failing grep can also emit a warning that contains pattern text
+            [ "$rc_diff" -lt 2 ] || sed '/^grep: warning:/d' "$work/diff.err" >&2
+            [ "$rc_msg" -lt 2 ] || sed '/^grep: warning:/d' "$work/messages.err" >&2
+            [ "$rc_name" -lt 2 ] || sed '/^grep: warning:/d' "$work/names.err" >&2
+            exit 1
+          fi
+          [ "$rc_diff" -eq 0 ] && { printf 'FINDING disclosure label=%s in diff (run locally for details)\n' "$label"; found=1; }
+          [ "$rc_msg" -eq 0 ] && { printf 'FINDING disclosure label=%s in commit message (run locally for details)\n' "$label"; found=1; }
+          [ "$rc_name" -eq 0 ] && { printf 'FINDING disclosure label=%s in file name (run locally for details)\n' "$label"; found=1; }
+        done
+        if [ "$found" -eq 1 ]; then
+          printf '::error::Disclosure scan failed — internal identifiers found\n'
+          exit 1
+        fi
+        printf 'Disclosure scan passed (%d patterns checked)\n' "${#labels[@]}"
+
   # Before this job existed, NO gate anywhere (local or CI) ran `cargo test` or
   # `cargo clippy` -- the entire 447-test Rust suite under rust/ (xray-core,
   # xray-cli), including the AC18 structural-parity check
@@ -204,6 +285,8 @@ jobs:
   # exactly like `lint` and `test` already do.
   rust:
     if: *legacy_triggers
+    permissions:
+      contents: read
     runs-on: ubuntu-latest
 
     steps:
@@ -238,6 +321,7 @@ jobs:
       uses: Swatinem/rust-cache@v2
       with:
         workspaces: "rust -> target"
+        save-if: ${{ github.event_name == 'push' }}
 
     #^ why --locked => lockfile drift fails here, not at deploy (auto-updater builds --locked)
     - name: Run cargo test --locked --workspace (rust/xray-core + rust/xray-cli, incl. AC18 PREAMBLE parity check)
@@ -249,7 +333,10 @@ jobs:
       run: cargo clippy --locked --workspace --all-targets -- -D warnings
 
   check-version:
-    if: *legacy_triggers
+    # ^ why push-only; outputs feed create-tag (development) and create-release (master), both push-only
+    if: ${{ github.event_name == 'push' && (github.ref == 'refs/heads/development' || github.ref == 'refs/heads/master') }}
+    permissions:
+      contents: read
     runs-on: ubuntu-latest
     outputs:
       version_changed: ${{ steps.check_version.outputs.version_changed }}

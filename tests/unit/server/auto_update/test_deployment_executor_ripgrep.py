@@ -158,6 +158,7 @@ class TestExecuteMethodIntegration:
             server_url="http://localhost:8000",
         )
 
+    @pytest.mark.usefixtures("refuse_host_sudo")
     def test_execute_calls_ensure_ripgrep(self, executor, tmp_path):
         """Test that execute() method calls ensure_ripgrep()."""
         repo_dir = tmp_path / "repo"
@@ -176,6 +177,7 @@ class TestExecuteMethodIntegration:
         # execute() returns True if all steps succeed
         assert result is True
 
+    @pytest.mark.usefixtures("refuse_host_sudo")
     def test_execute_continues_if_ripgrep_fails(self, executor, tmp_path):
         """Test that execute() continues even if ensure_ripgrep fails."""
         repo_dir = tmp_path / "repo"
@@ -194,6 +196,7 @@ class TestExecuteMethodIntegration:
         # execute() should still return True (ripgrep is optional)
         assert result is True
 
+    @pytest.mark.usefixtures("refuse_host_sudo")
     def test_execute_logs_ripgrep_success(self, executor, tmp_path, caplog):
         """Test that execute() logs INFO when ensure_ripgrep succeeds (Bug #157)."""
         import logging
@@ -217,6 +220,7 @@ class TestExecuteMethodIntegration:
         ), "Expected INFO log for ripgrep success"
         assert result is True
 
+    @pytest.mark.usefixtures("refuse_host_sudo")
     def test_execute_logs_ripgrep_failure(self, executor, tmp_path, caplog):
         """Test that execute() logs ERROR when ensure_ripgrep fails (Bug #157)."""
         import logging

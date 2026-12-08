@@ -10,6 +10,8 @@ import subprocess
 from pathlib import Path
 from typing import TYPE_CHECKING, List, Sequence, Tuple
 
+from code_indexer.utils.credential_redaction import redact_command_output
+
 if TYPE_CHECKING:
     from .snapshot_manager import VersionedSnapshotManager  # pragma: no cover
 
@@ -151,7 +153,7 @@ def close_catalog_private_tree(catalog_root: str) -> None:
     if result.returncode != 0:
         raise CatalogPermissionError(
             f"Could not set catalog private modes under '{catalog_root}' "
-            f"(exit {result.returncode}): {os.fsdecode(result.stderr).strip()}"
+            f"(exit {result.returncode}): {redact_command_output(os.fsdecode(result.stderr).strip(), None)}"
         )
 
 

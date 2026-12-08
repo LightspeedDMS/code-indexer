@@ -20,6 +20,7 @@ import pytest
 
 from code_indexer.server.auth.user_manager import User, UserRole
 from code_indexer.global_repos.alias_manager import AliasManager
+from code_indexer.global_repos.control_plane_metadata import MetadataFiles
 from code_indexer.server.services.file_crud_service import FileCRUDService
 
 
@@ -145,6 +146,13 @@ def _catalog_bound_on_file_crud_singleton(
 # ===========================================================================
 
 
+class _EchoingMarkerFiles(MetadataFiles):
+    """A marker store whose refusal echoes the document it was given."""
+
+    def write(self, kind, name, document):
+        raise ValueError(f"refused {json.dumps(document)}")
+
+
 class TestHandleEnterWriteMode:
     """Tests for handle_enter_write_mode MCP handler."""
 
@@ -187,6 +195,33 @@ class TestHandleEnterWriteMode:
         assert content["alias"] == "cidx-meta"
         assert "source_path" in content
         assert "entered_at" in content
+
+    def test_marker_store_failure_never_echoes_the_marker(
+        self, mock_refresh_scheduler, golden_repos_dir, cidx_meta_source, caplog
+    ):
+        from code_indexer.global_repos.control_plane_metadata import (
+            ControlPlaneMetadata,
+        )
+        from tests.utils.control_plane_metadata_fixtures import scoped_install
+
+        component = ControlPlaneMetadata(
+            golden_repos_dir, files=_EchoingMarkerFiles(golden_repos_dir)
+        )
+        with scoped_install(component):
+            result = self._call_handler(
+                {"repo_alias": "cidx-meta-global"},
+                _make_user(),
+                mock_refresh_scheduler,
+                golden_repos_dir,
+            )
+
+        data = _extract_response_data(result)
+        assert data["success"] is False
+        assert "owner_token" not in json.dumps(data)
+        assert "owner_token" not in caplog.text
+        assert (
+            mock_refresh_scheduler.write_lock_manager.get_lock_info("cidx-meta") is None
+        )
 
     def test_acquires_write_lock_for_write_exception_repo(
         self, mock_refresh_scheduler, golden_repos_dir, cidx_meta_source
@@ -307,6 +342,73 @@ class TestHandleExitWriteMode:
             )
         )
         return marker
+
+    def test_delegated_delete_diagnostics_do_not_echo_the_document(
+        self,
+        mock_refresh_scheduler,
+        golden_repos_dir,
+        cidx_meta_source,
+        monkeypatch,
+        caplog,
+    ):
+        from code_indexer.global_repos.control_plane_metadata import (
+            ControlPlaneMetadata,
+        )
+        from code_indexer.server.services.control_plane_metadata_seam import (
+            SeamMetadataFiles,
+        )
+        from code_indexer.server.startup import (
+            content_backend_wiring,
+            content_writer_wiring,
+        )
+        from code_indexer.server.storage.shared.content_backend import FetchedFile
+        from tests.utils.control_plane_metadata_fixtures import scoped_install
+
+        token = "synthetic-writer-marker"
+        encoded = MetadataFiles.encode(
+            {"owner_token": token, "source_path": str(cidx_meta_source)}
+        )
+
+        class EchoingProvider:
+            is_local = False
+
+            def fetch(self, root, paths):
+                return iter([FetchedFile(paths[0], None, encoded)])
+
+            def delete(self, path, **kwargs):
+                assert kwargs["expected_blob_sha"]
+                raise ValueError(f"refused {encoded.decode()}")
+
+        provider = EchoingProvider()
+        monkeypatch.setattr(
+            content_backend_wiring, "server_content_backend", lambda: provider
+        )
+        monkeypatch.setattr(
+            content_writer_wiring, "server_content_writer", lambda: provider
+        )
+        component = ControlPlaneMetadata(
+            golden_repos_dir, files=SeamMetadataFiles(golden_repos_dir)
+        )
+        assert mock_refresh_scheduler.write_lock_manager.acquire(
+            "cidx-meta", owner_name="mcp_write_mode", owner_token=token
+        )
+        with scoped_install(component):
+            data = _extract_response_data(
+                self._call_handler(
+                    {"repo_alias": "cidx-meta-global"},
+                    _make_user(),
+                    mock_refresh_scheduler,
+                    golden_repos_dir,
+                )
+            )
+
+        assert data["success"] is False
+        assert "could not remove the write-mode marker" in data["error"]
+        assert token not in data["error"]
+        assert token not in caplog.text
+        assert "owner_token" not in caplog.text
+        assert not mock_refresh_scheduler.is_write_locked("cidx-meta")
+        mock_refresh_scheduler._execute_refresh.assert_not_called()
 
     def test_calls_execute_refresh_synchronously(
         self, mock_refresh_scheduler, golden_repos_dir, cidx_meta_source
@@ -601,6 +703,54 @@ class TestAliasManagerReadAliasWithWriteMode:
 
 class TestFileCRUDServiceWriteModeEnforcement:
     """Tests for FileCRUDService write-mode enforcement (C4)."""
+
+    def test_marker_read_failure_drops_its_cause_from_crud_diagnostics(
+        self, file_crud_service_with_exception, golden_repos_dir, monkeypatch, caplog
+    ):
+        from code_indexer.global_repos.control_plane_metadata import (
+            ControlPlaneMetadata,
+        )
+        from code_indexer.server.mcp.handlers import files
+        from code_indexer.server.services.file_crud_service import (
+            WriteModeLockUnavailableError,
+        )
+        from tests.utils.control_plane_metadata_fixtures import scoped_install
+
+        token = "synthetic-reader-marker"
+        metadata = ControlPlaneMetadata(golden_repos_dir)
+
+        def refuse_read(*args):
+            raise ValueError(f"refused marker document containing {token}")
+
+        monkeypatch.setattr(metadata.files, "read_bytes", refuse_read)
+        monkeypatch.setattr(files, "_judge", lambda *args: None)
+        monkeypatch.setattr(files, "_pattern_writer", lambda *args: None)
+        monkeypatch.setattr(
+            "code_indexer.server.services.file_crud_service.file_crud_service",
+            file_crud_service_with_exception,
+        )
+        with scoped_install(metadata):
+            response = _extract_response_data(
+                files.handle_create_file(
+                    {
+                        "repository_alias": "cidx-meta-global",
+                        "file_path": "test.md",
+                        "content": "hello",
+                    },
+                    _make_user(),
+                )
+            )
+            with pytest.raises(WriteModeLockUnavailableError) as exc:
+                file_crud_service_with_exception._check_write_mode_active(
+                    "cidx-meta-global"
+                )
+
+        assert response["success"] is False
+        assert "unavailable" in response["error"]
+        assert exc.value.__cause__ is None
+        assert exc.value.__suppress_context__
+        assert token not in response["error"]
+        assert token not in caplog.text
 
     def test_create_file_raises_permission_error_without_write_mode(
         self, file_crud_service_with_exception, golden_repos_dir

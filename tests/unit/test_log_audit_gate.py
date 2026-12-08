@@ -14,6 +14,7 @@ These tests use real in-process logic -- no mocks of the gate itself.
 from __future__ import annotations
 
 import sqlite3
+from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
@@ -30,6 +31,7 @@ from tests.e2e.log_audit_gate import (
     build_audit_failure_message,
     poll_until_stable_count,
     query_logs_via_mcp,
+    run_log_audit_gate,
 )
 
 
@@ -392,6 +394,155 @@ class TestMutationCheck:
         violations = [e for e in new_entries if not is_allowlisted(e)]
         # Gate FAILS: violations must be non-empty
         assert len(violations) == 1, "Gate must detect the non-allowlisted WARNING"
+
+    def test_catalog_shrink_is_claimed_only_inside_restore_window(self) -> None:
+        from tests.e2e.cidx_meta_world import _catalog_restore_shrink
+        from tests.e2e.log_audit_claims import LogWindow, match_claims
+
+        catalog = Path("/example/golden-repos/cidx-meta")
+        claim = _catalog_restore_shrink(catalog, "voyage-code-3", 25, 3)
+        window = LogWindow(
+            10,
+            datetime(2026, 6, 15, 10, 0, tzinfo=timezone.utc),
+            datetime(2026, 6, 15, 10, 1, tzinfo=timezone.utc),
+            frozenset({"restore-job"}),
+        )
+        inside = _make_entry(
+            level="WARNING",
+            message=(
+                f"Refresh shrank voyage-code-3 from 25 to 3 points in "
+                f"{catalog}/.code-indexer/index -- publishing, but verify the "
+                "repository really lost that much."
+            ),
+            entry_id=12,
+            source=claim.source,
+        )
+        inside["correlation_id"] = "restore-job"
+        before = {
+            **inside,
+            "id": 11,
+            "timestamp": "2026-06-15T09:59:59.000Z",
+        }
+        after = {**inside, "id": 13, "timestamp": "2026-06-15T10:01:01.000Z"}
+        taken, missing = match_claims(
+            [before, inside, after], [claim], window, frozenset()
+        )
+
+        assert not missing
+        assert taken == {12: inside}
+        assert not any(is_allowlisted(entry) for entry in (before, inside, after))
+
+    def test_catalog_restore_leaves_competing_same_window_shrinks_in_audit(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        from contextlib import nullcontext
+        from types import SimpleNamespace
+        from typing import cast
+        from unittest.mock import Mock
+
+        from tests.e2e import log_audit_claims as claims
+        from tests.e2e import cidx_meta_world as world
+        from tests.e2e.helpers import SyncClient
+
+        catalog = tmp_path / "cidx-meta"
+        now = datetime(2026, 6, 15, 10, 0, tzinfo=timezone.utc)
+        catalog.mkdir()
+        (catalog / "added.md").write_text("# Added\n")
+        restored_at = now.replace(microsecond=1000)
+        published_at = restored_at.replace(microsecond=2000)
+        jobs = [
+            {
+                "job_id": job_id,
+                "operation_type": "global_repo_refresh",
+                "started_at": worker_started_at.isoformat(),
+                "result": {
+                    "alias": world.CATALOG_GLOBAL,
+                    "message": "Refresh complete",
+                    "covered_source": True,
+                    "source_indexing_started_at": source_started_at.isoformat(),
+                    "published_snapshot": snapshot,
+                },
+            }
+            for job_id, worker_started_at, source_started_at, snapshot in [
+                ("other-job", now, now, "v_earlier"),
+                (
+                    "restore-job",
+                    now.replace(microsecond=500),
+                    published_at,
+                    "v_restore",
+                ),
+            ]
+        ]
+        entries = [
+            {
+                **_make_entry(
+                    level="WARNING",
+                    message=(
+                        f"Refresh shrank voyage-code-3 from {counts} points in "
+                        f"{catalog}/.code-indexer/index -- publishing, but verify the "
+                        "repository really lost that much."
+                    ),
+                    entry_id=entry_id,
+                    source="code_indexer.global_repos.refresh_integrity_gate",
+                ),
+                "correlation_id": correlation,
+                "timestamp": published_at.isoformat(),
+            }
+            for entry_id, counts, correlation in [
+                (10, "400 to 1", None),
+                (11, "400 to 1", "restore-job"),
+                (12, "25 to 3", "other-job"),
+                (13, "25 to 3", "restore-job"),
+                (14, "25 to 3", "restore-job"),
+            ]
+        ]
+        db_path = tmp_path / "logs.db"
+        _create_logs_db(db_path)
+        with sqlite3.connect(db_path) as conn:
+            conn.executemany(
+                "INSERT INTO logs (id, timestamp, level, source, message, correlation_id) "
+                "VALUES (:id, :timestamp, :level, :source, :message, :correlation_id)",
+                entries,
+            )
+        monkeypatch.setattr(claims, "_CLAIMED_IDS", set())
+        client = cast(SyncClient, _FakeMcpClient(db_path))
+
+        admin = Mock()
+        admin.get_headers.return_value = {"Authorization": "Bearer fixture"}
+        monkeypatch.setattr(world, "wait_for_idle_catalog_refreshes", lambda *_: None)
+        monkeypatch.setattr(world, "catalog_write_lock", lambda *_: nullcontext())
+        monkeypatch.setattr(world, "_catalog_refreshed_after", lambda *_: True)
+        monkeypatch.setattr(world, "open_log_mark", lambda *_: claims.LogMark(9, now))
+        monkeypatch.setattr(
+            world, "utc_now", Mock(side_effect=[restored_at, published_at])
+        )
+        monkeypatch.setattr(
+            world,
+            "rest",
+            lambda *_args, **_kwargs: SimpleNamespace(status=200, body={"jobs": jobs}),
+        )
+        monkeypatch.setattr(
+            world,
+            "_published_catalog_snapshot",
+            Mock(side_effect=[catalog / "v_earlier", catalog / "v_restore"]),
+        )
+        monkeypatch.setattr(
+            world,
+            "count_collection_points",
+            Mock(side_effect=[{"voyage-code-3": 25}, {"voyage-code-3": 3}]),
+        )
+
+        snapshot = {"original.md": b"# Restored\n"}
+        world._restore_and_refresh(
+            world.WorldLedger(client, admin, catalog, Mock()), snapshot
+        )
+
+        assert world.snapshot_catalog(catalog) == snapshot
+
+        assert claims.claimed_ids() == {13}
+        audit = run_log_audit_gate(client, "fixture", 9, "Phase 3")
+        assert audit.passed is False
+        assert [entry["id"] for entry in audit.violations] == [10, 11, 12, 14]
 
     def test_gate_passes_when_no_new_warning(self):
         """

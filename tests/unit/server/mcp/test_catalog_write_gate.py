@@ -18,13 +18,21 @@ import hashlib
 import os
 import sys
 import threading
+from functools import partial
 from pathlib import Path
+from types import SimpleNamespace
 from typing import Any, Callable, Dict, Iterator, Tuple
 from unittest.mock import patch
 
 import pytest
 
+from code_indexer.global_repos.write_lock_manager import WriteLockManager
 from code_indexer.server.mcp.handlers import files as files_module
+from code_indexer.server.mcp.handlers._write_mode_marker import (
+    WRITE_MODE_OWNER,
+    renew_write_mode_lease,
+    write_marker,
+)
 from code_indexer.server.services import file_crud_service as crud_module
 from code_indexer.server.services.cidx_meta_access.file_doors import UNRESTRICTED
 from code_indexer.server.services.cidx_meta_access.history_policy import (
@@ -69,8 +77,12 @@ def env(tmp_path: Path) -> Iterator[CatalogFileDoorEnv]:
     (env.fx.root / "xray-patterns" / "__any__" / "hidden-link").symlink_to(
         env.fx.root / "xray-patterns" / CANARY, target_is_directory=True
     )
-    from tests.shared.real_write_mode import real_write_mode
-
+    locks = WriteLockManager(env.golden_root)
+    alias = CATALOG_ALIAS.removesuffix("-global")
+    token = "catalog-test-lease"
+    assert locks.acquire(alias, WRITE_MODE_OWNER, owner_token=token)
+    write_marker(env.golden_root, alias, str(env.fx.root), token)
+    scheduler = SimpleNamespace(write_lock_manager=locks)
     saved = dict(file_crud_service._global_write_exceptions)
     saved_golden = file_crud_service._golden_repos_dir
     file_crud_service.register_write_exception(CATALOG_ALIAS, env.fx.root)
@@ -80,12 +92,10 @@ def env(tmp_path: Path) -> Iterator[CatalogFileDoorEnv]:
             patch.object(
                 crud_module, "_get_activated_repo_manager", lambda: env.activations
             ),
-            real_write_mode(
+            patch.object(
                 file_crud_service,
-                env.golden_root,
-                "cidx-meta",
-                env.fx.root,
-                tmp_path / "write-mode-locks",
+                "_write_mode_lease_renewer",
+                partial(renew_write_mode_lease, scheduler),
             ),
         ):
             yield env

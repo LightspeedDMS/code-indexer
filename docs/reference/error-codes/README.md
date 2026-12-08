@@ -2,7 +2,7 @@
 
 # Error Codes
 
-The server error-code registry, `ERROR_REGISTRY` in `src/code_indexer/server/error_codes.py`, defines 911 codes across 15 subsystems: 104 have a description and 807 do not yet. Each subsystem has its own page.
+The server error-code registry, `ERROR_REGISTRY` in `src/code_indexer/server/error_codes.py`, defines 914 codes across 15 subsystems: 107 have a description and 807 do not yet. Each subsystem has its own page.
 
 ## Format
 
@@ -25,11 +25,11 @@ The registry is a catalogue. Each log call site writes its code into the message
 | [GIT](git.md) | Git operations | 75 | 3 |
 | [MCP](mcp.md) | MCP protocol and tools | 222 | 6 |
 | [MONITOR](monitor.md) | Self-monitoring | 6 | 6 |
-| [QUERY](query.md) | Query operations | 41 | 14 |
+| [QUERY](query.md) | Query operations | 42 | 15 |
 | [REPO](repo.md) | Repository management | 110 | 39 |
 | [SCIP](scip.md) | SCIP code intelligence | 47 | 0 |
 | [STORE](store.md) | Storage operations | 51 | 1 |
-| [SVC](svc.md) | Service operations | 51 | 12 |
+| [SVC](svc.md) | Service operations | 53 | 14 |
 | [TELEM](telem.md) | Telemetry | 30 | 2 |
 | [VALID](valid.md) | Validation | 35 | 2 |
 | [WEB](web.md) | Web routes and handlers | 69 | 3 |

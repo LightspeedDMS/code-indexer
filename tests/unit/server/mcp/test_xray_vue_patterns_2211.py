@@ -157,7 +157,7 @@ def _assert_pattern_finding(result: Dict[str, Any], name: str) -> None:
 
 @pytest.mark.parametrize("name", sorted(_PATTERNS))
 def test_mcp_xray_search_vue_pattern_reports_finding(vue_env, name):
-    from code_indexer.server.mcp.handlers.xray import handle_xray_search
+    from cidx_xray.server.mcp.xray import handle_xray_search
 
     body = vue_env.mcp(
         handle_xray_search,

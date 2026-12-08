@@ -111,7 +111,8 @@ def _run_harness(
                     "enabled": telemetry_enabled,
                     "export_traces": True,
                     **otlp_http_config(collector_endpoint),
-                }
+                },
+                "enabled_features": [],
             }
         )
     )

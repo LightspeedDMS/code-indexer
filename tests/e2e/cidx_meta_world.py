@@ -28,7 +28,7 @@ import time
 import uuid
 from contextlib import contextmanager
 from dataclasses import dataclass, field
-from datetime import datetime, timezone
+from datetime import datetime
 from pathlib import Path
 from typing import (
     Any,
@@ -43,9 +43,11 @@ from typing import (
     Tuple,
 )
 
-import httpx
-
 from code_indexer.global_repos.alias_lock_coordinator import AliasLockCoordinator
+from code_indexer.global_repos.refresh_integrity_gate import (
+    _LARGE_DROP_KEEPS_LESS_THAN,
+    count_collection_points,
+)
 from code_indexer.server.services.alias_lock_store.base import (
     AliasLockStore,
     LockOutcome,
@@ -59,7 +61,15 @@ from code_indexer.server.services.alias_lock_store.postgres_store import (
 from code_indexer.server.services.alias_lock_store.sqlite_store import (
     SqliteAliasLockStore,
 )
-from tests.e2e.helpers import GIT_SUBPROCESS_TIMEOUT, wait_for_job
+from tests.e2e.log_audit_claims import (
+    LogClaim,
+    LogWindow,
+    claim_expected_entries,
+    exact,
+    open_log_mark,
+    utc_now,
+)
+from tests.e2e.helpers import GIT_SUBPROCESS_TIMEOUT, SyncClient, wait_for_job
 from tests.e2e.server.conftest import AdminTokenProvider
 from tests.shared.cidx_meta_visibility_fixture import (
     ALPHA,
@@ -146,7 +156,7 @@ def _decode_item(item: Any) -> Any:
     return item
 
 
-def mcp(client: httpx.Client, headers: dict, tool: str, args: Dict[str, Any]) -> Reply:
+def mcp(client: SyncClient, headers: dict, tool: str, args: Dict[str, Any]) -> Reply:
     """Call one MCP tool; ``items`` holds every decoded content item, or the
     JSON-RPC error object when the dispatcher refused the call."""
     resp = client.post(
@@ -173,7 +183,7 @@ def mcp(client: httpx.Client, headers: dict, tool: str, args: Dict[str, Any]) ->
 
 
 def rest(
-    client: httpx.Client, method: str, path: str, headers: dict, **kwargs: Any
+    client: SyncClient, method: str, path: str, headers: dict, **kwargs: Any
 ) -> Reply:
     resp = client.request(method, path, headers=headers, **kwargs)
     try:
@@ -281,7 +291,7 @@ class WorldLedger:
     """What provisioning created, recorded as it goes, so a failed setup and
     the teardown remove exactly that."""
 
-    client: httpx.Client
+    client: SyncClient
     admin: HeaderSource
     catalog_root: Path
     # The server's alias lock store, where the teardown takes the catalog lock.
@@ -298,12 +308,12 @@ class WorldLedger:
 
 @dataclass
 class CatalogWorld:
-    client: httpx.Client
+    client: SyncClient
     admin: HeaderSource
     restricted: HeaderSource
     restricted_password: str
     group_id: str
-    web_client_factory: Callable[[], httpx.Client]
+    web_client_factory: Callable[[], SyncClient]
     catalog_root: Path
     ledger: WorldLedger
     # (sent at, X-Correlation-ID) of every door call, for log claims.
@@ -352,7 +362,7 @@ def _token(source: HeaderSource) -> str:
     return str(source.get_headers()["Authorization"]).split(" ", 1)[1]
 
 
-def _wait_completed(client: httpx.Client, admin: HeaderSource, job_id: str) -> None:
+def _wait_completed(client: SyncClient, admin: HeaderSource, job_id: str) -> None:
     job = wait_for_job(
         client,
         job_id,
@@ -493,8 +503,14 @@ def restore_catalog(
     those paths since *base_head* is committed back
     (``_commit_world_paths``)."""
     with catalog_write_lock(catalog_root, lock_store, lock_wait_seconds):
-        touched = _restore_files(catalog_root, snapshot)
-        _commit_world_paths(catalog_root, base_head, touched)
+        _restore_catalog_contents(catalog_root, snapshot, base_head)
+
+
+def _restore_catalog_contents(
+    catalog_root: Path, snapshot: Dict[str, bytes], base_head: Optional[str]
+) -> None:
+    touched = _restore_files(catalog_root, snapshot)
+    _commit_world_paths(catalog_root, base_head, touched)
 
 
 def _restore_files(catalog_root: Path, snapshot: Dict[str, bytes]) -> List[str]:
@@ -571,7 +587,7 @@ def seed_catalog(catalog_root: Path) -> None:
         )
 
 
-def refresh_catalog(client: httpx.Client, admin: HeaderSource) -> None:
+def refresh_catalog(client: SyncClient, admin: HeaderSource) -> str | None:
     """Refresh the catalog through REST and wait for its job."""
     reply = rest(
         client,
@@ -581,11 +597,13 @@ def refresh_catalog(client: httpx.Client, admin: HeaderSource) -> None:
     )
     assert reply.status == 202, f"catalog refresh: {reply.snippet()}"
     job_id = reply.body.get("job_id") if isinstance(reply.body, dict) else None
-    if job_id:
+    if isinstance(job_id, str) and job_id:
         _wait_completed(client, admin, job_id)
+        return job_id
+    return None
 
 
-def refresh_catalog_until_served(client: httpx.Client, admin: HeaderSource) -> None:
+def refresh_catalog_until_served(client: SyncClient, admin: HeaderSource) -> None:
     """Refresh the catalog, then wait until an admin full-text search serves
     the seeded content (the refresh publishes a new snapshot).  Registering
     repositories starts catalog refreshes of its own: never submit a second
@@ -641,7 +659,7 @@ def _create_restricted_user(ledger: WorldLedger) -> tuple[str, str]:
 
 
 def _login_provider(
-    client: httpx.Client, username: str, password: str
+    client: SyncClient, username: str, password: str
 ) -> AdminTokenProvider:
     def _login() -> tuple[str, Optional[str]]:
         resp = client.post(
@@ -658,11 +676,11 @@ def _login_provider(
 
 
 def provision_catalog_world(
-    client: httpx.Client,
+    client: SyncClient,
     admin: HeaderSource,
     catalog_root: Path,
     work_dir: Path,
-    web_client_factory: Callable[[], httpx.Client],
+    web_client_factory: Callable[[], SyncClient],
     lock_store: AliasLockStore,
 ) -> CatalogWorld:
     """Build the world through the front door on a server that does not
@@ -735,25 +753,117 @@ def _delete_group(ledger: WorldLedger, group_id: str) -> None:
     assert reply.ok, f"delete_group: {reply.snippet()}"
 
 
+def _catalog_restore_shrink(
+    catalog_root: Path, collection: str, before: int, after: int
+) -> LogClaim:
+    index_path = catalog_root / ".code-indexer" / "index"
+    return exact(
+        "code_indexer.global_repos.refresh_integrity_gate",
+        f"Refresh shrank {collection} from {before} to {after} points in {index_path}"
+        " -- publishing, but verify the repository really lost that much.",
+    )
+
+
+def _claim_catalog_restore_shrinks(
+    client: SyncClient,
+    token: str,
+    catalog_root: Path,
+    window: LogWindow,
+    before: Dict[str, int],
+    after: Dict[str, int],
+) -> None:
+    expected = [
+        _catalog_restore_shrink(catalog_root, name, before[name], points)
+        for name, points in after.items()
+        if name in before and 0 < points < before[name] * _LARGE_DROP_KEEPS_LESS_THAN
+    ]
+    claim_expected_entries(client, token, window, expected)
+
+
+def _published_catalog_snapshot(client: SyncClient, admin: HeaderSource) -> Path:
+    reply = mcp(
+        client,
+        admin.get_headers(),
+        "repository_status",
+        {"alias": CATALOG_GLOBAL, "detail": "stats"},
+    )
+    assert reply.ok, f"repository_status: {reply.snippet()}"
+    return Path(reply.body["statistics"]["path"])
+
+
+def _settled_restore_job(
+    client: SyncClient,
+    admin: HeaderSource,
+    restored_at: datetime,
+    snapshot: Path,
+    requested_job_id: str | None,
+) -> str | None:
+    listing = rest(
+        client,
+        "GET",
+        "/api/jobs",
+        admin.get_headers(),
+        params={"status": "completed", "limit": 100},
+    )
+    assert listing.status == 200, f"job listing: {listing.snippet()}"
+    publications = []
+    for job in listing.body["jobs"]:
+        result = job.get("result") or {}
+        started = result.get("source_indexing_started_at")
+        if (
+            job["operation_type"] == "global_repo_refresh"
+            and result.get("alias") == CATALOG_GLOBAL
+            and result.get("message") == "Refresh complete"
+            and result.get("covered_source") is True
+            and isinstance(started, str)
+            and datetime.fromisoformat(started.replace("Z", "+00:00")) > restored_at
+        ):
+            publications.append(job)
+    if len(publications) != 1:
+        return None
+    (publisher,) = publications
+    job_id = str(publisher["job_id"])
+    if publisher["result"].get("published_snapshot") != snapshot.name:
+        return None
+    if requested_job_id is not None and job_id != requested_job_id:
+        return None
+    return job_id
+
+
 def _restore_and_refresh(ledger: WorldLedger, snapshot: Dict[str, bytes]) -> None:
-    # Removing a repository refreshes the catalog on its own, deferred by the
-    # server's debounce: a refresh starting after the restore publishes it.
-    # Only when none comes within the debounce window is one submitted, so a
-    # second refresh is never submitted while one runs.  A refresh starting
-    # while the restore holds the catalog write lock skips, so only one
-    # starting after the restore released it counts.
     client, admin = ledger.client, ledger.admin
     wait_for_idle_catalog_refreshes(client, admin)
-    restore_catalog(
-        ledger.catalog_root, ledger.lock_store, snapshot, ledger.catalog_head
-    )
-    restored_at = datetime.now(timezone.utc)
+    token = _token(admin)
+    mark = open_log_mark(client, token)
+    with catalog_write_lock(ledger.catalog_root, ledger.lock_store):
+        # ^ order read published counts after acquiring the restore lock => queued publication cannot change the baseline before restore
+        before = count_collection_points(
+            _published_catalog_snapshot(client, admin) / ".code-indexer" / "index"
+        )
+        _restore_catalog_contents(ledger.catalog_root, snapshot, ledger.catalog_head)
+        restored_at = utc_now()
+    requested_job_id = None
     if not _catalog_refreshed_after(
         client, admin, restored_at, CATALOG_DEBOUNCE_GRACE_SECONDS
     ):
         wait_for_idle_catalog_refreshes(client, admin)
-        refresh_catalog(client, admin)
+        requested_job_id = refresh_catalog(client, admin)
+        if not requested_job_id:
+            return
     wait_for_idle_catalog_refreshes(client, admin)
+    published = _published_catalog_snapshot(client, admin)
+    job_id = _settled_restore_job(
+        client, admin, restored_at, published, requested_job_id
+    )
+    if job_id:
+        _claim_catalog_restore_shrinks(
+            client,
+            token,
+            ledger.catalog_root,
+            LogWindow(mark.after_id, restored_at, utc_now(), frozenset({job_id})),
+            before,
+            count_collection_points(published / ".code-indexer" / "index"),
+        )
 
 
 def cleanup_steps(ledger: WorldLedger) -> List[CleanupStep]:
@@ -782,7 +892,7 @@ def cleanup_steps(ledger: WorldLedger) -> List[CleanupStep]:
     return steps
 
 
-def wait_for_idle_catalog_refreshes(client: httpx.Client, admin: HeaderSource) -> None:
+def wait_for_idle_catalog_refreshes(client: SyncClient, admin: HeaderSource) -> None:
     """Wait until no repository refresh job is pending or running."""
     deadline = time.monotonic() + JOB_TIMEOUT_SECONDS
     while time.monotonic() < deadline:
@@ -807,7 +917,7 @@ def wait_for_idle_catalog_refreshes(client: httpx.Client, admin: HeaderSource) -
     raise TimeoutError("catalog refresh jobs still running")
 
 
-def _catalog_last_refresh(client: httpx.Client, admin: HeaderSource) -> datetime:
+def _catalog_last_refresh(client: SyncClient, admin: HeaderSource) -> datetime:
     reply = mcp(
         client, admin.get_headers(), "repository_status", {"alias": CATALOG_GLOBAL}
     )
@@ -817,7 +927,7 @@ def _catalog_last_refresh(client: httpx.Client, admin: HeaderSource) -> datetime
 
 
 def _catalog_refreshed_after(
-    client: httpx.Client, admin: HeaderSource, since: datetime, within: float
+    client: SyncClient, admin: HeaderSource, since: datetime, within: float
 ) -> bool:
     """Whether the catalog's last refresh passes *since* within *within* s."""
     deadline = time.monotonic() + within
@@ -829,7 +939,7 @@ def _catalog_refreshed_after(
 
 
 def wait_for_catalog_refresh_after(
-    client: httpx.Client, admin: HeaderSource, since: datetime
+    client: SyncClient, admin: HeaderSource, since: datetime
 ) -> None:
     """Wait until the catalog was refreshed after *since* (the refresh a
     catalog write starts, possibly deferred) and no refresh is running."""
@@ -857,7 +967,7 @@ def covering_catalog_refresh(jobs: Sequence[Dict[str, Any]], since: datetime) ->
 
 
 def wait_for_catalog_refresh_covering(
-    client: httpx.Client, admin: HeaderSource, since: datetime
+    client: SyncClient, admin: HeaderSource, since: datetime
 ) -> None:
     """Wait until a catalog refresh created after *since* covered the
     catalog source and no refresh is running.  Unlike
@@ -896,7 +1006,7 @@ def refresh_in_progress_refusal(error: str) -> Optional[str]:
     return match.group(1) if match else None
 
 
-def web_session(world: CatalogWorld, username: str, password: str) -> httpx.Client:
+def web_session(world: CatalogWorld, username: str, password: str) -> SyncClient:
     """A fresh client (own cookie jar) logged in to the Web UI."""
     client = world.web_client_factory()
     page = client.get("/login")

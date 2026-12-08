@@ -79,16 +79,21 @@ step logs a WARNING or ERROR and the deployment continues.
 Each self-heal step is idempotent: it checks the current state and changes it only when it differs, so it repairs
 nodes provisioned by older installers.
 
+When the bridge first deploys this release, it can import the new updater before the in-tree distributions
+are installed. It records `pending_restart` and requests an updater restart. The fresh process picks up
+that status (or an earlier `failed` status), retries through case 1 and installs the distributions in step 2.
+The server app loads the installed packages when it uses their capabilities.
+
 | # | Step (method) | What it ensures | Fatal |
 |---|---------------|-----------------|-------|
 | 0 | `TMPDIR` | Sets `TMPDIR` for all child processes (the unit runs with `PrivateTmp=yes`) | - |
 | 1 | `git_pull()` | Fetch the exact commit, check it with each unit's pip, check the running interpreters, then fast-forward to the verified commit (see [Publishing a release](#publishing-a-release)) | yes |
-| 1.1 | self-restart | If the pull changed the auto-updater's own code: import-tests the new `run_once`, writes status `pending_restart` and the `pending-redeploy` marker, restarts `cidx-auto-update`, and returns. The next run (case 1) finishes the deployment on the new code. If the import test fails, the status becomes `failed` and nothing restarts | - |
+| 1.1 | self-restart | If the fast-forward changed the auto-updater's own code, installs the release with `pip install -e '.[cluster]'` using the updater unit's Python and account, then import-tests the new `run_once` with the same identity. On success it writes status `pending_restart` and the `pending-redeploy` marker, restarts `cidx-auto-update`, and returns. The next run (case 1) finishes the deployment on the new code. If the install or smoke import fails, the status becomes `failed` and nothing restarts | - |
 | 1.5 | `git_submodule_update()` | `third_party/hnswlib` submodule is initialized (falls back to a standalone clone under `/var/tmp/cidx-hnswlib`) | no |
 | 1.6 | `_build_hnswlib_with_fallback()` | The custom hnswlib fork is built into the server's Python (skipped when the submodule commit equals the last built one) | yes |
 | 1.7 | `_ensure_cli_hnswlib_capability()` | Verifies or repairs the custom fork in a separate Python environment used by bare `cidx` on the server's PATH (see [Custom hnswlib Build](hnswlib-custom-build.md)) | no |
 | 1.8 | `_ensure_cli_dependencies_synced()` | Synchronizes dependencies in that separate CLI environment. Step 2 handles a shared server and CLI environment | no |
-| 2 | `pip_install()` | The package and its dependencies are installed into the server's Python | yes |
+| 2 | `pip_install()` | Installs the package and its dependencies using the server unit's Python and account with `pip install -e '.[cluster]'`. Pip builds and installs regular copies of the root project's in-tree path dependencies under `packages/`, including `cidx-sdk`, so a change there lands on the next deploy even when its version is unchanged. The installer uses the same extras | yes |
 | 3 | `_ensure_launch_config("DEPLOY")` | `cidx-server` `ExecStart` `--host/--port/--workers` match `applied_launch.json`; when that file is missing the live `ExecStart` is preserved | no |
 | 4 | `_ensure_cidx_repo_root()` | `CIDX_REPO_ROOT` in the `cidx-server` unit | no |
 | 5 | `_ensure_git_safe_directory()` | git `safe.directory` entry for the `cidx-server` unit's `WorkingDirectory` (the checkout), for the unit's `User=` | no |
@@ -164,7 +169,7 @@ the next tick.
 
 ## Python runtime
 
-The bridge runs on Python 3.9. The following integration release requires Python 3.10 through 3.12.
+The preceding bridge release runs on Python 3.9. This release requires Python 3.10 through 3.12.
 At the start of each tick, systemd reports the two units' effective `ExecStart`, including drop-ins. For a
 bare command, resolution uses `ExecSearchPath=` when configured, otherwise `systemd-path search-binaries-default`.
 `Environment=PATH` controls lookup of commands that the server launches, including bare `cidx`.

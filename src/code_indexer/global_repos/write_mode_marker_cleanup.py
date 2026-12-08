@@ -1,4 +1,4 @@
-"""Cleanup of one write-mode marker (``golden_repos_dir/.write_mode/{alias}.json``).
+"""Lease-safe write-mode marker cleanup and local file compare-delete.
 
 The marker lives on shared storage, so a live write-mode session of another
 node or worker survives this process's restart. A marker's lock is released
@@ -12,18 +12,31 @@ marker, and only that exact marker is ever removed.
 
 from __future__ import annotations
 
-import json
+import itertools
 import logging
 import os
 import time
 import uuid
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Any, Callable, Optional
+from typing import TYPE_CHECKING, Callable, Iterator, Optional
+
+if TYPE_CHECKING:
+    from .write_mode_markers import WriteModeMarkers
 
 logger = logging.getLogger(__name__)
 
 WRITE_MODE_OWNER = "mcp_write_mode"
+
+#: Claim files one sweep examines (each costs a stat, maybe an unlink, on
+#: shared storage); a backlog drains over later scheduler ticks.
+CLAIMS_PER_SWEEP = 100
+MARKERS_PER_BATCH = 100
+
+
+def marker_owner_token(document: Optional[dict]) -> Optional[str]:
+    token = document.get("owner_token") if document else None
+    return token if isinstance(token, str) and token else None
 
 
 def _older_than(content: Optional[dict], ttl_seconds: float, name: str) -> bool:
@@ -43,10 +56,11 @@ def _older_than(content: Optional[dict], ttl_seconds: float, name: str) -> bool:
     return (datetime.now(timezone.utc) - moment).total_seconds() > ttl_seconds
 
 
-def remove_marker_if_unchanged(marker_path: Path, evaluated: str) -> bool:
+def remove_marker_if_unchanged(marker_path: Path, evaluated: bytes | str) -> bool:
     """Remove the marker only if it still holds the evaluated content: claim
     it by an atomic rename, compare, and restore it without clobbering a
     newer marker when a new session replaced it meanwhile."""
+    expected = evaluated.encode() if isinstance(evaluated, str) else evaluated
     claimed = marker_path.with_name(f".{marker_path.name}.cleanup-{uuid.uuid4().hex}")
     try:
         os.rename(marker_path, claimed)
@@ -56,101 +70,79 @@ def remove_marker_if_unchanged(marker_path: Path, evaluated: str) -> bool:
         # ^ why sweep_leftover_claims ages a claim from the claim, not from the marker's write
         os.utime(claimed)
     except OSError as exc:
-        logger.warning(f"Could not touch marker claim {claimed.name}: {exc}")
+        logger.warning(
+            "Could not touch write-mode marker claim (%s)", type(exc).__name__
+        )
+    matched = False
     try:
-        if claimed.read_text() == evaluated:
-            return True
-        try:
-            os.link(claimed, marker_path)
-        except FileExistsError:
-            pass  # an even newer marker is already in place
-        logger.info(f"Write mode marker {marker_path.name} changed; kept the new one")
-        return False
+        matched = claimed.read_bytes() == expected
     finally:
+        if not matched:
+            try:
+                os.link(claimed, marker_path)
+            except FileExistsError:
+                pass
         claimed.unlink(missing_ok=True)
+    return matched
 
 
-def sweep_leftover_claims(write_mode_dir: Path, ttl_seconds: float) -> None:
-    """Remove claim files a crashed cleanup left behind (renamed, never
-    unlinked) once they are older than the marker TTL."""
-    for claimed in write_mode_dir.glob(".*.json.cleanup-*"):
+def scan_directory(directory: Path) -> Iterator[os.DirEntry[str]]:
+    try:
+        entries = os.scandir(directory)
+    except FileNotFoundError:
+        return
+    with entries:
+        yield from entries
+
+
+def sweep_leftover_claims(
+    write_mode_dir: Path,
+    ttl_seconds: float,
+    claims: Optional[Iterator[os.DirEntry[str]]] = None,
+) -> Optional[Iterator[os.DirEntry[str]]]:
+    """Examine a bounded batch and return the scan position for the next pass."""
+    entries = claims if claims is not None else scan_directory(write_mode_dir)
+    batch = list(itertools.islice(entries, CLAIMS_PER_SWEEP))
+    for entry in batch:
+        if not entry.name.startswith(".") or ".json.cleanup-" not in entry.name:
+            continue
         try:
-            modified = claimed.stat().st_mtime
+            if time.time() - entry.stat().st_mtime > ttl_seconds:
+                Path(entry.path).unlink(missing_ok=True)
+                logger.info("Removed leftover write mode marker claim %s", entry.name)
         except FileNotFoundError:
             continue
-        # ^ why a claim that may still be restored holds a marker written after the evaluating read => fresh mtime
-        if time.time() - modified > ttl_seconds:
-            claimed.unlink(missing_ok=True)
-            logger.info(f"Removed leftover write mode marker claim {claimed.name}")
+        except PermissionError:
+            logger.warning(
+                "Permission denied cleaning a leftover write-mode marker claim"
+            )
+    return entries if len(batch) == CLAIMS_PER_SWEEP else None
 
 
 def cleanup_write_mode_marker(
-    marker_path: Path,
+    markers: WriteModeMarkers,
     alias: str,
     *,
     force: bool,
     ttl_seconds: float,
     is_locked: Callable[[str], bool],
-    release: Callable[..., Any],
+    release: Callable[..., bool],
 ) -> None:
-    """Release a gone holder's write-mode lock and remove its marker.
-
-    ``force`` (startup) skips only the marker-age filter; it never releases a
-    lock that still has a live holder."""
-    try:
-        evaluated = marker_path.read_text()
-    except FileNotFoundError:
+    """Release a stale holder by its recorded token and compare-delete its marker."""
+    snapshot = markers.snapshot(alias)
+    if snapshot is None:
         return
-    try:
-        parsed = json.loads(evaluated)
-        content = parsed if isinstance(parsed, dict) else None
-    except ValueError:
-        content = None
-    if not force and not _older_than(content, ttl_seconds, marker_path.name):
+    if not force and not _older_than(snapshot.document, ttl_seconds, alias):
         return
     if is_locked(alias):
-        logger.debug(f"Write mode marker {marker_path.name}: lock has a live holder")
         return
-    token = (content.get("owner_token") or None) if content else None
+    token = marker_owner_token(snapshot.document)
     if token is None:
-        logger.warning(f"Write mode marker {marker_path.name} has no lock token")
-    if not release(alias, WRITE_MODE_OWNER, owner_token=token):
+        logger.warning("Write mode marker %r has no lock token", alias)
+    elif not release(alias, WRITE_MODE_OWNER, owner_token=token):
         logger.warning(
-            f"Keeping write mode marker {marker_path.name}: release of its lock "
-            f"was refused (another holder owns it or its lease was renewed)"
+            "Keeping write mode marker %r: its lock release was refused", alias
         )
         return
-    if remove_marker_if_unchanged(marker_path, evaluated):
-        logger.info(
-            f"Cleaned up write mode marker {marker_path.name} (alias={alias!r})"
-        )
-
-
-def cleanup_write_mode_markers(
-    write_mode_dir: Path,
-    *,
-    force: bool,
-    ttl_seconds: float,
-    is_locked: Callable[[str], bool],
-    release: Callable[..., Any],
-) -> None:
-    """Clean every marker in ``write_mode_dir`` (one failure never stops the
-    sweep), then remove leftover claims."""
-    if not write_mode_dir.exists():
-        return
-    for marker_path in write_mode_dir.glob("*.json"):
-        try:
-            cleanup_write_mode_marker(
-                marker_path,
-                marker_path.stem,
-                force=force,
-                ttl_seconds=ttl_seconds,
-                is_locked=is_locked,
-                release=release,
-            )
-        except Exception as exc:
-            logger.warning(
-                f"Unexpected error cleaning write mode marker {marker_path.name}: "
-                f"{type(exc).__name__}: {exc}"
-            )
-    sweep_leftover_claims(write_mode_dir, ttl_seconds)
+    if markers.remove_if_unchanged(alias, snapshot):
+        logger.info("Cleaned up write mode marker %r", alias)

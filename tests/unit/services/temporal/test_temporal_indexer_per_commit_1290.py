@@ -396,8 +396,9 @@ class TestPerCommitPipelineWiring:
 
 
 class TestNeverIndexedPathReporting:
+    @pytest.mark.parametrize("through_git_seam", [False, True])
     def test_shard_batch_names_five_skipped_paths_then_counts_the_rest(
-        self, tmp_path, fake_embedder, caplog
+        self, tmp_path, fake_embedder, caplog, through_git_seam
     ):
         import logging
         import os
@@ -417,6 +418,10 @@ class TestNeverIndexedPathReporting:
             _run_git(["commit", "-q", "-m", f"bad {i}"], repo)
 
         indexer, _ = _make_indexer(repo, tmp_path / "index")
+        if through_git_seam:
+            from code_indexer.server.storage.shared.git_backend import local_git_backend
+
+            indexer._git_backend = local_git_backend()
         logger_name = "code_indexer.services.temporal.commit_aggregator"
         with caplog.at_level(logging.WARNING, logger=logger_name):
             indexer.index_commits()

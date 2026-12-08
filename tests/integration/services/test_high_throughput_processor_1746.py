@@ -35,7 +35,6 @@ import numpy as np
 import pytest
 
 from code_indexer.config import Config
-from code_indexer.indexing.fixed_size_chunker import FixedSizeChunker
 from code_indexer.services.embedding_provider import (
     BatchEmbeddingResult,
     EmbeddingProvider,
@@ -45,24 +44,7 @@ from code_indexer.services.high_throughput_processor import HighThroughputProces
 from code_indexer.storage.filesystem_vector_store import FilesystemVectorStore
 from code_indexer.storage.sqlite_chunk_store import ChunkStoreUnavailableError
 
-
-class _CountingFixedSizeChunker(FixedSizeChunker):
-    """Real FixedSizeChunker subclass (not a mock/monkeypatch) that records
-    every chunk_file() call and adds a small artificial delay, then
-    delegates to the real algorithm via super(). Used to instrument how
-    many files actually reach the chunking pipeline without replacing the
-    real chunking behavior."""
-
-    def __init__(self, config, calls: List[Path], delay_seconds: float) -> None:
-        super().__init__(config)
-        self._calls = calls
-        self._delay_seconds = delay_seconds
-
-    def chunk_file(self, file_path: Path, repo_root: Optional[Path] = None):
-        self._calls.append(file_path)
-        time.sleep(self._delay_seconds)
-        return super().chunk_file(file_path, repo_root=repo_root)
-
+from tests.integration.services.chunker_fakes import CountingFixedSizeChunker
 
 VECTOR_DIM = 8
 FAKE_MODEL_TOKEN_LIMIT = 120_000
@@ -223,8 +205,8 @@ class TestBug1746Change2StopBatchOnFatalChunkStoreError:
             # fixed batch-stop behavior finishes in a small, bounded number
             # of files regardless of NUM_FILES.
             chunk_file_calls: List[Path] = []
-            processor.fixed_size_chunker = _CountingFixedSizeChunker(
-                config, chunk_file_calls, PER_FILE_DELAY_SECONDS
+            processor.fixed_size_chunker = CountingFixedSizeChunker(
+                config, chunk_file_calls, delay_seconds=PER_FILE_DELAY_SECONDS
             )
 
             start = time.time()

@@ -7,7 +7,7 @@ from unittest.mock import patch
 
 import pytest
 
-from code_indexer.server.wiki.wiki_service import WikiService
+from cidx_wiki.server.wiki_service import WikiService
 
 
 @pytest.fixture
@@ -84,6 +84,20 @@ class TestWikiServiceFrontMatter:
         assert metadata.get("author") == "Tester"
         assert "Body text here" in body
         assert "---" not in body
+
+    def test_unparsable_front_matter_logs_one_plain_warning(self, svc, caplog):
+        content = "---\ntitle: [unclosed\n---\nBody"
+        with caplog.at_level("WARNING", logger="cidx_wiki.server.wiki_service"):
+            metadata, body = svc._strip_front_matter(content)
+        assert (metadata, body) == ({}, content)
+        (record,) = [
+            r for r in caplog.records if r.name == "cidx_wiki.server.wiki_service"
+        ]
+        assert record.levelname == "WARNING"
+        assert record.getMessage() == (
+            "Failed to parse front matter, treating as plain content"
+        )
+        assert record.exc_info is None
 
     def test_handles_importerror_as_well_as_modulenotfounderror(self, svc):
         """Bug #302: ImportError (parent of ModuleNotFoundError) must also be caught."""

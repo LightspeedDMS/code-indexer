@@ -5,7 +5,7 @@ import subprocess
 from pathlib import Path
 
 from code_indexer.server.services.xray_pattern_names import is_storable_pattern_name
-from code_indexer.server.services.xray_pattern_service import XrayPatternService
+from cidx_xray.server.pattern_service import XrayPatternService
 
 # ^ invariant staged as `.<name>.yaml.XXXXXXXX.tmp`; 236 + 19 bytes = the 255-byte filename limit
 _LONGEST = "n" * 236

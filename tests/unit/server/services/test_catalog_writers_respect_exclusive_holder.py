@@ -37,7 +37,7 @@ from code_indexer.server.services.memory_store_service import (
     MemoryStoreService,
     RateLimitError,
 )
-from code_indexer.server.services.xray_pattern_service import XrayPatternService
+from cidx_xray.server.pattern_service import XrayPatternService
 from tests.fixtures.refresh_scheduler_stores import real_metadata_store
 
 CATALOG = "cidx-meta"

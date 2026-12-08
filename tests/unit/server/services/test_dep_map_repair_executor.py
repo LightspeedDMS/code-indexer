@@ -39,7 +39,7 @@ from tests.unit.server.services.test_dep_map_health_detector import (
 
 def _get_health_detector():
     """Import DepMapHealthDetector -- real instance, no mocking."""
-    from code_indexer.server.services.dep_map_health_detector import (
+    from cidx_depmap.server.dep_map_health_detector import (
         DepMapHealthDetector,
     )
 
@@ -48,14 +48,14 @@ def _get_health_detector():
 
 def _get_index_regenerator():
     """Import IndexRegenerator -- real instance, no mocking."""
-    from code_indexer.server.services.dep_map_index_regenerator import IndexRegenerator
+    from cidx_depmap.server.dep_map_index_regenerator import IndexRegenerator
 
     return IndexRegenerator()
 
 
 def _get_executor(domain_analyzer=None, journal_callback=None):
     """Build a DepMapRepairExecutor with real health detector and index regenerator."""
-    from code_indexer.server.services.dep_map_repair_executor import (
+    from cidx_depmap.server.dep_map_repair_executor import (
         DepMapRepairExecutor,
     )
 
@@ -346,6 +346,21 @@ class TestRepairOrphanRemoved:
 
         assert not orphan1.exists()
         assert not orphan2.exists()
+
+    def test_missing_orphan_filename_does_not_stop_repair(self, tmp_path):
+        from cidx_depmap.server.dep_map_health_detector import Anomaly
+
+        make_domains_json(tmp_path, [])
+        make_index_md(tmp_path)
+        orphan = tmp_path / "old-domain.md"
+        orphan.write_text("orphan")
+        health_report = _get_health_detector().detect(tmp_path)
+        health_report.anomalies.insert(0, Anomaly(type="orphan_domain_file"))
+
+        result = _get_executor().execute(tmp_path, health_report)
+
+        assert not orphan.exists()
+        assert "removed orphan: old-domain.md" in result.fixed
 
 
 # ─────────────────────────────────────────────────────────────────────────────
@@ -1080,7 +1095,7 @@ Additional integration tests verify backward compatibility on every release.
         result = executor.execute(tmp_path, health_report)
 
         # All MAX_DOMAIN_RETRIES attempts must have been made
-        from code_indexer.server.services.dep_map_repair_executor import (
+        from cidx_depmap.server.dep_map_repair_executor import (
             DepMapRepairExecutor,
         )
 
@@ -1534,7 +1549,7 @@ class TestPhase1SkipsFrontmatterJsonMismatch1259:
         "does this anomaly need Claude CLI re-analysis" set) must exclude it while
         keeping every other repairable anomaly type.
         """
-        from code_indexer.server.services.dep_map_health_detector import (
+        from cidx_depmap.server.dep_map_health_detector import (
             PHASE1_REANALYSIS_ANOMALY_TYPES,
             REPAIRABLE_ANOMALY_TYPES,
         )

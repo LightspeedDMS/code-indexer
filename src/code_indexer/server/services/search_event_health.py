@@ -9,6 +9,8 @@ import logging
 import time
 from typing import Any, Dict, List, Optional
 
+from starlette.datastructures import State
+
 from code_indexer.server.models.api_models import SearchEventLogHealthInfo
 from code_indexer.server.utils.runtime_node_id import resolve_runtime_node_id
 
@@ -34,18 +36,19 @@ def search_event_health_info(writer: Any) -> Optional[SearchEventLogHealthInfo]:
     )
 
 
-def process_search_event_health() -> Optional[SearchEventLogHealthInfo]:
+def process_search_event_health(
+    state: Optional[State] = None,
+) -> Optional[SearchEventLogHealthInfo]:
     """The serving process's drop count (the server app's writer), or None
     when it has no running writer. Never raises: a read failure is logged
     and reports None, so no health surface can fail on it."""
     try:
-        from ..app import app as _server_app
+        if state is None:
+            from ..app import app as _server_app
 
-        # app comes from app.py's lazy module __getattr__, so mypy's type for it
-        # depends on import-cycle check order; bind it as Any explicitly.
-        server_app: Any = _server_app
-
-        writer = getattr(server_app.state, "search_event_log_writer", None)
+            server_app: Any = _server_app
+            state = server_app.state
+        writer = getattr(state, "search_event_log_writer", None)
         return search_event_health_info(writer)
     except Exception as exc:
         logger.warning(

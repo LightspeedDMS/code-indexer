@@ -40,6 +40,7 @@ from code_indexer.server.auth.dependencies import get_current_user
 from code_indexer.server.auth.user_manager import User, UserRole
 from code_indexer.server.services.file_crud_service import file_crud_service
 
+
 _TEST_ALIAS = "bug1704-write-exception-global"
 _TEST_ALIAS_WITHOUT_GLOBAL = "bug1704-write-exception"
 

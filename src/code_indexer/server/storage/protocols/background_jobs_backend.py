@@ -115,6 +115,13 @@ class BackgroundJobsBackend(Protocol):
 
     def cleanup_orphaned_jobs_on_startup(self) -> int: ...
 
+    def has_active_repo_job(
+        self,
+        aliases: tuple[str, str],
+        operations: tuple[str, ...],
+        operation_prefix: str,
+    ) -> bool: ...
+
     def find_active_job_by_type_and_alias(
         self,
         operation_type: str,

@@ -2,6 +2,7 @@ import contextvars
 from dataclasses import dataclass
 from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple
 
+from code_indexer.kernel.capabilities import XRayEvaluator as XRayEvaluator
 from code_indexer.server.services import search_event_outcomes as outcomes
 from code_indexer.server.services.xray_execution_audit import record_xray_execution
 from code_indexer.server.services.xray_evaluator_sources import (
@@ -10,13 +11,6 @@ from code_indexer.server.services.xray_evaluator_sources import (
     EvaluatorSource,
     evaluator_source,
 )
-
-
-@dataclass(frozen=True)
-class XRayEvaluator:
-    # ^ invariant source = the exact code handed to the engine; pattern_name None => inline or default
-    source: str
-    pattern_name: Optional[str] = None
 
 
 @dataclass(frozen=True)

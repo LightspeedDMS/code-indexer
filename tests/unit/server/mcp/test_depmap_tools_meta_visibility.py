@@ -29,6 +29,10 @@ from tests.shared.cidx_meta_visibility_fixture import (
     add_depmap_extension,
     build_cidx_meta_fixture,
 )
+from tests.unit.server._depmap_feature import (
+    depmap_started,
+    depmap_tools_installed,
+)
 from tests.unit.server.mcp.conftest import extract_mcp_data
 from tests.unit.server.mcp.depmap_visibility_support import (
     SIX_CALLS,
@@ -51,9 +55,16 @@ def fx(tmp_path_factory: pytest.TempPathFactory) -> CidxMetaFixture:
 
 
 @pytest.fixture
-def server(fx: CidxMetaFixture) -> Iterator[SimpleNamespace]:
+def server(fx: CidxMetaFixture, bind_server_app_attr) -> Iterator[SimpleNamespace]:
     with pytest.MonkeyPatch.context() as monkeypatch:
-        yield build_depmap_server(monkeypatch, fx)
+        state = build_depmap_server(monkeypatch, fx)
+        state.group_manager = fx.group_manager
+        bind_server_app_attr("app", SimpleNamespace(state=state))
+        with (
+            depmap_tools_installed(),
+            depmap_started(state.dependency_map_service, state),
+        ):
+            yield state
 
 
 def _restricted(key: str) -> Dict[str, Any]:

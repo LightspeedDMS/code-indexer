@@ -18,7 +18,9 @@ follow-up) -- see its docstring below.
 import logging
 import threading
 import time
-from typing import Optional
+from typing import Any, Dict, Optional
+
+from starlette.datastructures import State
 
 from fastapi import (
     FastAPI,
@@ -31,9 +33,14 @@ from fastapi.responses import JSONResponse
 
 from ..models.api_models import HealthCheckResponse, HealthStatus
 from ..auth import dependencies
+from ..features.registry import (
+    degraded_reasons as feature_degraded_reasons,
+    feature_health_payload,
+)
 from ..logging_utils import format_error_log
 from ..services import audit_capture
-from ..services.health_service import health_service
+from ..services.database_health_service import guarding_health_writes
+from ..services.health_service import health_service, using_health_app_state
 from ..services.maintenance_service import get_maintenance_state
 from ..repositories.background_jobs import HEALTH_FAILED_JOB_WINDOW
 from ..app_helpers import (
@@ -55,10 +62,14 @@ _HEALTHZ_REFRESH_INTERVAL_SECONDS = 30.0
 # ^ invariant _HEALTHZ_MAX_AGE_SECONDS = 4 refresh intervals >> 8.7 s worst measured evaluation; also the boot bound
 _HEALTHZ_MAX_AGE_SECONDS = 120.0
 HEALTHZ_REFRESHER_THREAD_NAME = "healthz-refresher"
+HEALTHZ_SHUTDOWN_JOIN_SECONDS = 10.0
+# ^ invariant storage deadline < HEALTHZ_SHUTDOWN_JOIN_SECONDS => a contended write gives up before the lifespan stops waiting
+_HEALTHZ_STORAGE_DEADLINE_SECONDS = HEALTHZ_SHUTDOWN_JOIN_SECONDS / 2
 _healthz_cache_lock = threading.Lock()
 _healthz_cached_status: Optional[HealthStatus] = None
 _healthz_cached_at: float = 0.0
 _healthz_refresher_stop: Optional[threading.Event] = None
+_healthz_refresher_thread: Optional[threading.Thread] = None
 _healthz_refresher_started_at: float = 0.0
 _healthz_stale_logged = False
 # Private alias so tests can control elapsed time deterministically by
@@ -110,35 +121,49 @@ def _refresh_healthz_status(stop: threading.Event) -> None:
     _store_healthz_status(status_value, _healthz_monotonic(), stop)
 
 
-def _healthz_refresh_loop(stop: threading.Event) -> None:
-    while not stop.is_set():
-        _refresh_healthz_status(stop)
-        stop.wait(_HEALTHZ_REFRESH_INTERVAL_SECONDS)
+def _healthz_refresh_loop(stop: threading.Event, state: Optional[State]) -> None:
+    with using_health_app_state(state):
+        with guarding_health_writes(stop, _HEALTHZ_STORAGE_DEADLINE_SECONDS):
+            while not stop.is_set():
+                _refresh_healthz_status(stop)
+                stop.wait(_HEALTHZ_REFRESH_INTERVAL_SECONDS)
 
 
-def start_healthz_refresher() -> None:
-    global _healthz_refresher_stop, _healthz_refresher_started_at
+def start_healthz_refresher(
+    state: Optional[State] = None,
+) -> Optional[threading.Thread]:
+    """Start the process refresher and return the thread owned by this caller."""
+    global \
+        _healthz_refresher_stop, \
+        _healthz_refresher_thread, \
+        _healthz_refresher_started_at
     with _healthz_cache_lock:
         if _healthz_refresher_stop is not None:
-            return
+            return None
         stop = threading.Event()
+        thread = threading.Thread(
+            target=_healthz_refresh_loop,
+            args=(stop, state),
+            name=HEALTHZ_REFRESHER_THREAD_NAME,
+            daemon=True,
+        )
+        thread.start()
         _healthz_refresher_stop = stop
+        _healthz_refresher_thread = thread
         _healthz_refresher_started_at = _healthz_monotonic()
-    threading.Thread(
-        target=_healthz_refresh_loop,
-        args=(stop,),
-        name=HEALTHZ_REFRESHER_THREAD_NAME,
-        daemon=True,
-    ).start()
+        return thread
 
 
-def stop_healthz_refresher() -> None:
-    global _healthz_refresher_stop
+def stop_healthz_refresher(expected: Optional[threading.Thread] = None) -> None:
+    """Signal the refresher, optionally requiring it to be the caller's thread."""
+    global _healthz_refresher_stop, _healthz_refresher_thread
     with _healthz_cache_lock:
-        stop, _healthz_refresher_stop = _healthz_refresher_stop, None
-    # ^ why set the event, not join; shutdown runs on the event loop and an evaluation can take seconds
-    if stop is not None:
-        stop.set()
+        if expected is not None and expected is not _healthz_refresher_thread:
+            return
+        if _healthz_refresher_stop is not None:
+            _healthz_refresher_stop.set()
+        _healthz_refresher_stop = None
+        _healthz_refresher_thread = None
 
 
 def _reset_healthz_cache() -> None:
@@ -186,6 +211,25 @@ def _get_healthz_status() -> HealthStatus:
     status_value: HealthStatus = health_service.get_system_health().status
     _store_healthz_status(status_value, now)
     return status_value
+
+
+def _served_index_cache_stats() -> Optional[Dict[str, Any]]:
+    """The served-index cache's size, hit/miss and eviction counts
+    (``index_store_backend: delegated``); None when no cache runs (the local
+    store), so those responses are unchanged."""
+    from code_indexer.server.services.served_index_cache import (
+        active_served_index_cache,
+    )
+
+    cache = active_served_index_cache()
+    if cache is None:
+        return None
+    try:
+        stats: Dict[str, Any] = cache.stats()
+        return stats
+    except Exception as e:
+        logger.warning("Served-index cache stats unavailable: %s", e)
+        return {"error": "unavailable"}
 
 
 def register_misc_routes(
@@ -323,6 +367,20 @@ def register_misc_routes(
                 "search_events": _search_event_health_block(),
             }
 
+            # Feature add-ons loaded in this process (modular phase 3). A
+            # report that is not healthy degrades a healthy status (never
+            # worse: an add-on's trouble does not drain the node).
+            features = feature_health_payload()
+            if features is not None:
+                health_response["features"] = features
+            feature_reasons = feature_degraded_reasons(features)
+            if feature_reasons and health_status == "healthy":
+                health_response["status"] = "degraded"
+                health_response["message"] = (
+                    "CIDX Server is running with degraded feature add-ons: "
+                    + "; ".join(feature_reasons)
+                )
+
             # Add version if available
             try:
                 from code_indexer import __version__
@@ -342,6 +400,11 @@ def register_misc_routes(
             # Add recent errors if available
             if recent_errors:
                 health_response["recent_errors"] = recent_errors  # type: ignore[assignment]
+
+            # IndexStore (delegated) only: this pod's served-index cache.
+            served_cache = _served_index_cache_stats()
+            if served_cache is not None:
+                health_response["served_index_cache"] = served_cache
 
             return health_response
 
@@ -461,7 +524,7 @@ def register_misc_routes(
             stats = cache.get_stats()
 
             # Convert to JSON-serializable dictionary
-            return {
+            response = {
                 "cached_repositories": stats.cached_repositories,
                 "total_memory_mb": stats.total_memory_mb,
                 "hit_count": stats.hit_count,
@@ -470,6 +533,10 @@ def register_misc_routes(
                 "eviction_count": stats.eviction_count,
                 "per_repository_stats": stats.per_repository_stats,
             }
+            served_cache = _served_index_cache_stats()
+            if served_cache is not None:
+                response["served_index_cache"] = served_cache
+            return response
 
         except Exception as e:
             # Log error but don't expose internal details

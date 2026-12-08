@@ -1,4 +1,4 @@
-"""Projection at fleet scale: 900 repositories, 50 domains.
+"""Projection at fleet scale: many repositories, 50 domains.
 
 Real files and real IndexRegenerator output; a static registry rows source.
 Neutral names only.
@@ -18,7 +18,7 @@ from code_indexer.server.services.cidx_meta_access import (
     project_lines,
     projection_cache_stats,
 )
-from code_indexer.server.services.dep_map_index_regenerator import IndexRegenerator
+from cidx_depmap.server.dep_map_index_regenerator import IndexRegenerator
 
 REPOS = [f"repo-{n:04d}" for n in range(1, 901)]
 DOMAINS = 50
@@ -49,7 +49,7 @@ def _build(tmp_path: Path) -> Any:
 
 
 class _StaticRegistry:
-    """The registry's list_repos() rows for 900 repositories, without 900
+    """The registry's list_repos() rows for many repositories, without 900
     individual inserts."""
 
     def __init__(self, repos: List[str]) -> None:

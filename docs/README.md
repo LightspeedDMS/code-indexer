@@ -94,6 +94,20 @@ Kept for reference only; they describe past states of the system.
 - [Query embedding cache empirical study](archive/query-embedding-cache-empirical-study.md): a point-in-time measurement study.
 - [HNSW temporal orphans investigation](archive/hnsw-temporal-orphans-1330.md): a point-in-time research note on HNSW orphans.
 
+## Integration and deployment
+
+- [Upstream snapshot merge](upstream-snapshot-merge.md): the procedure for taking an upstream release, and the merge-base trap.
+- [Upstream merge corrections](upstream-merge-corrections.md): what earlier snapshot merges got wrong, and the rules that followed.
+- [Git seam guard](git-seam-guard.md): the CI guard that keeps every server git call on the seam.
+- [Content seam inventory](content-seam-inventory.md) summarizes a tracked snapshot of filesystem access classifications.
+- [Activated and composite repositories](content-seam-activated-repos.md) covers content reads from working copies and their members.
+- [cidx-meta read mirror](content-seam-cidx-meta.md) covers repository content synchronization on delegated servers.
+- [Control-plane metadata and file rollback](content-seam-remaining-consumers.md) covers registry import, outbox replay, and rollback.
+- [X-Ray delegated repository reads](content-seam-xray-sandbox.md) covers candidate selection and AST source reads.
+- [IndexStore cross-pod serving](index-store-cross-pod.md): publishing and serving built indexes across pods.
+- [Background work distribution](background-work-distribution.md): leader gating, per-process budgets and pod-pull work.
+- [X-Ray query-time toolchain](xray-query-time-toolchain.md): the compiler toolchain X-Ray needs in the image.
+
 ## Elsewhere in the repository
 
 - [CONTRIBUTING.md](../CONTRIBUTING.md): development setup, branches, test suites, releases.

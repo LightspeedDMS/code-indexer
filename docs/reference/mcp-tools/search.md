@@ -11,7 +11,7 @@ Semantic and full-text code search across repositories
 Multi-file, whole-repository graph analysis -- builds a real CSR reference graph across every file in the repo, then runs your Rust evaluator's fn analyze_graph over the whole graph. Use for cross-file questions single-file AST search (xray_search) cannot answer: dead code, unreachable/unwired components, layering violations, endpoint-to-sink reachability, blast radius.
 
 - Permission: `query_repos`
-- Source: [search/analyze_graph.md](../../../src/code_indexer/server/mcp/tool_docs/search/analyze_graph.md)
+- Source: [search/analyze_graph.md](../../../packages/features/cidx-xray/src/cidx_xray/server/tool_docs/analyze_graph.md)
 
 | Parameter | Type | Required | Description |
 |-----------|------|----------|-------------|
@@ -41,6 +41,7 @@ List files with metadata (size, language, date) - flat list for filtering.
 | `language` | string | no | Filter by programming language name or extension (e.g., 'python', 'py', 'js', 'typescript'). |
 | `limit` | integer | no | Maximum files to return. |
 | `sort_by` | string (one of: `path`, `size`, `modified_at`) | no | Sort order: 'path' (alphabetical), 'size' (by file size), 'modified_at' (by modification time). |
+| `indexed_only` | boolean | no | Fast path — serve the listing from the index (indexed source files only) instead of walking the working tree over NFS; much faster on large repos. size and modified_at are not populated in this mode. |
 
 ## `cidx_fetch_cached_payload`
 
@@ -113,6 +114,7 @@ List all files in a repository with metadata (size, date, language, indexed).
 | `recursive` | boolean | no | Recursively list subdirectories. |
 | `path_pattern` | string | no | Glob pattern to filter files within directory specified by path. |
 | `response_format` | string (one of: `flat`, `grouped`) | no | Multi-repo result format. 'flat' (default): single array with source_repo field per result. 'grouped': results organized under results_by_repo by repository. |
+| `indexed_only` | boolean | no | Fast path — serve the listing from the index (indexed source files only) instead of walking the working tree over NFS; much faster on large repos. size and modified_at are not populated in this mode. |
 
 ## `poll_search_job`
 
@@ -195,20 +197,20 @@ Search code using pre-built indexes.
 Store a reusable Rust xray evaluator pattern in the cidx-meta pattern library (requires repository:write). Stored patterns can be referenced by name in xray_search and xray_explore via the pattern_name parameter.
 
 - Permission: `repository:write`
-- Source: [search/store_xray_pattern.md](../../../src/code_indexer/server/mcp/tool_docs/search/store_xray_pattern.md)
+- Source: [search/store_xray_pattern.md](../../../packages/features/cidx-xray/src/cidx_xray/server/tool_docs/store_xray_pattern.md)
 
 | Parameter | Type | Required | Description |
 |-----------|------|----------|-------------|
 | `scope` | string | yes | Target scope for the pattern. |
 | `pattern_yaml` | string | yes | YAML string defining the pattern. |
-| `overwrite` | boolean | no | When false (default), returns pattern_already_exists error if a pattern with the same name already exists in the given scope. |
+| `overwrite` | boolean | no | With overwrite=false (default), a byte-identical re-store succeeds without a commit, and different bytes for the same name and scope return pattern_already_exists. |
 
 ## `wiki_article_analytics`
 
 Query wiki article view analytics with sort, filter, and search capabilities.
 
 - Permission: `query_repos`
-- Source: [search/wiki_article_analytics.md](../../../src/code_indexer/server/mcp/tool_docs/search/wiki_article_analytics.md)
+- Source: [search/wiki_article_analytics.md](../../../packages/features/cidx-wiki/src/cidx_wiki/server/tool_docs/wiki_article_analytics.md)
 
 | Parameter | Type | Required | Description |
 |-----------|------|----------|-------------|
@@ -223,7 +225,7 @@ Query wiki article view analytics with sort, filter, and search capabilities.
 Synchronously dump the complete tree-sitter AST for a single file — no job polling required.
 
 - Permission: `query_repos`
-- Source: [search/xray_dump_ast.md](../../../src/code_indexer/server/mcp/tool_docs/search/xray_dump_ast.md)
+- Source: [search/xray_dump_ast.md](../../../packages/features/cidx-xray/src/cidx_xray/server/tool_docs/xray_dump_ast.md)
 
 | Parameter | Type | Required | Description |
 |-----------|------|----------|-------------|
@@ -236,7 +238,7 @@ Synchronously dump the complete tree-sitter AST for a single file — no job pol
 Debug-mode X-Ray search -- same two-phase driver+evaluator as xray_search but enriches every match with a serialised AST tree so you can understand the node structure tree-sitter produces for your code. Evaluator is Rust native code (fn evaluate_node).
 
 - Permission: `query_repos`
-- Source: [search/xray_explore.md](../../../src/code_indexer/server/mcp/tool_docs/search/xray_explore.md)
+- Source: [search/xray_explore.md](../../../packages/features/cidx-xray/src/cidx_xray/server/tool_docs/xray_explore.md)
 
 | Parameter | Type | Required | Description |
 |-----------|------|----------|-------------|
@@ -263,7 +265,7 @@ Debug-mode X-Ray search -- same two-phase driver+evaluator as xray_search but en
 Two-phase AST-aware search -- regex driver narrows candidate files, Rust native evaluator inspects each file's AST and returns a list of findings with pattern name, line number, and code snippet.
 
 - Permission: `query_repos`
-- Source: [search/xray_search.md](../../../src/code_indexer/server/mcp/tool_docs/search/xray_search.md)
+- Source: [search/xray_search.md](../../../packages/features/cidx-xray/src/cidx_xray/server/tool_docs/xray_search.md)
 
 | Parameter | Type | Required | Description |
 |-----------|------|----------|-------------|
@@ -289,7 +291,7 @@ Two-phase AST-aware search -- regex driver narrows candidate files, Rust native 
 Cross-repo, multi-expression X-Ray sweep -- one background job fans out over N repositories x M scan bundles, returns a single job_id, and produces a unified tagged result.
 
 - Permission: `query_repos`
-- Source: [search/xray_search_batch.md](../../../src/code_indexer/server/mcp/tool_docs/search/xray_search_batch.md)
+- Source: [search/xray_search_batch.md](../../../packages/features/cidx-xray/src/cidx_xray/server/tool_docs/xray_search_batch.md)
 
 | Parameter | Type | Required | Description |
 |-----------|------|----------|-------------|

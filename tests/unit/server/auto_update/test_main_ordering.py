@@ -207,6 +207,16 @@ class TestMainHealthyPathPreservesBehavior:
 class TestSmokeTestGuard:
     """Smoke-test subprocess must gate self-restart in execute()."""
 
+    _UPDATER_COMMAND = [
+        "sudo",
+        "-n",
+        "-H",
+        "-u",
+        "update-account",
+        "--",
+        "/example/bridge/bin/python",
+    ]
+
     @staticmethod
     def _setup_repo(tmp_path: Path) -> tuple:
         """Create minimal repo layout with real .py file for hash computation.
@@ -226,11 +236,14 @@ class TestSmokeTestGuard:
         )
 
     @staticmethod
-    def _make_subprocess_router(smoke_returncode: int, target_py: Path) -> tuple:
+    def _make_subprocess_router(
+        smoke_returncode: int, target_py: Path, pip_returncode: int = 0
+    ) -> tuple:
         """Return (router_fn, calls_list) for subprocess.run patching.
 
         git merge side effect writes new content to target_py (driving hash change).
-        Smoke test call returns smoke_returncode. All other calls succeed.
+        The smoke test and release install return their configured exit codes.
+        All other calls succeed.
         """
         calls: list = []
 
@@ -245,13 +258,13 @@ class TestSmokeTestGuard:
             result.stderr = "" if text_mode else b""
             if not isinstance(cmd, list):
                 return result
-            if (
-                cmd[0] == "/example/bridge/bin/python"
-                and len(cmd) >= 2
-                and cmd[1] == "-c"
-            ):
+            if TestSmokeTestGuard._is_smoke(cmd):
                 result.returncode = smoke_returncode
                 result.stderr = "SyntaxError: bad" if smoke_returncode != 0 else ""
+                return result
+            if TestSmokeTestGuard._is_release_install(cmd):
+                result.returncode = pip_returncode
+                result.stderr = "ResolutionImpossible" if pip_returncode else ""
                 return result
             if cmd[:2] == ["git", "rev-parse"]:
                 result.stdout = sha
@@ -260,6 +273,25 @@ class TestSmokeTestGuard:
             return result
 
         return router, calls
+
+    @staticmethod
+    def _is_smoke(cmd: list) -> bool:
+        return cmd == [
+            *TestSmokeTestGuard._UPDATER_COMMAND,
+            "-c",
+            "from code_indexer.server.auto_update.run_once import main",
+        ]
+
+    @staticmethod
+    def _is_release_install(cmd: list) -> bool:
+        return cmd == [
+            *TestSmokeTestGuard._UPDATER_COMMAND,
+            "-m",
+            "pip",
+            "install",
+            "-e",
+            ".[cluster]",
+        ]
 
     @staticmethod
     def _read_status_file(status_file: Path) -> dict:
@@ -275,7 +307,9 @@ class TestSmokeTestGuard:
             pytest.fail(f"status file contained invalid JSON: {exc}\nRaw: {raw!r}")
 
     @staticmethod
-    def _run_execute_with_hash_change(smoke_returncode: int, tmp_path: Path) -> dict:
+    def _run_execute_with_hash_change(
+        smoke_returncode: int, tmp_path: Path, pip_returncode: int = 0
+    ) -> dict:
         """Orchestrate execute() with hash-change scenario; return observed effects.
 
         Patches only true external boundaries: subprocess.run, AUTO_UPDATE_STATUS_FILE,
@@ -292,19 +326,28 @@ class TestSmokeTestGuard:
             tmp_path
         )
         router, calls = TestSmokeTestGuard._make_subprocess_router(
-            smoke_returncode, target_py
+            smoke_returncode, target_py, pip_returncode
         )
         executor = DeploymentExecutor(repo_path=repo_path)
 
         def preflight(sha: str, release: Path, publishes: bool) -> bool:
             assert sha == "a" * 40
             assert release.name == "release.tar"
-            executor._release_updater_python = "/example/bridge/bin/python"
+            executor._release_updater_python = TestSmokeTestGuard._UPDATER_COMMAND[-1]
+            executor._release_updater_user = "update-account"
             return True
+
+        def service_prefix(user: str) -> list[str]:
+            assert user == "update-account"
+            return TestSmokeTestGuard._UPDATER_COMMAND[:-1]
 
         with (
             patch.object(executor, "_deploy_tmpdir", return_value=str(tmp_path)),
             patch.object(executor, "_release_gate", side_effect=preflight),
+            patch(
+                "code_indexer.server.auto_update.python_runtime.service_user_prefix",
+                side_effect=service_prefix,
+            ),
             patch("subprocess.run", side_effect=router),
             patch(
                 "code_indexer.server.auto_update.deployment_executor"
@@ -327,13 +370,37 @@ class TestSmokeTestGuard:
         )
         return {
             "systemctl_called": systemctl_called,
-            "smoke_called": any(
-                cmd[:2] == ["/example/bridge/bin/python", "-c"] for cmd in calls
-            ),
+            "smoke_called": any(TestSmokeTestGuard._is_smoke(cmd) for cmd in calls),
             "status": TestSmokeTestGuard._read_status_file(status_file).get("status"),
             "execute_result": execute_result,
             "marker_exists": marker_path.exists(),
+            "calls": calls,
         }
+
+    def test_release_is_installed_before_the_smoke_test(self, tmp_path):
+        # ^ order install before smoke; smoke must import the incoming release through the updater interpreter
+        result = self._run_execute_with_hash_change(
+            smoke_returncode=0, tmp_path=tmp_path
+        )
+
+        calls = [c for c in result["calls"] if isinstance(c, list)]
+        installs = [i for i, c in enumerate(calls) if self._is_release_install(c)]
+        smokes = [i for i, c in enumerate(calls) if self._is_smoke(c)]
+        assert installs and smokes
+        assert installs[0] < smokes[0]
+        assert result["systemctl_called"]
+
+    def test_failed_release_install_aborts_self_restart(self, tmp_path):
+        result = self._run_execute_with_hash_change(
+            smoke_returncode=0, tmp_path=tmp_path, pip_returncode=1
+        )
+
+        calls = [c for c in result["calls"] if isinstance(c, list)]
+        assert not any(self._is_smoke(c) for c in calls)
+        assert not result["systemctl_called"]
+        assert not result["marker_exists"]
+        assert result["status"] == "failed"
+        assert result["execute_result"] is False
 
     def test_smoke_test_failure_aborts_self_restart(self, tmp_path):
         """When smoke test returns non-zero, systemctl restart must NOT be called.

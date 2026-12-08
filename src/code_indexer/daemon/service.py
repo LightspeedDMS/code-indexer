@@ -2277,13 +2277,11 @@ class CIDXDaemonService(Service):
         from code_indexer.indexing.file_finder import FileFinder
         from code_indexer.services.fts_lifecycle import rebuild_fts_index
 
-        # Check if indexing progress file exists
-        progress_file = Path(project_path) / ".code-indexer" / "indexing_progress.json"
-        if not progress_file.exists():
-            return {
-                "status": "error",
-                "error": "No indexing progress found. Run 'cidx index' first to create the semantic index.",
-            }
+        # the FTS index is (re)built ENTIRELY from FileFinder-discovered
+        # files on disk below — it never reads indexing_progress.json. Requiring that
+        # file here (the daemon-RPC twin of the local-mode guard removed in cli.py)
+        # ^ invariant semantic index presence is independent of progress metadata
+        # `no discovered_files` check below.
 
         try:
             # Load configuration.

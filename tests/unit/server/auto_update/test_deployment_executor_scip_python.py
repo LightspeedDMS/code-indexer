@@ -210,6 +210,7 @@ def test_npm_install_oserror_logs_warning_returns_false_no_raise(executor, caplo
 
 
 @pytest.mark.slow
+@pytest.mark.usefixtures("refuse_host_sudo")
 def test_execute_wires_ensure_scip_python(executor, caplog):
     """execute() must call ensure_scip_python() at least once.
 

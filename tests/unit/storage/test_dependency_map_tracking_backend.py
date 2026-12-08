@@ -5,16 +5,31 @@ Tests the SQLite CRUD backend for dependency map tracking (singleton row).
 Uses real SQLite database (anti-mock methodology).
 """
 
+from __future__ import annotations
+
 import json
+import sqlite3
+from collections.abc import Mapping
+from concurrent.futures import ThreadPoolExecutor
+from contextlib import contextmanager
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
+from threading import Barrier
+from typing import TYPE_CHECKING, Callable, Iterator, Protocol
 
 import pytest
 
 from code_indexer.server.storage.database_manager import DatabaseConnectionManager
+from code_indexer.server.storage.postgres.dependency_map_tracking_backend import (
+    DependencyMapTrackingPostgresBackend,
+)
 from code_indexer.server.storage.sqlite_backends import (
     DependencyMapTrackingBackend,
 )
+from tests.utils.live_pg import live_pg_dsn, migration_ddl, private_schema
+
+if TYPE_CHECKING:
+    from psycopg import Connection as PostgresConnection
 
 
 @pytest.fixture
@@ -209,3 +224,90 @@ def test_close_closes_connections(backend: DependencyMapTrackingBackend):
     # After close, operations should still work (connection manager handles reopening)
     tracking = backend.get_tracking()
     assert tracking is not None
+
+
+@pytest.mark.parametrize("backend_kind", ["sqlite", "postgres"])
+def test_concurrent_first_read_initializes_one_tracking_row(
+    backend: DependencyMapTrackingBackend,
+    backend_kind: str,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    barrier = Barrier(2)
+
+    class Cursor(Protocol):
+        def fetchone(self) -> tuple[object, ...] | None: ...
+
+    class ObservedRead:
+        def __init__(self, row: tuple[object, ...] | None) -> None:
+            self.row = row
+
+        def fetchone(self) -> tuple[object, ...] | None:
+            return self.row
+
+    class Connection:
+        def __init__(
+            self,
+            connection: sqlite3.Connection | PostgresConnection[tuple[object, ...]],
+        ) -> None:
+            self.connection = connection
+
+        def execute(self, sql: str) -> Cursor:
+            cursor: Cursor = self.connection.execute(sql)
+            if "SELECT id, last_run" in sql:
+                row = cursor.fetchone()
+                if row is None:
+                    barrier.wait(timeout=10)
+                return ObservedRead(row)
+            return cursor
+
+        def commit(self) -> None:
+            self.connection.commit()
+
+        def rollback(self) -> None:
+            self.connection.rollback()
+
+    def count_rows(connection: Connection) -> int:
+        row = connection.execute(
+            "SELECT COUNT(*) FROM dependency_map_tracking"
+        ).fetchone()
+        assert row is not None and isinstance(row[0], int)
+        return row[0]
+
+    def check(
+        get_tracking: Callable[[], Mapping[str, object]], count: Callable[[], int]
+    ) -> None:
+        with ThreadPoolExecutor(max_workers=2) as workers:
+            first = workers.submit(get_tracking)
+            second = workers.submit(get_tracking)
+            assert first.result(timeout=15) == second.result(timeout=15)
+        assert get_tracking()["status"] == "pending"
+        assert count() == 1
+
+    if backend_kind == "sqlite":
+        manager = backend._conn_manager
+        connect = manager.get_connection
+        monkeypatch.setattr(manager, "get_connection", lambda: Connection(connect()))
+        check(backend.get_tracking, lambda: count_rows(Connection(connect())))
+        return
+
+    dsn = live_pg_dsn()
+    from psycopg_pool import ConnectionPool
+
+    ddl = migration_ddl("001_initial_schema.sql")
+    with private_schema(dsn, "depmap_tracking_", ddl) as scoped_dsn:
+        with ConnectionPool(scoped_dsn, min_size=2, max_size=2) as pool:
+            pool.wait()
+            connect_pg = pool.connection
+
+            @contextmanager
+            def synchronized_connection() -> Iterator[Connection]:
+                with connect_pg() as connection:
+                    yield Connection(connection)
+
+            def count_postgres_rows() -> int:
+                with connect_pg() as connection:
+                    return count_rows(Connection(connection))
+
+            monkeypatch.setattr(pool, "connection", synchronized_connection)
+            postgres = DependencyMapTrackingPostgresBackend(pool)
+            check(postgres.get_tracking, count_postgres_rows)

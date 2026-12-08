@@ -32,6 +32,10 @@ from code_indexer.services.tantivy_index_manager import TantivyIndexManager
 from tests.unit.global_repos.test_refresh_scheduler_stale_index_1508 import (
     _run_execute_refresh,
 )
+from code_indexer.services.chunk_coverage import (
+    CHUNK_COVERAGE_KEY,
+    CHUNK_COVERAGE_VERSION,
+)
 
 ALIAS = "my-repo-global"
 
@@ -65,14 +69,22 @@ def scheduler(golden_repos_dir: Path) -> RefreshScheduler:
     )
 
 
-def _repo_with_fts(root: Path, marker: Optional[str]) -> Path:
-    """`root` with up-to-date indexing metadata (HEAD cccc111, completed) and
+def _repo_with_fts(
+    root: Path, marker: Optional[str], *, indexed_commit: str = "cccc111"
+) -> Path:
+    """`root` with completed indexing metadata and
     a real FTS index holding one document; `marker` is the content marker's
     text (None: no marker, as every pre-#2056 index)."""
     meta_dir = root / ".code-indexer"
     meta_dir.mkdir(parents=True)
     (meta_dir / "metadata.json").write_text(
-        json.dumps({"status": "completed", "current_commit": "cccc111"})
+        json.dumps(
+            {
+                "status": "completed",
+                "current_commit": indexed_commit,
+                CHUNK_COVERAGE_KEY: CHUNK_COVERAGE_VERSION,
+            }
+        )
     )
     index_dir = fts_index_dir_for_repo(root)
     fts = TantivyIndexManager(index_dir)
@@ -135,6 +147,77 @@ class TestNoChangeRefreshRebuildsPreFixFtsOnce2056:
 
     def test_current_marker_still_skips(self, scheduler, golden_repos_dir) -> None:
         master = _repo_with_fts(golden_repos_dir / "my-repo", str(FTS_CONTENT_VERSION))
+
+        result, index_source_calls = _run_execute_refresh(
+            scheduler, golden_repos_dir, ALIAS, str(master)
+        )
+
+        assert index_source_calls == []
+        assert result["message"] == "No changes detected"
+
+
+def _served_snapshot(golden_repos_dir: Path) -> Path:
+    """The versioned snapshot the refresh harness's alias points at."""
+    return golden_repos_dir / ".versioned" / "my-repo" / "v_1000000"
+
+
+class TestNoChangeRefreshRepublishesServedSnapshotWithoutFts:
+    """The FTS backfill builds the index on the base clone; queries read the
+    published snapshot. A served snapshot without FTS while the base has one
+    is owed a publication, which only a refresh makes."""
+
+    def test_served_snapshot_without_fts_is_republished(
+        self, scheduler, golden_repos_dir
+    ) -> None:
+        master = _repo_with_fts(golden_repos_dir / "my-repo", str(FTS_CONTENT_VERSION))
+        (_served_snapshot(golden_repos_dir) / ".code-indexer").mkdir(parents=True)
+
+        result, index_source_calls = _run_execute_refresh(
+            scheduler, golden_repos_dir, ALIAS, str(master)
+        )
+
+        assert len(index_source_calls) == 1, "the normal refresh pipeline runs"
+        assert result["message"] == "Refresh complete", "snapshot + alias swap"
+
+    def test_served_snapshot_with_fts_still_skips(
+        self, scheduler, golden_repos_dir
+    ) -> None:
+        master = _repo_with_fts(golden_repos_dir / "my-repo", str(FTS_CONTENT_VERSION))
+        _repo_with_fts(_served_snapshot(golden_repos_dir), str(FTS_CONTENT_VERSION))
+
+        result, index_source_calls = _run_execute_refresh(
+            scheduler, golden_repos_dir, ALIAS, str(master)
+        )
+
+        assert index_source_calls == []
+        assert result["message"] == "No changes detected"
+
+    @pytest.mark.parametrize("served_has_fts", [False, True])
+    def test_commit_drift_noop_publishes_only_when_fts_is_owed(
+        self, scheduler, golden_repos_dir, served_has_fts: bool
+    ) -> None:
+        marker = str(FTS_CONTENT_VERSION)
+        master = _repo_with_fts(
+            golden_repos_dir / "my-repo", marker, indexed_commit="bbbb000"
+        )
+        served = _served_snapshot(golden_repos_dir)
+        if served_has_fts:
+            _repo_with_fts(served, marker)
+        else:
+            served.mkdir(parents=True)
+
+        result, index_source_calls = _run_execute_refresh(
+            scheduler, golden_repos_dir, ALIAS, str(master)
+        )
+
+        assert len(index_source_calls) == 1
+        expected = "No changes detected" if served_has_fts else "Refresh complete"
+        assert result["message"] == expected
+
+    def test_base_without_fts_still_skips(self, scheduler, golden_repos_dir) -> None:
+        master = golden_repos_dir / "my-repo"
+        (master / ".code-indexer").mkdir(parents=True)
+        (_served_snapshot(golden_repos_dir) / ".code-indexer").mkdir(parents=True)
 
         result, index_source_calls = _run_execute_refresh(
             scheduler, golden_repos_dir, ALIAS, str(master)

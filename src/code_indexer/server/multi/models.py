@@ -48,22 +48,27 @@ class MultiSearchRequest(BaseModel):
     )
     limit: int = Field(10, description="Maximum results per repository", ge=1)
     min_score: Optional[float] = Field(
-        None, description="Minimum similarity score (semantic/FTS)", ge=0.0, le=1.0
+        default=None,
+        description="Minimum similarity score (semantic/FTS)",
+        ge=0.0,
+        le=1.0,
     )
     language: Optional[str] = Field(None, description="Filter by programming language")
-    path_filter: Optional[str] = Field(None, description="Filter by file path pattern")
+    path_filter: Optional[str] = Field(
+        default=None, description="Filter by file path pattern"
+    )
     exclude_language: Optional[str] = Field(
-        None, description="Exclude files of specified language"
+        default=None, description="Exclude files of specified language"
     )
     exclude_path: Optional[str] = Field(
-        None, description="Exclude files matching path pattern"
+        default=None, description="Exclude files matching path pattern"
     )
     accuracy: Optional[str] = Field(
-        None, description="Search accuracy profile ('fast', 'balanced', 'high')"
+        default=None, description="Search accuracy profile ('fast', 'balanced', 'high')"
     )
     # #2047: the same rule as single-repository search (semantic and FTS).
     file_extensions: Optional[List[str]] = Field(
-        None,
+        default=None,
         description=(
             "Keep only files with one of these extensions (e.g., ['py', '.js']). "
             "Case-insensitive, leading dot optional, several values OR-ed; "
@@ -73,7 +78,7 @@ class MultiSearchRequest(BaseModel):
     # The #2047 request deadline is server-only: InternalMultiSearchRequest.
     # Story #1108: per-request cache bypass flag — threads through to SemanticSearchRequest
     no_embedding_cache_shortcut: bool = Field(
-        False,
+        default=False,
         description="Bypass the query-embedding cache for this request (Story #1108)",
     )
     # Story #1291 AC7/AC8: explicit temporal embedder override. Omit to use
@@ -81,7 +86,7 @@ class MultiSearchRequest(BaseModel):
     # indexed collections returns an empty/typed result -- it never silently
     # falls back to active_embedder. Only meaningful for search_type="temporal".
     temporal_embedder: Optional[str] = Field(
-        None,
+        default=None,
         description="Explicit temporal embedder override (e.g. 'embed-v4.0'). Only used when search_type='temporal'.",
     )
     # Query vectors are computed by the server: InternalMultiSearchRequest.

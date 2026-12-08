@@ -20,7 +20,7 @@ fn assert_accepted(source: &str) {
 
 // ---- Python pre-flight mirror ----
 
-const PYTHON_MIRROR: &str = include_str!("../../../../src/code_indexer/xray/rust_std_paths.py");
+const PYTHON_MIRROR: &str = include_str!("../../../../packages/features/cidx-xray/src/cidx_xray/rust_std_paths.py");
 
 #[test]
 fn python_mirror_matches_permitted_std_paths() {
@@ -35,7 +35,7 @@ fn python_mirror_matches_permitted_std_paths() {
 
 // ---- shipped seed evaluators ----
 
-const SEED_PATTERNS: &str = include_str!("../../../../src/code_indexer/server/services/xray_pattern_seeds.py");
+const SEED_PATTERNS: &str = include_str!("../../../../packages/features/cidx-xray/src/cidx_xray/server/pattern_seeds.py");
 const EXPECTED_SEED_EVALUATORS: usize = 2;
 
 fn seed_evaluator_sources() -> Vec<String> {
@@ -76,9 +76,9 @@ fn accepts_shipped_seed_evaluators() {
 // ---- documented evaluator examples ----
 
 const DOCUMENTED_EXAMPLES: &[(&str, &str)] = &[
-    ("xray_search.md", include_str!("../../../../src/code_indexer/server/mcp/tool_docs/search/xray_search.md")),
-    ("xray_explore.md", include_str!("../../../../src/code_indexer/server/mcp/tool_docs/search/xray_explore.md")),
-    ("analyze_graph.md", include_str!("../../../../src/code_indexer/server/mcp/tool_docs/search/analyze_graph.md")),
+    ("xray_search.md", include_str!("../../../../packages/features/cidx-xray/src/cidx_xray/server/tool_docs/xray_search.md")),
+    ("xray_explore.md", include_str!("../../../../packages/features/cidx-xray/src/cidx_xray/server/tool_docs/xray_explore.md")),
+    ("analyze_graph.md", include_str!("../../../../packages/features/cidx-xray/src/cidx_xray/server/tool_docs/analyze_graph.md")),
     ("xray-cookbook.md", include_str!("../../../../docs/guides/xray-cookbook.md")),
     ("ADR-001", include_str!("../../../../docs/adr/ADR-001-xray-evaluator-execution-modes.md")),
 ];

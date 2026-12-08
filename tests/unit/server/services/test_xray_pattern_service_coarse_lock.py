@@ -18,7 +18,7 @@ from unittest.mock import patch
 
 import pytest
 
-from code_indexer.server.services.xray_pattern_service import XrayPatternService
+from cidx_xray.server.pattern_service import XrayPatternService
 
 # ---------------------------------------------------------------------------
 # Shared test fixture data
@@ -252,7 +252,7 @@ def test_store_pattern_does_not_release_when_piggybacking(
 
     # The staged catalog writer's fsync fails, as on a full disk.
     with patch(
-        "code_indexer.global_repos.catalog_staged_write.os.fsync",
+        "code_indexer.global_repos.catalog_staged_write.publish_catalog_file",
         side_effect=OSError("disk full"),
     ):
         with pytest.raises(OSError, match="disk full"):

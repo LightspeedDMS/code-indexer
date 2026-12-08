@@ -21,14 +21,13 @@ import json
 import logging
 from pathlib import Path
 from datetime import datetime
+from types import SimpleNamespace
 from typing import Any, Dict, cast
 from unittest.mock import MagicMock, patch
 
 from code_indexer.server.auth.user_manager import User, UserRole
 from code_indexer.server.services.file_service import file_service
 
-_ARM_PATH = "code_indexer.server.mcp.handlers._utils.app_module.activated_repo_manager"
-_GRM_PATH = "code_indexer.server.mcp.handlers._utils.app_module.golden_repo_manager"
 _INFO_LEVEL = logging.INFO
 _WARNING_LEVEL = logging.WARNING
 
@@ -96,8 +95,15 @@ def _call_handler(params: Dict[str, Any], repo_root):
         # A configured golden directory lets the door confirm the served
         # directory is not the catalog.
         with (
-            patch(_ARM_PATH, new=activations),
-            patch(_GRM_PATH, new=None),
+            patch(
+                "code_indexer.server.mcp.handlers._utils.app_module",
+                new=SimpleNamespace(
+                    activated_repo_manager=activations,
+                    golden_repo_manager=None,
+                    app=SimpleNamespace(state=SimpleNamespace()),
+                    file_service=file_service,
+                ),
+            ),
             patch(
                 "code_indexer.server.mcp.handlers.files._get_golden_repos_dir",
                 return_value=str(Path(repo_root).parent),

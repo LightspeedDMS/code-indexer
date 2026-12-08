@@ -92,14 +92,38 @@ The restoring cycle itself stays failed; the strike makes the next cycle re-gate
 
 ## Integrity gate before publishing
 
-After `_index_source` succeeds, `run_refresh_integrity_gate()` flushes every CHUNKS_DB collection durably
-(`ChunkStore.flush_durable()`: fsync of the file and its directory) and runs `PRAGMA integrity_check` on a fresh
-read-only connection. A failure skips the snapshot and swap and attempts the same restore from the published snapshot.
-Every restore of a single file (`chunks.db`, `metadata*.json`) is an in-process atomic copy
-(`_restore_file_atomically`: temp file beside the target, fsync, `os.replace`, directory fsync), never the clone
-backend, which clones directories only (Bug #2157). Bookkeeping (`record_publish_gate_failure`): a strike only for confirmed corruption; an inconclusive check
-records a backoff instead, so transient I/O never quarantines a healthy repository. A SHARDED_JSON-only repository
-passes trivially.
+1. **Verify refreshed stores first.** Discovery must complete, and every refreshed CHUNKS_DB store must pass a
+   durable flush and a fresh `PRAGMA integrity_check`. Unavailable discovery or checks cause failure backoff and a
+   health reason, with zero strikes for the unavailable verification. Confirmed corruption and restored missing
+   stores use the restore and strike rules above. Single-file restores use `_restore_file_atomically`.
+2. **A positive refreshed count settles the collection.** This holds even when the published count is
+   unreadable. A positive count below half the known published count still logs a shrink warning.
+3. **Prove emptiness for a possible collapse.** A known collection on either side with a zero, unreadable, or
+   missing refreshed count requires the authoritative proof. So does a non-positive refreshed total when
+   published discovery is unknown. Verified emptiness permits publication. Otherwise the gate records failure
+   backoff and a health reason, keeps any versioned snapshot serving, and records zero strikes for the collapse.
+4. **Published discovery is unknown when a read fails.** This includes listing and layout I/O failures, missing
+   collection metadata, and malformed metadata or discriminators. Readable metadata that identifies SHARDED_JSON
+   retains the legacy behavior.
+
+Trigger-only aliases get a retry when backoff expires. Git aliases follow their regular schedule.
+
+Before its first versioned snapshot, an alias serves the working clone, which refresh indexes in place. A collapse
+refusal in this layout cannot preserve the previous index. Preserving it requires a change to the first-publication layout.
+
+For local source, the gate loads the same confined indexing configuration as the server-spawned indexer. It scans the checkout using
+the indexer's eligibility and directory pruning rules and stops at the first eligible file.
+
+For delegated source, the gate requests at most 16 hash-free manifest pages per run. It requests one entry
+initially and increases the page size to 64 after finding only excluded files. A completed listing can
+prove emptiness if it contains no files or if every file lies under a directory the indexer would prune using
+the repository's rules. A candidate outside the preliminary prune rules keeps the refusal in place.
+
+A missing configuration, unavailable backend or hash-free listing, source discovery exception, repeated manifest
+cursor, or continuation at the page limit prevents the gate from verifying emptiness.
+
+A nonzero shrink can still publish if the ordinary indexing walk skips a directory that became unreadable after
+preflight. Reconciling those two views is a follow-up.
 
 ## Strikes and quarantine
 

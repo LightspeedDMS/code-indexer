@@ -28,6 +28,8 @@ from unittest.mock import patch
 
 from click.testing import CliRunner, Result
 
+from tests.unit.cli import separate_stderr_runner
+
 
 # ---------------------------------------------------------------------------
 # Helpers
@@ -321,7 +323,7 @@ def test_xray_explore_json_output(tmp_path: Path):
     )
     runner = CliRunner()
     with patch(
-        "code_indexer.xray.rust_backend.RustNativeBackend.run_batch",
+        "cidx_xray.rust_backend.RustNativeBackend.run_batch",
         side_effect=_mock_run_batch,
     ):
         result = invoke_xray_explore(
@@ -420,7 +422,7 @@ def test_xray_explore_ast_renderer_hierarchical(tmp_path: Path):
     )
     runner = CliRunner()
     with patch(
-        "code_indexer.xray.rust_backend.RustNativeBackend.run_batch",
+        "cidx_xray.rust_backend.RustNativeBackend.run_batch",
         side_effect=_mock_run_batch,
     ):
         result = invoke_xray_explore(
@@ -451,7 +453,7 @@ def test_xray_explore_ast_renderer_shows_truncated_sentinel(tmp_path: Path):
     )
     runner = CliRunner()
     with patch(
-        "code_indexer.xray.rust_backend.RustNativeBackend.run_batch",
+        "cidx_xray.rust_backend.RustNativeBackend.run_batch",
         side_effect=_mock_run_batch,
     ):
         result = invoke_xray_explore(
@@ -640,7 +642,7 @@ def test_xray_explore_quiet_suppresses_progress(tmp_path: Path):
         tmp_path,
         {"main.py": "x = 1\n"},
     )
-    runner = CliRunner(mix_stderr=False)
+    runner = separate_stderr_runner()
     result = invoke_xray_explore(
         runner,
         [
@@ -655,7 +657,7 @@ def test_xray_explore_quiet_suppresses_progress(tmp_path: Path):
     )
     assert result.exit_code == 0
     # stdout still has table output (files/matches/elapsed)
-    output_lower = result.output.lower()
+    output_lower = result.stdout.lower()
     assert (
         "files" in output_lower
         or "matches" in output_lower

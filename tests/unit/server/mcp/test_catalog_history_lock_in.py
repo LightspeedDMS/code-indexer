@@ -16,18 +16,19 @@ import importlib
 import pkgutil
 import re
 from types import SimpleNamespace
-from typing import Dict, Set, Tuple
+from typing import Any, Dict, Mapping, Set, Tuple
 
 import pytest
 from fastapi import APIRouter, FastAPI
 from fastapi.routing import APIRoute
 
 from code_indexer.server.auth.user_manager import UserRole
-from code_indexer.server.mcp.tools import TOOL_REGISTRY
 from code_indexer.server.services.cidx_meta_access.history_policy import (
     CatalogSurface,
 )
+from code_indexer.server.utils.route_table import iter_routes
 from tests.shared.cidx_meta_visibility_fixture import RESTRICTED_USER
+from tests.utils.in_tree_features import in_tree_tool_definitions
 
 from . import test_meta_history_surfaces_denied as _history
 from .test_meta_history_surfaces_denied import CATALOG_CLONE, _call, _user
@@ -56,6 +57,7 @@ MCP_EXEMPT: Dict[str, str] = {
     "change_golden_repo_branch": "admin only (manage_golden_repos)",
     "configure_git_credential": "stores a forge credential; serves no repository",
     "delete_git_credential": "removes a forge credential; serves no repository",
+    "rename_golden_repo": "admin only, requires elevation",
     "list_git_credentials": "lists the caller's own forge credentials",
     "create_pull_request": "acts on the forge with the caller's own token",
     "scip_pr_history": "admin audit records (manage_users), not git history",
@@ -83,10 +85,10 @@ REST_EXEMPT: Dict[Route, str] = {
 }
 
 
-def _mcp_candidates() -> Set[str]:
+def _mcp_candidates(registry: Mapping[str, Dict[str, Any]]) -> Set[str]:
     return {
         name
-        for name, tool in TOOL_REGISTRY.items()
+        for name, tool in registry.items()
         if _SEMANTICS.search(name)
         or _SEMANTICS.search(str(tool.get("description", ""))[:400])
     }
@@ -125,19 +127,21 @@ def _all_routes() -> Set[Route]:
         background_job_manager=None,
     )
     routes.extend(app.routes)
-    for route in routes:
+    for path, route in iter_routes(routes):
         if isinstance(route, APIRoute):
+            assert route.methods is not None
             for method in route.methods:
-                found.add((method, route.path))
+                found.add((method, path))
     return found
 
 
 def test_every_mcp_branch_or_history_tool_is_classified() -> None:
-    git_tools = {name for name in TOOL_REGISTRY if name.startswith("git_")}
+    registry = in_tree_tool_definitions()
+    git_tools = {name for name in registry if name.startswith("git_")}
     classified = git_tools | set(MCP_GUARDED) | set(MCP_EXEMPT)
-    unclassified = _mcp_candidates() - classified
+    unclassified = _mcp_candidates(registry) - classified
     assert not unclassified, f"classify these tools: {sorted(unclassified)}"
-    missing = (set(MCP_GUARDED) | set(MCP_EXEMPT)) - set(TOOL_REGISTRY)
+    missing = (set(MCP_GUARDED) | set(MCP_EXEMPT)) - set(registry)
     assert not missing, f"classified tools no longer registered: {sorted(missing)}"
 
 

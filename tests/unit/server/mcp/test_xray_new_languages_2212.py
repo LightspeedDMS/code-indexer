@@ -42,11 +42,11 @@ def _body(response: Dict[str, Any]) -> Dict[str, Any]:
 
 class TestDumpAstNewLanguages:
     def _dump(self, repo: Path, file_name: str) -> Dict[str, Any]:
-        from code_indexer.server.mcp.handlers.xray import handle_xray_dump_ast
+        from cidx_xray.server.mcp.xray import handle_xray_dump_ast
 
         # ^ why patch _resolve_repo_path, not a real registry; it is the golden-repo lookup, not the dump under test
         with patch(
-            "code_indexer.server.mcp.handlers.xray._dump_ast._resolve_repo_path",
+            "cidx_xray.server.mcp.xray._dump_ast._resolve_repo_path",
             return_value=str(repo),
         ):
             return _body(
@@ -110,7 +110,7 @@ _SEARCH_ARGS = {
 
 class TestNewLanguageFrontDoors:
     def test_mcp_xray_search_evaluates_every_new_extension(self, door_env):
-        from code_indexer.server.mcp.handlers.xray import handle_xray_search
+        from cidx_xray.server.mcp.xray import handle_xray_search
 
         _assert_every_file_evaluated(
             door_env.mcp(handle_xray_search, _SEARCH_ARGS, "alice")
@@ -129,7 +129,7 @@ class TestNewLanguageFrontDoors:
         _assert_every_file_evaluated(result)
 
     def test_mcp_xray_explore_ast_debug_or_explicit_error(self, door_env):
-        from code_indexer.server.mcp.handlers.xray import handle_xray_explore
+        from cidx_xray.server.mcp.xray import handle_xray_explore
 
         body = door_env.mcp(handle_xray_explore, _SEARCH_ARGS, "carol")
         _assert_every_file_evaluated(body)
@@ -181,7 +181,7 @@ def _assert_upper_case_files_evaluated(result: Dict[str, Any]) -> None:
 
 class TestUpperCaseExtensionFrontDoors:
     def test_mcp_xray_search_evaluates_upper_case_extensions(self, upper_env):
-        from code_indexer.server.mcp.handlers.xray import handle_xray_search
+        from cidx_xray.server.mcp.xray import handle_xray_search
 
         _assert_upper_case_files_evaluated(
             upper_env.mcp(handle_xray_search, _SEARCH_ARGS, "alice")

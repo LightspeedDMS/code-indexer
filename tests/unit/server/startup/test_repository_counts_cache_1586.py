@@ -8,7 +8,7 @@ _index_exists() PER REPO synchronously on every single invocation.
 JobMetrics registers TWO separate observable-gauge callbacks
 (_observe_total_repos, _observe_indexed_repos) that EACH call this same
 callback, so the walk ran twice per collection cycle. At production scale
-(~900 repos, per this project's documented "design for 900" rule) this
+(~many repositories, per this project's documented "design for 900" rule) this
 becomes tens of thousands of filesystem/NFS metadata ops per 60s export
 cycle, and OTEL's SynchronousMeasurementConsumer.collect() enforces
 export_timeout_millis (default 30s) checked only BETWEEN callbacks -- never
@@ -20,7 +20,7 @@ returns the last-computed value immediately and refreshes that value on a
 background daemon thread at most once per refresh_interval_seconds,
 single-flighted. A stalled refresh never blocks a caller.
 
-These tests prove the fix at SYNTHESIZED FLEET CARDINALITY (900 repos) per
+These tests prove the fix at SYNTHESIZED FLEET CARDINALITY (many repositories) per
 this project's explicit "prove it at 900, not at 20" rule -- a fake,
 call-counting golden_repo_manager double stands in for the real
 GoldenRepoManager (an external collaborator, not the code under test) so
@@ -96,7 +96,7 @@ class _FakeGoldenRepoManagerAtScale:
     def get_golden_repo(self, alias: str) -> Dict[str, Any]:
         return {"alias": alias}
 
-    def _index_exists(self, golden_repo: Dict[str, Any], kind: str) -> bool:
+    def counts_as_indexed(self, golden_repo: Dict[str, Any]) -> bool:
         return True
 
 

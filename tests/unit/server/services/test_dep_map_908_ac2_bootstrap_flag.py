@@ -62,7 +62,7 @@ class TestAC2BootstrapFlag:
             progress_callback=lambda p, i: progress_events.append((p, i)),
         )
 
-        from code_indexer.server.services.dep_map_health_detector import (
+        from cidx_depmap.server.dep_map_health_detector import (
             DepMapHealthDetector,
         )
 
@@ -87,7 +87,7 @@ def test_factory_wires_enable_graph_channel_repair_from_config(tmp_path):
     """
     from unittest.mock import MagicMock, patch
 
-    from code_indexer.server.web.dependency_map_routes import _build_repair_executor
+    from cidx_depmap.server.web.routes import _build_repair_executor
 
     fake_config = MagicMock()
     fake_config.enable_graph_channel_repair = False
@@ -108,15 +108,11 @@ def test_factory_wires_enable_graph_channel_repair_from_config(tmp_path):
         lambda alias: f"/mock/{alias}"
     )
 
-    with (
-        patch(
-            "code_indexer.server.services.config_service.get_config_service",
-            return_value=fake_config_service,
-        ),
-        patch(
-            "code_indexer.server.web.routes._get_golden_repo_manager",
-            return_value=fake_golden_repo_manager,
-        ),
+    fake_dep_map_service._golden_repos_manager = fake_golden_repo_manager
+
+    with patch(
+        "code_indexer.server.services.config_service.get_config_service",
+        return_value=fake_config_service,
     ):
         executor = _build_repair_executor(
             fake_dep_map_service, tmp_path, fake_activity_journal

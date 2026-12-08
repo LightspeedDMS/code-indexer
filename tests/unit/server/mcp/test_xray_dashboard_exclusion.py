@@ -16,6 +16,7 @@ import pytest
 
 from code_indexer.server.services.job_tracker import JobTracker
 from code_indexer.server.storage.database_manager import DatabaseSchema
+from tests.unit.server._xray_feature import xray_dispatch_policy_installed
 
 
 # ---------------------------------------------------------------------------
@@ -239,6 +240,7 @@ def test_dashboard_passes_exclusion_to_job_tracker():
     dashboard = DashboardService()
 
     with (
+        xray_dispatch_policy_installed(),
         patch.object(dashboard, "_get_job_tracker", return_value=mock_tracker),
         patch.object(dashboard, "_get_background_job_manager", return_value=mock_bjm),
     ):

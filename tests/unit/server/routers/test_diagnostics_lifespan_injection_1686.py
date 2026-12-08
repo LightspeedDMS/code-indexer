@@ -57,7 +57,7 @@ from code_indexer.server.routers import diagnostics as diagnostics_router_module
 
 
 @pytest.fixture()
-def diagnostics_singleton_reset_to_none():
+def diagnostics_singleton_reset_to_none(monkeypatch):
     """Explicitly save the current `diagnostics_service` module attribute,
     set it to None for the duration of the test (simulating the real
     server-startup ordering where lifespan's Bug #532 injection runs
@@ -65,6 +65,10 @@ def diagnostics_singleton_reset_to_none():
     value afterward -- regardless of what earlier tests in the same pytest
     process may have already constructed or patched.
     """
+    monkeypatch.setattr(
+        "code_indexer.server.services.fts_backfill.scheduler.FtsBackfillSweepScheduler.start",
+        lambda self: None,
+    )
     original_value = diagnostics_router_module.diagnostics_service
     diagnostics_router_module.diagnostics_service = None
     try:

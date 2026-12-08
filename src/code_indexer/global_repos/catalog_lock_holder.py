@@ -22,9 +22,12 @@ import os
 from contextlib import contextmanager
 from typing import Any, FrozenSet, Iterator, Optional, Protocol, Tuple
 
+from cidx_sdk.catalog_lock import DEPENDENCY_MAP_LOCK_OWNER, MEMORY_LOCK_OWNER_PREFIX
+
 logger = logging.getLogger(__name__)
 
 CATALOG_LOCK_ALIAS = "cidx-meta"
+XRAY_PATTERN_LOCK_OWNER_PREFIX = "xray-pattern:"
 # ^ coupled server/mcp/handlers/files.py acquires write mode as owner_name "mcp_write_mode"
 _WRITE_MODE_OWNER = "mcp_write_mode"
 # ^ invariant never cooperative: while the backup's git writes run no catalog writer piggybacks
@@ -105,15 +108,6 @@ def _cooperative_owners() -> Tuple[FrozenSet[str], Tuple[str, ...]]:
         META_DIRECTORY_UPDATER_LOCK_OWNER,
     )
     from code_indexer.global_repos.refresh_scheduler import REFRESH_LOCK_OWNER
-    from code_indexer.server.services.dependency_map_service import (
-        DEPENDENCY_MAP_LOCK_OWNER,
-    )
-    from code_indexer.server.services.memory_store_service import (
-        MEMORY_LOCK_OWNER_PREFIX,
-    )
-    from code_indexer.server.services.xray_pattern_service import (
-        XRAY_PATTERN_LOCK_OWNER_PREFIX,
-    )
 
     exact = frozenset(
         {

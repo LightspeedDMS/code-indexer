@@ -85,6 +85,11 @@ def _app(
     )
 
     root = tmp_path_factory.mktemp("config-secrets-write-only")
+    server = root / "server"
+    server.mkdir()
+    from tests.unit.server._startup_sweeps import disable_startup_fts_sweep
+
+    disable_startup_fts_sweep(server)
     reset_config_service()
     try:
         with isolated_app(root) as app, TestClient(app) as c:

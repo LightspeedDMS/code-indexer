@@ -21,6 +21,7 @@ from datetime import datetime, timedelta, timezone
 from typing import Any, Dict, List, Optional
 
 from code_indexer.server.storage.database_manager import DatabaseConnectionManager
+from code_indexer.server.storage.shared.job_status_filter import active_repo_job_query
 
 # Story #1586 AC3: cidx.jobs.* OTEL metrics -- no-op when telemetry is
 # disabled (JobMetrics.is_active gates every record_* call internally).
@@ -1347,6 +1348,31 @@ class JobTracker:
         with self._conn_manager.guarded_connection() as conn:
             fetched = conn.execute(sql, params).fetchall()
         return [_tracked_job_to_dict(_row_to_tracked_job(row)) for row in fetched]
+
+    def has_active_repo_job(
+        self,
+        aliases: tuple[str, str],
+        operations: tuple[str, ...],
+        operation_prefix: str,
+    ) -> bool:
+        if self._backend is not None:
+            return bool(
+                self._backend.has_active_repo_job(aliases, operations, operation_prefix)
+            )
+        sql, params = active_repo_job_query("?", aliases, operations, operation_prefix)
+        with self._conn_manager.guarded_connection() as conn:
+            return conn.execute(sql, params).fetchone() is not None
+
+    def active_job_id(self, operation_type: str, repo_alias: str) -> Optional[str]:
+        """The job_id of the active (pending or running) job for
+        (*operation_type*, *repo_alias*), or None.
+
+        One direct, cluster-wide lookup -- unlike ``check_operation_conflict``'s
+        paginated ``list_jobs`` scan, which can miss the row (Bug #1220). A
+        store read failure RAISES: a caller deciding whether it may write must
+        never read "could not ask" as "no job".
+        """
+        return self._find_blocking_active_job_id(operation_type, repo_alias)
 
     def check_operation_conflict(
         self,

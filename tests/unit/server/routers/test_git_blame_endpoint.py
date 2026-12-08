@@ -30,6 +30,7 @@ from fastapi.testclient import TestClient
 from code_indexer.server.app import app
 from code_indexer.server.auth.dependencies import get_current_user
 
+
 # Required keys in each blame line entry
 _LINE_KEYS = {"line_number", "commit_hash", "author", "date", "content"}
 

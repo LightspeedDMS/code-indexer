@@ -149,5 +149,11 @@ class RedactingLogRecordExporter(LogRecordExporter):
         records = redact_each(batch, _redacted_log_record, "log record")
         return self._delegate.export(records)
 
-    def shutdown(self) -> None:
+    # ^ why delegate.shutdown() without timeout_millis, not forwarded; exporters of OTel SDK < 1.46 take no arguments
+    def shutdown(self, timeout_millis: float = 30000, **kwargs: Any) -> None:
         self._delegate.shutdown()
+
+    def force_flush(self, timeout_millis: int = 30000) -> bool:
+        """Flush the wrapped exporter. Abstract on LogRecordExporter in
+        current OpenTelemetry SDKs: without it the class cannot be built."""
+        return bool(self._delegate.force_flush(timeout_millis))

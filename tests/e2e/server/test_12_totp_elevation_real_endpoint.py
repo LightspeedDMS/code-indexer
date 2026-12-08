@@ -41,13 +41,12 @@ import time
 import uuid
 from typing import Iterator, Optional
 
-import httpx
 import jwt as pyjwt
 import pyotp
 import pytest
 from fastapi.testclient import TestClient
 
-from tests.e2e.helpers import _auth_headers
+from tests.e2e.helpers import ClientResponse, _auth_headers
 
 # ---------------------------------------------------------------------------
 # Environment variable names — no hardcoded defaults
@@ -230,18 +229,19 @@ def _call_elevate(
     auth_token: str,
     totp_code: Optional[str] = None,
     recovery_code: Optional[str] = None,
-) -> httpx.Response:
+) -> ClientResponse:
     """Call POST /auth/elevate with Bearer token and optional OTP or recovery code."""
     body: dict = {}
     if totp_code is not None:
         body["totp_code"] = totp_code
     if recovery_code is not None:
         body["recovery_code"] = recovery_code
-    return client.post(
+    response: ClientResponse = client.post(
         "/auth/elevate",
         json=body,
         headers=_auth_headers(auth_token),
     )
+    return response
 
 
 # ---------------------------------------------------------------------------

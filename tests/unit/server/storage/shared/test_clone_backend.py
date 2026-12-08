@@ -430,7 +430,7 @@ class TestCloneBackendFactory:
         cow_config = CowDaemonConfig(
             daemon_url="http://storage:8081",
             api_key="secret-key",
-            mount_point="/mnt/nfs/cidx",
+            mount_point="/mnt/example-index",
         )
 
         backend = CloneBackendFactory.create(
@@ -439,6 +439,35 @@ class TestCloneBackendFactory:
         )
 
         assert isinstance(backend, CowDaemonBackend)
+
+    def test_delegated_backend_returned_for_delegated_config(self):
+        """Factory returns DelegatedCloneBackend when clone_backend='delegated'."""
+        from code_indexer.server.storage.shared.clone_backend import (
+            CloneBackendFactory,
+            DelegatedCloneBackend,
+        )
+        from code_indexer.server.utils.config_manager import ContentServiceConfig
+
+        content_service_config = ContentServiceConfig(
+            endpoint="http://content.example.com:8080",
+            api_key="secret-key",
+            mount_point="/mnt/example-index",
+        )
+
+        backend = CloneBackendFactory.create(
+            clone_backend_type="delegated",
+            versioned_base="/tmp/versioned",
+            endpoint_config=content_service_config,
+        )
+
+        assert isinstance(backend, DelegatedCloneBackend)
+
+    def test_delegated_backend_requires_endpoint_config(self):
+        """Factory raises ValueError when delegated backend lacks its config."""
+        from code_indexer.server.storage.shared.clone_backend import CloneBackendFactory
+
+        with pytest.raises(ValueError, match="endpoint_config is required"):
+            CloneBackendFactory.create(clone_backend_type="delegated")
 
     def test_invalid_backend_type_raises_value_error(self):
         """Factory raises ValueError for unknown backend type."""
@@ -458,6 +487,7 @@ class TestCloneBackendFactory:
         assert "local" in msg
         assert "ontap" in msg
         assert "cow-daemon" in msg
+        assert "delegated" in msg
 
 
 # ---------------------------------------------------------------------------
@@ -504,11 +534,31 @@ class TestProtocolConformance:
         config = CowDaemonConfig(
             daemon_url="http://localhost:8081",
             api_key="key",
-            mount_point="/mnt/nfs/cidx",
+            mount_point="/mnt/example-index",
         )
         backend = CowDaemonBackend(config=config)
 
         assert callable(getattr(backend, "create_clone", None))
+        assert callable(getattr(backend, "delete_clone", None))
+        assert callable(getattr(backend, "list_clones", None))
+        assert callable(getattr(backend, "clone_exists", None))
+
+    def test_delegated_backend_conforms_to_protocol(self, tmp_path):
+        """DelegatedCloneBackend has all CloneBackend Protocol methods."""
+        from code_indexer.server.storage.shared.clone_backend import (
+            DelegatedCloneBackend,
+        )
+        from code_indexer.server.utils.config_manager import ContentServiceConfig
+
+        config = ContentServiceConfig(
+            endpoint="http://content.example.com:8080",
+            api_key="key",
+            mount_point="/mnt/example-index",
+        )
+        backend = DelegatedCloneBackend(config=config, versioned_base=str(tmp_path))
+
+        assert callable(getattr(backend, "create_clone", None))
+        assert callable(getattr(backend, "create_clone_at_path", None))
         assert callable(getattr(backend, "delete_clone", None))
         assert callable(getattr(backend, "list_clones", None))
         assert callable(getattr(backend, "clone_exists", None))
@@ -534,7 +584,7 @@ def _make_cow_config(timeout_seconds: int = 30):
     return CowDaemonConfig(
         daemon_url="http://daemon:8081",
         api_key="test-api-key",
-        mount_point="/mnt/nfs/cidx",
+        mount_point="/mnt/example-index",
         poll_interval_seconds=1,
         timeout_seconds=timeout_seconds,
         # Bug #1320: daemon_storage_path defaults to the SAME value as mount_point.
@@ -545,7 +595,7 @@ def _make_cow_config(timeout_seconds: int = 30):
         # error handling) unaffected by path translation. Tests that specifically
         # exercise translation/no-translation semantics construct their own
         # CowDaemonConfig with an explicit daemon_storage_path (including None).
-        daemon_storage_path="/mnt/nfs/cidx",
+        daemon_storage_path="/mnt/example-index",
     )
 
 
@@ -604,15 +654,15 @@ class TestCowDaemonBackendCreateClone:
         mock_req = _mock_requests_module(post_resp=post_resp, get_resp=poll_resp)
 
         with patch.dict(sys.modules, {"requests": mock_req}):
-            backend.create_clone("/mnt/nfs/cidx/src/repo", "ns", "v_123")
+            backend.create_clone("/mnt/example-index/src/repo", "ns", "v_123")
 
         mock_req.post.assert_called_once()
         call_kwargs = mock_req.post.call_args
         assert "/api/v1/clones" in call_kwargs[0][0]
         body = call_kwargs[1]["json"]
-        assert body["source_path"] == "/mnt/nfs/cidx/src/repo"
+        assert body["source_path"] == "/mnt/example-index/src/repo"
         # Canonical dest: {mount}/.versioned/{ns}/{name}
-        assert body["dest_path"] == "/mnt/nfs/cidx/.versioned/ns/v_123"
+        assert body["dest_path"] == "/mnt/example-index/.versioned/ns/v_123"
         # daemon identity derived from dest parent/name (ns, v_123)
         assert body["namespace"] == "ns"
         assert body["name"] == "v_123"
@@ -627,9 +677,9 @@ class TestCowDaemonBackendCreateClone:
         mock_req = _mock_requests_module(post_resp=post_resp, get_resp=done_resp)
 
         with patch.dict(sys.modules, {"requests": mock_req}):
-            result = backend.create_clone("/mnt/nfs/cidx/src", "myns", "v_777")
+            result = backend.create_clone("/mnt/example-index/src", "myns", "v_777")
 
-        assert result == "/mnt/nfs/cidx/.versioned/myns/v_777"
+        assert result == "/mnt/example-index/.versioned/myns/v_777"
 
     def test_create_clone_sends_bearer_auth(self):
         """create_clone includes Authorization Bearer header on POST."""
@@ -639,7 +689,7 @@ class TestCowDaemonBackendCreateClone:
         mock_req = _mock_requests_module(post_resp=post_resp, get_resp=poll_resp)
 
         with patch.dict(sys.modules, {"requests": mock_req}):
-            backend.create_clone("/mnt/nfs/cidx/src", "ns", "v_1")
+            backend.create_clone("/mnt/example-index/src", "ns", "v_1")
 
         headers = mock_req.post.call_args[1]["headers"]
         assert headers["Authorization"] == "Bearer test-api-key"
@@ -657,10 +707,10 @@ class TestCowDaemonBackendCreateClone:
 
         with patch.dict(sys.modules, {"requests": mock_req}):
             with patch("time.sleep"):
-                result = backend.create_clone("/mnt/nfs/cidx/src", "ns", "v_99")
+                result = backend.create_clone("/mnt/example-index/src", "ns", "v_99")
 
         assert mock_req.get.call_count == 3
-        assert result == "/mnt/nfs/cidx/.versioned/ns/v_99"
+        assert result == "/mnt/example-index/.versioned/ns/v_99"
 
     def test_create_clone_raises_runtime_error_on_failed_job(self):
         """create_clone raises RuntimeError when job status is 'failed'."""
@@ -671,7 +721,7 @@ class TestCowDaemonBackendCreateClone:
 
         with patch.dict(sys.modules, {"requests": mock_req}):
             with pytest.raises(RuntimeError, match="disk full"):
-                backend.create_clone("/mnt/nfs/cidx/src", "ns", "clone")
+                backend.create_clone("/mnt/example-index/src", "ns", "clone")
 
     def test_create_clone_raises_timeout_error_when_job_stalls(self):
         """create_clone raises TimeoutError when job does not complete in time."""
@@ -682,7 +732,7 @@ class TestCowDaemonBackendCreateClone:
 
         with patch.dict(sys.modules, {"requests": mock_req}):
             with pytest.raises(TimeoutError, match="slow-job"):
-                backend.create_clone("/mnt/nfs/cidx/src", "ns", "clone")
+                backend.create_clone("/mnt/example-index/src", "ns", "clone")
 
     def test_create_clone_sanitizes_namespace_with_dots(self):
         """Bug #1084: dotted alias sanitized (dots->underscores) in the canonical dest."""
@@ -693,15 +743,17 @@ class TestCowDaemonBackendCreateClone:
 
         with patch.dict(sys.modules, {"requests": mock_req}):
             result = backend.create_clone(
-                "/mnt/nfs/cidx/src/repo", "alias.with.dots", "v_123"
+                "/mnt/example-index/src/repo", "alias.with.dots", "v_123"
             )
 
         body = mock_req.post.call_args[1]["json"]
         # Canonical dest carries the sanitized namespace under .versioned/.
-        assert body["dest_path"] == "/mnt/nfs/cidx/.versioned/alias_with_dots/v_123"
+        assert (
+            body["dest_path"] == "/mnt/example-index/.versioned/alias_with_dots/v_123"
+        )
         assert body["namespace"] == "alias_with_dots"
         assert body["name"] == "v_123"
-        assert result == "/mnt/nfs/cidx/.versioned/alias_with_dots/v_123"
+        assert result == "/mnt/example-index/.versioned/alias_with_dots/v_123"
 
     def test_create_clone_sanitizes_name_with_dots(self):
         """Bug #1084: dotted name sanitized (dots->underscores) in the canonical dest."""
@@ -711,10 +763,10 @@ class TestCowDaemonBackendCreateClone:
         mock_req = _mock_requests_module(post_resp=post_resp, get_resp=poll_resp)
 
         with patch.dict(sys.modules, {"requests": mock_req}):
-            backend.create_clone("/mnt/nfs/cidx/src/repo", "ns", "v_1.2.3")
+            backend.create_clone("/mnt/example-index/src/repo", "ns", "v_1.2.3")
 
         body = mock_req.post.call_args[1]["json"]
-        assert body["dest_path"] == "/mnt/nfs/cidx/.versioned/ns/v_1_2_3"
+        assert body["dest_path"] == "/mnt/example-index/.versioned/ns/v_1_2_3"
         assert body["namespace"] == "ns"
         assert body["name"] == "v_1_2_3"
 
@@ -727,10 +779,10 @@ class TestCowDaemonBackendCreateClone:
         config = CowDaemonConfig(
             daemon_url="http://daemon:8081",
             api_key="key",
-            mount_point="/mnt/cow-storage",
+            mount_point="/example/mount",
             poll_interval_seconds=1,
             timeout_seconds=30,
-            daemon_storage_path="/home/opuser/cow-storage",
+            daemon_storage_path="/srv/example/storage",
         )
         backend = CowDaemonBackend(
             config=config, visibility_waiter=_noop_visibility_waiter
@@ -745,20 +797,19 @@ class TestCowDaemonBackendCreateClone:
         # Source is the base clone under the mount (real refresh flow); when
         # daemon_storage_path is set, BOTH source and dest are translated to the
         # daemon-local storage path.
-        source = "/mnt/cow-storage/langfuse_alias"
+        source = "/example/mount/example_trace"
         with patch.dict(sys.modules, {"requests": mock_req}):
-            result = backend.create_clone(source, "langfuse.alias", "v_123")
+            result = backend.create_clone(source, "example.trace", "v_123")
 
         # Returned path is the canonical CIDX mount-point view.
-        assert result == "/mnt/cow-storage/.versioned/langfuse_alias/v_123"
+        assert result == "/example/mount/.versioned/example_trace/v_123"
         body = mock_req.post.call_args[1]["json"]
         # source + dest translated to daemon-local storage path, dest still canonical.
-        assert body["source_path"] == "/home/opuser/cow-storage/langfuse_alias"
+        assert body["source_path"] == "/srv/example/storage/example_trace"
         assert (
-            body["dest_path"]
-            == "/home/opuser/cow-storage/.versioned/langfuse_alias/v_123"
+            body["dest_path"] == "/srv/example/storage/.versioned/example_trace/v_123"
         )
-        assert body["namespace"] == "langfuse_alias"
+        assert body["namespace"] == "example_trace"
 
 
 class TestCowDaemonBackendDeleteClone:
@@ -771,7 +822,7 @@ class TestCowDaemonBackendDeleteClone:
         mock_req = _mock_requests_module(delete_resp=del_resp)
 
         with patch.dict(sys.modules, {"requests": mock_req}):
-            result = backend.delete_clone("/mnt/nfs/cidx/myns/my-clone")
+            result = backend.delete_clone("/mnt/example-index/myns/my-clone")
 
         mock_req.delete.assert_called_once()
         url = mock_req.delete.call_args[0][0]
@@ -785,7 +836,7 @@ class TestCowDaemonBackendDeleteClone:
         mock_req = _mock_requests_module(delete_resp=del_resp)
 
         with patch.dict(sys.modules, {"requests": mock_req}):
-            result = backend.delete_clone("/mnt/nfs/cidx/ns/clone")
+            result = backend.delete_clone("/mnt/example-index/ns/clone")
 
         assert result is True
         del_resp.raise_for_status.assert_not_called()
@@ -802,7 +853,7 @@ class TestCowDaemonBackendDeleteClone:
         backend = _make_cow_backend()
 
         with pytest.raises(ValueError, match="at least namespace/name"):
-            backend.delete_clone("/mnt/nfs/cidx/only-one-segment")
+            backend.delete_clone("/mnt/example-index/only-one-segment")
 
     def test_delete_clone_sends_bearer_auth(self):
         """delete_clone includes Authorization Bearer header."""
@@ -811,7 +862,7 @@ class TestCowDaemonBackendDeleteClone:
         mock_req = _mock_requests_module(delete_resp=del_resp)
 
         with patch.dict(sys.modules, {"requests": mock_req}):
-            backend.delete_clone("/mnt/nfs/cidx/ns/c")
+            backend.delete_clone("/mnt/example-index/ns/c")
 
         headers = mock_req.delete.call_args[1]["headers"]
         assert headers["Authorization"] == "Bearer test-api-key"
@@ -826,7 +877,7 @@ class TestCowDaemonBackendDeleteClone:
 
         with patch.dict(sys.modules, {"requests": mock_req}):
             result = backend.delete_clone(
-                "/mnt/nfs/cidx/.versioned/my_repo/v_1700000000"
+                "/mnt/example-index/.versioned/my_repo/v_1700000000"
             )
 
         url = mock_req.delete.call_args[0][0]
@@ -840,7 +891,7 @@ class TestCowDaemonBackendDeleteClone:
         mock_req = _mock_requests_module(delete_resp=del_resp)
 
         with patch.dict(sys.modules, {"requests": mock_req}):
-            backend.delete_clone("/mnt/nfs/cidx/legacy_ns/v_1699999999")
+            backend.delete_clone("/mnt/example-index/legacy_ns/v_1699999999")
 
         url = mock_req.delete.call_args[0][0]
         assert url.endswith("/api/v1/clones/legacy_ns/v_1699999999")
@@ -874,9 +925,9 @@ class TestCowDaemonBackendListClones:
         mock_req = _mock_requests_module(get_resp=get_resp)
 
         with patch.dict(sys.modules, {"requests": mock_req}):
-            backend.list_clones("langfuse.alias.x")
+            backend.list_clones("example.trace.x")
 
-        assert mock_req.get.call_args[1]["params"]["namespace"] == "langfuse_alias_x"
+        assert mock_req.get.call_args[1]["params"]["namespace"] == "example_trace_x"
 
     def test_list_clones_sends_bearer_auth(self):
         """list_clones includes Authorization Bearer header."""
@@ -1255,9 +1306,9 @@ class TestCowDaemonBackendSanitizeIdentifier:
         from code_indexer.server.storage.shared.clone_backend import CowDaemonBackend
 
         result = CowDaemonBackend._sanitize_identifier(
-            "langfuse_Claude_Code_jane.doe_example.com-global"
+            "example_trace_sample.example.com-global"
         )
-        assert result == "langfuse_Claude_Code_jane_doe_example_com-global"
+        assert result == "example_trace_sample_example_com-global"
 
     def test_sanitize_leaves_safe_chars_untouched(self):
         """_sanitize_identifier does not change alphanumeric, hyphen, or underscore."""
@@ -1345,7 +1396,7 @@ class TestCowDaemonBackendCreateCloneAtPath:
 
         with patch.dict(sys.modules, {"requests": mock_req}):
             backend.create_clone_at_path(
-                "/mnt/nfs/cidx/src/repo", "/mnt/nfs/cidx/myns/myclone"
+                "/mnt/example-index/src/repo", "/mnt/example-index/myns/myclone"
             )
 
         mock_req.post.assert_called_once()
@@ -1358,10 +1409,10 @@ class TestCowDaemonBackendCreateCloneAtPath:
         post_resp = _make_response(202, {"job_id": "job-abc"})
         poll_resp = _make_response(200, {"status": "completed", "clone_path": "ns/cl"})
         mock_req = _mock_requests_module(post_resp=post_resp, get_resp=poll_resp)
-        dest = "/mnt/nfs/cidx/myns/myclone"
+        dest = "/mnt/example-index/myns/myclone"
 
         with patch.dict(sys.modules, {"requests": mock_req}):
-            backend.create_clone_at_path("/mnt/nfs/cidx/src/repo", dest)
+            backend.create_clone_at_path("/mnt/example-index/src/repo", dest)
 
         body = mock_req.post.call_args[1]["json"]
         assert body["dest_path"] == dest
@@ -1375,11 +1426,11 @@ class TestCowDaemonBackendCreateCloneAtPath:
 
         with patch.dict(sys.modules, {"requests": mock_req}):
             backend.create_clone_at_path(
-                "/mnt/nfs/cidx/src/myrepo", "/mnt/nfs/cidx/ns/cl"
+                "/mnt/example-index/src/myrepo", "/mnt/example-index/ns/cl"
             )
 
         body = mock_req.post.call_args[1]["json"]
-        assert body["source_path"] == "/mnt/nfs/cidx/src/myrepo"
+        assert body["source_path"] == "/mnt/example-index/src/myrepo"
 
     def test_create_clone_at_path_sanitizes_namespace_from_dest_path(self):
         """create_clone_at_path derives namespace from dest_path parent directory, sanitized."""
@@ -1391,8 +1442,8 @@ class TestCowDaemonBackendCreateCloneAtPath:
         # dest_path parent name contains dots — must be sanitized
         with patch.dict(sys.modules, {"requests": mock_req}):
             backend.create_clone_at_path(
-                "/mnt/nfs/cidx/src/repo",
-                "/mnt/nfs/cidx/jane.doe/myclone",
+                "/mnt/example-index/src/repo",
+                "/mnt/example-index/jane.doe/myclone",
             )
 
         body = mock_req.post.call_args[1]["json"]
@@ -1407,8 +1458,8 @@ class TestCowDaemonBackendCreateCloneAtPath:
 
         with patch.dict(sys.modules, {"requests": mock_req}):
             backend.create_clone_at_path(
-                "/mnt/nfs/cidx/src/repo",
-                "/mnt/nfs/cidx/ns/my.clone.v1",
+                "/mnt/example-index/src/repo",
+                "/mnt/example-index/ns/my.clone.v1",
             )
 
         body = mock_req.post.call_args[1]["json"]
@@ -1422,10 +1473,10 @@ class TestCowDaemonBackendCreateCloneAtPath:
             200, {"status": "completed", "clone_path": "something/else"}
         )
         mock_req = _mock_requests_module(post_resp=post_resp, get_resp=poll_resp)
-        dest = "/mnt/nfs/cidx/myns/myclone"
+        dest = "/mnt/example-index/myns/myclone"
 
         with patch.dict(sys.modules, {"requests": mock_req}):
-            result = backend.create_clone_at_path("/mnt/nfs/cidx/src/repo", dest)
+            result = backend.create_clone_at_path("/mnt/example-index/src/repo", dest)
 
         assert result == dest
 
@@ -1438,7 +1489,7 @@ class TestCowDaemonBackendCreateCloneAtPath:
 
         with patch.dict(sys.modules, {"requests": mock_req}):
             backend.create_clone_at_path(
-                "/mnt/nfs/cidx/src/repo", "/mnt/nfs/cidx/ns/cl"
+                "/mnt/example-index/src/repo", "/mnt/example-index/ns/cl"
             )
 
         headers = mock_req.post.call_args[1]["headers"]
@@ -1456,8 +1507,8 @@ class TestCowDaemonBackendCreateCloneAtPath:
 
         with patch.dict(sys.modules, {"requests": mock_req}):
             backend.create_clone_at_path(
-                "/mnt/nfs/cidx/src/repo",
-                "/mnt/nfs/cidx/dest/repo",
+                "/mnt/example-index/src/repo",
+                "/mnt/example-index/dest/repo",
                 preserve_attrs=True,
             )
 
@@ -1474,8 +1525,8 @@ class TestCowDaemonBackendCreateCloneAtPath:
 
         with patch.dict(sys.modules, {"requests": mock_req}):
             backend.create_clone_at_path(
-                "/mnt/nfs/cidx/src/repo",
-                "/mnt/nfs/cidx/dest/repo",
+                "/mnt/example-index/src/repo",
+                "/mnt/example-index/dest/repo",
                 preserve_attrs=False,
             )
 
@@ -1493,28 +1544,26 @@ class TestCowDaemonBackendTranslateFromDaemonPath:
         config = CowDaemonConfig(
             daemon_url="http://daemon:8081",
             api_key="key",
-            mount_point="/mnt/cow-storage",
+            mount_point="/example/mount",
             poll_interval_seconds=1,
             timeout_seconds=30,
-            daemon_storage_path="/home/opuser/cow-storage",
+            daemon_storage_path="/srv/example/storage",
         )
         return CowDaemonBackend(config=config)
 
     def test_translate_from_daemon_path_strips_daemon_prefix_and_adds_mount_point(self):
-        """Daemon absolute path /home/opuser/cow-storage/ns/name -> /mnt/cow-storage/ns/name."""
+        """Daemon absolute path /srv/example/storage/ns/name -> /example/mount/ns/name."""
         backend = self._make_backend_with_translation()
         result = backend._translate_from_daemon_path(
-            "/home/opuser/cow-storage/langfuse_Claude_Code_jane_doe/v_123"
+            "/srv/example/storage/example_trace_sample/v_123"
         )
-        assert result == "/mnt/cow-storage/langfuse_Claude_Code_jane_doe/v_123"
+        assert result == "/example/mount/example_trace_sample/v_123"
 
     def test_translate_from_daemon_path_handles_path_without_leading_slash(self):
-        """Daemon returns path without leading slash (e.g. 'home/opuser/cow-storage/ns/name')."""
+        """Daemon returns path without leading slash (e.g. 'srv/example/storage/ns/name')."""
         backend = self._make_backend_with_translation()
-        result = backend._translate_from_daemon_path(
-            "home/opuser/cow-storage/myns/v_456"
-        )
-        assert result == "/mnt/cow-storage/myns/v_456"
+        result = backend._translate_from_daemon_path("srv/example/storage/myns/v_456")
+        assert result == "/example/mount/myns/v_456"
 
     def test_translate_from_daemon_path_no_daemon_storage_path_uses_original_behaviour(
         self,
@@ -1522,7 +1571,7 @@ class TestCowDaemonBackendTranslateFromDaemonPath:
         """When daemon_storage_path unset, prepends mount_point directly to clone_path."""
         backend = _make_cow_backend()  # no daemon_storage_path
         result = backend._translate_from_daemon_path("ns/clone-001")
-        assert result == "/mnt/nfs/cidx/ns/clone-001"
+        assert result == "/mnt/example-index/ns/clone-001"
 
 
 class TestCowDaemonBackendPathTranslation:
@@ -1534,10 +1583,10 @@ class TestCowDaemonBackendPathTranslation:
         return CowDaemonConfig(
             daemon_url="http://daemon:8081",
             api_key="test-api-key",
-            mount_point="/mnt/cow-storage",
+            mount_point="/example/mount",
             poll_interval_seconds=1,
             timeout_seconds=30,
-            daemon_storage_path="/home/opuser/cow-storage",
+            daemon_storage_path="/srv/example/storage",
         )
 
     def test_create_clone_at_path_translates_paths_when_daemon_storage_path_set(self):
@@ -1555,15 +1604,15 @@ class TestCowDaemonBackendPathTranslation:
 
         with patch.dict(sys.modules, {"requests": mock_req}):
             backend.create_clone_at_path(
-                "/mnt/cow-storage/golden-repos/myrepo",
-                "/mnt/cow-storage/golden-repos/myrepo/.versioned/ns/v_123",
+                "/example/mount/golden-repos/myrepo",
+                "/example/mount/golden-repos/myrepo/.versioned/ns/v_123",
             )
 
         body = mock_req.post.call_args[1]["json"]
-        assert body["source_path"] == "/home/opuser/cow-storage/golden-repos/myrepo"
+        assert body["source_path"] == "/srv/example/storage/golden-repos/myrepo"
         assert (
             body["dest_path"]
-            == "/home/opuser/cow-storage/golden-repos/myrepo/.versioned/ns/v_123"
+            == "/srv/example/storage/golden-repos/myrepo/.versioned/ns/v_123"
         )
 
     def test_create_clone_at_path_identity_translation_when_daemon_storage_path_equals_mount_point(
@@ -1582,13 +1631,13 @@ class TestCowDaemonBackendPathTranslation:
 
         with patch.dict(sys.modules, {"requests": mock_req}):
             backend.create_clone_at_path(
-                "/mnt/nfs/cidx/golden-repos/src",
-                "/mnt/nfs/cidx/golden-repos/dst",
+                "/mnt/example-index/golden-repos/src",
+                "/mnt/example-index/golden-repos/dst",
             )
 
         body = mock_req.post.call_args[1]["json"]
-        assert body["source_path"] == "/mnt/nfs/cidx/golden-repos/src"
-        assert body["dest_path"] == "/mnt/nfs/cidx/golden-repos/dst"
+        assert body["source_path"] == "/mnt/example-index/golden-repos/src"
+        assert body["dest_path"] == "/mnt/example-index/golden-repos/dst"
 
     def test_create_clone_at_path_rejects_path_outside_mount_point(self):
         """If daemon_storage_path is set, paths NOT under mount_point raise ValueError."""
@@ -1630,17 +1679,17 @@ class TestCowDaemonBackendTranslateToDaemonPathGuard:
         pass through the untranslatable mount-point path, which the daemon rejects with
         HTTP 400 PATH_NOT_ALLOWED)."""
         backend = self._make_backend(
-            mount_point="/mnt/cow-storage", daemon_storage_path=None
+            mount_point="/example/mount", daemon_storage_path=None
         )
 
         with pytest.raises(ValueError) as exc_info:
-            backend._translate_to_daemon_path("/mnt/cow-storage/.versioned/ns/v_123")
+            backend._translate_to_daemon_path("/example/mount/.versioned/ns/v_123")
 
         message = str(exc_info.value)
         assert "daemon_storage_path" in message
         assert "not configured" in message
-        assert "/mnt/cow-storage/.versioned/ns/v_123" in message
-        assert "/mnt/cow-storage" in message
+        assert "/example/mount/.versioned/ns/v_123" in message
+        assert "/example/mount" in message
 
     def test_no_op_when_mount_point_unset(self):
         """Genuine no-op: mount_point itself unset (no CoW daemon mount context at all)
@@ -1655,7 +1704,7 @@ class TestCowDaemonBackendTranslateToDaemonPathGuard:
         """Genuine no-op: path is not under mount_point at all (not a CoW-managed path)
         => passthrough unchanged, no raise, even though daemon_storage_path is unset."""
         backend = self._make_backend(
-            mount_point="/mnt/cow-storage", daemon_storage_path=None
+            mount_point="/example/mount", daemon_storage_path=None
         )
 
         result = backend._translate_to_daemon_path("/src/some-other-repo")
@@ -1666,15 +1715,13 @@ class TestCowDaemonBackendTranslateToDaemonPathGuard:
         """Sanity: with daemon_storage_path properly configured, translation succeeds
         (no raise) — the guard only fires on the unconfigured case."""
         backend = self._make_backend(
-            mount_point="/mnt/cow-storage",
-            daemon_storage_path="/home/opuser/cow-storage",
+            mount_point="/example/mount",
+            daemon_storage_path="/srv/example/storage",
         )
 
-        result = backend._translate_to_daemon_path(
-            "/mnt/cow-storage/.versioned/ns/v_123"
-        )
+        result = backend._translate_to_daemon_path("/example/mount/.versioned/ns/v_123")
 
-        assert result == "/home/opuser/cow-storage/.versioned/ns/v_123"
+        assert result == "/srv/example/storage/.versioned/ns/v_123"
 
 
 class TestBug1337GoldenReposSymlinkTranslation:
@@ -1710,7 +1757,7 @@ class TestBug1337GoldenReposSymlinkTranslation:
         config = replace(
             _make_cow_config(),
             mount_point=str(mount_point),
-            daemon_storage_path="/home/opuser/cow-storage",
+            daemon_storage_path="/srv/example/storage",
         )
         backend = CowDaemonBackend(
             config=config, visibility_waiter=_noop_visibility_waiter
@@ -1719,7 +1766,7 @@ class TestBug1337GoldenReposSymlinkTranslation:
         golden_path = str(golden_repos_dir / "myrepo")
         result = backend._translate_to_daemon_path(golden_path)
 
-        assert result == "/home/opuser/cow-storage/golden-repos/myrepo"
+        assert result == "/srv/example/storage/golden-repos/myrepo"
 
     def test_plain_golden_repos_dir_outside_cow_tree_raises(self, tmp_path):
         """Bug #1337 repro: golden_repos_dir is a PLAIN directory (never
@@ -1735,8 +1782,8 @@ class TestBug1337GoldenReposSymlinkTranslation:
 
         config = replace(
             _make_cow_config(),
-            mount_point="/mnt/cow-storage",
-            daemon_storage_path="/home/opuser/cow-storage",
+            mount_point="/example/mount",
+            daemon_storage_path="/srv/example/storage",
         )
         backend = CowDaemonBackend(
             config=config, visibility_waiter=_noop_visibility_waiter
@@ -1765,3 +1812,379 @@ class TestCloneBackendFactoryMissingConfig:
             CloneBackendFactory.create(
                 clone_backend_type="cow-daemon", cow_daemon_config=None
             )
+
+
+# ---------------------------------------------------------------------------
+# DelegatedCloneBackend: delegates the activated-repo CoW clone
+# to the content service; performs NO cidx-side filesystem copy.
+# ---------------------------------------------------------------------------
+
+
+class _FakeRequestException(Exception):
+    """Stand-in for requests.RequestException in delegated-backend tests."""
+
+
+def _make_content_service_config(timeout_seconds: int = 30):
+    from code_indexer.server.utils.config_manager import ContentServiceConfig
+
+    return ContentServiceConfig(
+        endpoint="http://content.example.com:8080",
+        api_key="test-api-key",
+        mount_point="/mnt/example-index",
+        timeout_seconds=timeout_seconds,
+        poll_interval_seconds=1,
+    )
+
+
+def _make_delegated_backend(versioned_base: str, timeout_seconds: int = 30):
+    from code_indexer.server.storage.shared.clone_backend import DelegatedCloneBackend
+
+    return DelegatedCloneBackend(
+        config=_make_content_service_config(timeout_seconds=timeout_seconds),
+        versioned_base=versioned_base,
+        visibility_waiter=_noop_visibility_waiter,
+    )
+
+
+def _mock_delegated_requests(post_resp=None, post_side_effect=None):
+    """MagicMock requests module for the delegated backend, with a real
+    RequestException class so `except requests.RequestException` matches."""
+    mock_req = MagicMock()
+    mock_req.RequestException = _FakeRequestException
+    if post_side_effect is not None:
+        mock_req.post.side_effect = post_side_effect
+    elif post_resp is not None:
+        mock_req.post.return_value = post_resp
+    return mock_req
+
+
+class TestDelegatedCloneBackendCreateCloneAtPath:
+    """create_clone_at_path forwards to the content service over HTTP (no local cp)."""
+
+    def test_posts_source_and_dest_to_cow_clone_path(self, tmp_path):
+        backend = _make_delegated_backend(str(tmp_path))
+        resp = _make_response(200, {"dest_path": "/d", "method": "reflink"})
+        mock_req = _mock_delegated_requests(post_resp=resp)
+
+        with patch.dict(sys.modules, {"requests": mock_req}):
+            result = backend.create_clone_at_path(
+                "/mnt/example-index/src/repo", "/mnt/example-index/activated/u/repo"
+            )
+
+        mock_req.post.assert_called_once()
+        url = mock_req.post.call_args[0][0]
+        assert url == "http://content.example.com:8080/clone-path"
+        body = mock_req.post.call_args[1]["json"]
+        assert body["source_path"] == "/mnt/example-index/src/repo"
+        assert body["dest_path"] == "/mnt/example-index/activated/u/repo"
+        assert body["preserve_attrs"] is True
+        # Returns the dest_path (CIDX-view), like every other backend.
+        assert result == "/mnt/example-index/activated/u/repo"
+
+    def test_sends_bearer_auth_and_timeout(self, tmp_path):
+        backend = _make_delegated_backend(str(tmp_path), timeout_seconds=42)
+        resp = _make_response(200, {"method": "reflink"})
+        mock_req = _mock_delegated_requests(post_resp=resp)
+
+        with patch.dict(sys.modules, {"requests": mock_req}):
+            backend.create_clone_at_path("/src", "/dst")
+
+        headers = mock_req.post.call_args[1]["headers"]
+        assert headers["Authorization"] == "Bearer test-api-key"
+        # Falls back to config timeout when caller passes none.
+        assert mock_req.post.call_args[1]["timeout"] == 42
+
+    def test_forwards_preserve_attrs_false(self, tmp_path):
+        backend = _make_delegated_backend(str(tmp_path))
+        resp = _make_response(200, {})
+        mock_req = _mock_delegated_requests(post_resp=resp)
+
+        with patch.dict(sys.modules, {"requests": mock_req}):
+            backend.create_clone_at_path("/src", "/dst", preserve_attrs=False)
+
+        assert mock_req.post.call_args[1]["json"]["preserve_attrs"] is False
+
+    def test_raises_runtime_error_on_http_error_no_local_fallback(self, tmp_path):
+        backend = _make_delegated_backend(str(tmp_path))
+        resp = _make_response(500, {})
+        resp.text = "boom"
+        mock_req = _mock_delegated_requests(post_resp=resp)
+
+        with patch.dict(sys.modules, {"requests": mock_req}):
+            with pytest.raises(RuntimeError, match="HTTP 500"):
+                backend.create_clone_at_path("/src", "/dst")
+
+    def test_raises_on_transport_error_no_local_fallback(self, tmp_path):
+        backend = _make_delegated_backend(str(tmp_path))
+        mock_req = _mock_delegated_requests(
+            post_side_effect=_FakeRequestException("conn refused")
+        )
+
+        with patch.dict(sys.modules, {"requests": mock_req}):
+            with pytest.raises(RuntimeError, match="clone request to"):
+                backend.create_clone_at_path("/src", "/dst")
+
+    def test_cancel_check_before_request_skips_post(self, tmp_path):
+        from code_indexer.server.utils.cancellable_subprocess import (
+            SubprocessCancelledError,
+        )
+
+        backend = _make_delegated_backend(str(tmp_path))
+        mock_req = _mock_delegated_requests(post_resp=_make_response(200, {}))
+
+        with patch.dict(sys.modules, {"requests": mock_req}):
+            with pytest.raises(SubprocessCancelledError):
+                backend.create_clone_at_path("/src", "/dst", cancel_check=lambda: True)
+
+        mock_req.post.assert_not_called()
+
+    def test_cancel_check_after_request_raises(self, tmp_path):
+        from code_indexer.server.utils.cancellable_subprocess import (
+            SubprocessCancelledError,
+        )
+
+        backend = _make_delegated_backend(str(tmp_path))
+        mock_req = _mock_delegated_requests(post_resp=_make_response(200, {}))
+        # Fire on the SECOND consultation (after the POST completes).
+        calls = {"n": 0}
+
+        def cancel_check() -> bool:
+            calls["n"] += 1
+            return calls["n"] >= 2
+
+        with patch.dict(sys.modules, {"requests": mock_req}):
+            with pytest.raises(SubprocessCancelledError):
+                backend.create_clone_at_path("/src", "/dst", cancel_check=cancel_check)
+
+        mock_req.post.assert_called_once()
+
+    def test_waits_for_visibility_of_dest(self, tmp_path):
+        from code_indexer.server.storage.shared.clone_backend import (
+            DelegatedCloneBackend,
+        )
+
+        seen = []
+        backend = DelegatedCloneBackend(
+            config=_make_content_service_config(),
+            versioned_base=str(tmp_path),
+            visibility_waiter=lambda p: seen.append(p),
+        )
+        mock_req = _mock_delegated_requests(post_resp=_make_response(200, {}))
+
+        with patch.dict(sys.modules, {"requests": mock_req}):
+            backend.create_clone_at_path("/src", "/mnt/dst")
+
+        assert seen == ["/mnt/dst"]
+
+
+class TestDelegatedCloneBackendWorkingCopies:
+    """Mount-less activations: clone (if_absent), stat and delete of a working
+    copy through the content service, never looking at this pod's disk."""
+
+    def test_clone_working_copy_sends_if_absent_and_skips_visibility(self, tmp_path):
+        from code_indexer.server.storage.shared.clone_backend import (
+            DelegatedCloneBackend,
+        )
+
+        seen = []
+        backend = DelegatedCloneBackend(
+            config=_make_content_service_config(),
+            versioned_base=str(tmp_path),
+            visibility_waiter=lambda p: seen.append(p),
+        )
+        mock_req = _mock_delegated_requests(
+            post_resp=_make_response(200, {"method": "reflink"})
+        )
+        with patch.dict(sys.modules, {"requests": mock_req}):
+            result = backend.clone_working_copy("/g/repo", "/a/u/repo")
+
+        assert result == "/a/u/repo"
+        assert (
+            mock_req.post.call_args[0][0]
+            == "http://content.example.com:8080/clone-path"
+        )
+        assert mock_req.post.call_args[1]["json"] == {
+            "source_path": "/g/repo",
+            "dest_path": "/a/u/repo",
+            "preserve_attrs": True,
+            "if_absent": True,
+        }
+        assert seen == []
+
+    def test_clone_working_copy_409_is_destination_exists(self, tmp_path):
+        from code_indexer.server.storage.shared.clone_backend import (
+            CloneDestinationExistsError,
+        )
+
+        backend = _make_delegated_backend(str(tmp_path))
+        mock_req = _mock_delegated_requests(post_resp=_make_response(409, {}))
+        with patch.dict(sys.modules, {"requests": mock_req}):
+            with pytest.raises(CloneDestinationExistsError):
+                backend.clone_working_copy("/g/repo", "/a/u/repo")
+
+    def test_create_clone_at_path_does_not_send_if_absent(self, tmp_path):
+        backend = _make_delegated_backend(str(tmp_path))
+        mock_req = _mock_delegated_requests(post_resp=_make_response(200, {}))
+        with patch.dict(sys.modules, {"requests": mock_req}):
+            backend.create_clone_at_path("/src", "/dst")
+        assert "if_absent" not in mock_req.post.call_args[1]["json"]
+
+    def test_stat_working_copy(self, tmp_path):
+        backend = _make_delegated_backend(str(tmp_path))
+        mock_req = _mock_delegated_requests(
+            post_resp=_make_response(
+                200, {"path": "/a", "exists": True, "is_dir": True}
+            )
+        )
+        with patch.dict(sys.modules, {"requests": mock_req}):
+            stat_result = backend.stat_working_copy("/a")
+        assert (stat_result.exists, stat_result.is_dir) == (True, True)
+        assert mock_req.post.call_args[0][0].endswith("/clone-path/stat")
+        assert mock_req.post.call_args[1]["json"] == {"path": "/a"}
+        headers = mock_req.post.call_args[1]["headers"]
+        assert headers["Authorization"] == "Bearer test-api-key"
+
+    def test_stat_wrong_shape_raises_not_absent(self, tmp_path):
+        backend = _make_delegated_backend(str(tmp_path))
+        mock_req = _mock_delegated_requests(post_resp=_make_response(200, {}))
+        with patch.dict(sys.modules, {"requests": mock_req}):
+            with pytest.raises(RuntimeError, match="exists/is_dir"):
+                backend.stat_working_copy("/a")
+
+    def test_stat_http_error_raises(self, tmp_path):
+        backend = _make_delegated_backend(str(tmp_path))
+        mock_req = _mock_delegated_requests(post_resp=_make_response(503, {}))
+        with patch.dict(sys.modules, {"requests": mock_req}):
+            with pytest.raises(RuntimeError, match="HTTP 503"):
+                backend.stat_working_copy("/a")
+
+    def test_delete_working_copy(self, tmp_path):
+        backend = _make_delegated_backend(str(tmp_path))
+        mock_req = _mock_delegated_requests(
+            post_resp=_make_response(200, {"path": "/a", "deleted": False})
+        )
+        with patch.dict(sys.modules, {"requests": mock_req}):
+            assert backend.delete_working_copy("/a") is False
+        assert mock_req.post.call_args[0][0].endswith("/clone-path/delete")
+
+    def test_delete_wrong_shape_and_transport_error_raise(self, tmp_path):
+        backend = _make_delegated_backend(str(tmp_path))
+        mock_req = _mock_delegated_requests(post_resp=_make_response(200, []))
+        with patch.dict(sys.modules, {"requests": mock_req}):
+            with pytest.raises(RuntimeError, match="not an object"):
+                backend.delete_working_copy("/a")
+        mock_req = _mock_delegated_requests(
+            post_side_effect=_FakeRequestException("conn refused")
+        )
+        with patch.dict(sys.modules, {"requests": mock_req}):
+            with pytest.raises(RuntimeError, match="conn refused"):
+                backend.delete_working_copy("/a")
+
+
+class TestDelegatedCloneBackendMoveWorkingCopy:
+    """POST /clone-path/move {from, to} -- an atomic rename; a
+    the content service without the route answers 404 naming no path: False, so the
+    caller copies instead."""
+
+    def test_move_posts_from_and_to(self, tmp_path):
+        backend = _make_delegated_backend(str(tmp_path))
+        mock_req = _mock_delegated_requests(
+            post_resp=_make_response(
+                200, {"from": "/g/old", "to": "/g/new", "moved": True}
+            )
+        )
+        with patch.dict(sys.modules, {"requests": mock_req}):
+            assert backend.move_working_copy("/g/old", "/g/new") is True
+        assert mock_req.post.call_args[0][0].endswith("/clone-path/move")
+        assert mock_req.post.call_args[1]["json"] == {"from": "/g/old", "to": "/g/new"}
+
+    def test_a_content_service_without_the_route_reads_as_unsupported(self, tmp_path):
+        backend = _make_delegated_backend(str(tmp_path))
+        response = _make_response(404, {"message": "Cannot POST /clone-path/move"})
+        response.text = '{"message": "Cannot POST /clone-path/move"}'
+        mock_req = _mock_delegated_requests(post_resp=response)
+        with patch.dict(sys.modules, {"requests": mock_req}):
+            assert backend.move_working_copy("/g/old", "/g/new") is False
+
+    def test_a_missing_source_raises(self, tmp_path):
+        backend = _make_delegated_backend(str(tmp_path))
+        response = _make_response(404, {"message": "from does not exist"})
+        response.text = '{"statusCode": 404, "message": "from does not exist"}'
+        mock_req = _mock_delegated_requests(post_resp=response)
+        with patch.dict(sys.modules, {"requests": mock_req}):
+            with pytest.raises(RuntimeError):
+                backend.move_working_copy("/g/old", "/g/new")
+
+    def test_an_existing_target_is_refused(self, tmp_path):
+        from code_indexer.server.storage.shared.clone_backend import (
+            CloneDestinationExistsError,
+        )
+
+        backend = _make_delegated_backend(str(tmp_path))
+        mock_req = _mock_delegated_requests(post_resp=_make_response(409, {}))
+        with patch.dict(sys.modules, {"requests": mock_req}):
+            with pytest.raises(CloneDestinationExistsError):
+                backend.move_working_copy("/g/old", "/g/new")
+
+
+class TestDelegatedCloneBackendMoveAnswers:
+    """The move's other answers raise (never read as "moved")."""
+
+    @pytest.mark.parametrize("status", [400, 401, 403, 503])
+    def test_a_refusal_raises(self, tmp_path, status):
+        backend = _make_delegated_backend(str(tmp_path))
+        response = _make_response(status, {"message": "no"})
+        response.text = '{"message": "no"}'
+        mock_req = _mock_delegated_requests(post_resp=response)
+        with patch.dict(sys.modules, {"requests": mock_req}):
+            with pytest.raises(RuntimeError):
+                backend.move_working_copy("/g/old", "/g/new")
+
+    def test_a_200_without_moved_raises(self, tmp_path):
+        backend = _make_delegated_backend(str(tmp_path))
+        mock_req = _mock_delegated_requests(post_resp=_make_response(200, {}))
+        with patch.dict(sys.modules, {"requests": mock_req}):
+            with pytest.raises(RuntimeError, match="moved"):
+                backend.move_working_copy("/g/old", "/g/new")
+
+
+class TestDelegatedCloneBackendSnapshotMethods:
+    """Snapshot-registry / delete methods run locally on the shared mount
+    (composed LocalCloneBackend) — no the content service call, no working-tree copy."""
+
+    def test_delete_clone_removes_directory(self, tmp_path):
+        backend = _make_delegated_backend(str(tmp_path))
+        target = tmp_path / "clone"
+        target.mkdir()
+
+        assert backend.delete_clone(str(target)) is True
+        assert not target.exists()
+
+    def test_list_clones_reads_versioned_dir(self, tmp_path):
+        backend = _make_delegated_backend(str(tmp_path))
+        ns_dir = tmp_path / ".versioned" / "myns"
+        (ns_dir / "v_1").mkdir(parents=True)
+
+        clones = backend.list_clones("myns")
+
+        assert len(clones) == 1
+        assert clones[0]["name"] == "v_1"
+        assert clones[0]["namespace"] == "myns"
+
+    def test_clone_exists_reflects_disk(self, tmp_path):
+        backend = _make_delegated_backend(str(tmp_path))
+        (tmp_path / ".versioned" / "ns" / "v_9").mkdir(parents=True)
+
+        assert backend.clone_exists("ns", "v_9") is True
+        assert backend.clone_exists("ns", "missing") is False
+
+    def test_create_clone_delegates_to_local(self, tmp_path):
+        backend = _make_delegated_backend(str(tmp_path))
+        src = tmp_path / "src"
+        src.mkdir()
+        (src / "f.txt").write_text("data")
+
+        result = backend.create_clone(str(src), "ns", "v_1")
+
+        assert result.endswith("/.versioned/ns/v_1")
+        assert Path(result).is_dir()

@@ -9,7 +9,11 @@ provider are replaced.
 
 from __future__ import annotations
 
+import os
+import shlex
+import sys
 import time
+from pathlib import Path
 from typing import Any, Dict, Iterator, List
 
 import pytest
@@ -26,6 +30,7 @@ from tests.unit.server.query.catalog_search_env import (
     dump,
 )
 from tests.unit.server.query.extension_filter_env_2047 import ranked_store_search
+from tests.unit.server.app_state_patch import patch_app_state
 
 pytestmark = pytest.mark.timeout(90)
 _JOB_POLL_SECONDS = 30.0
@@ -128,12 +133,21 @@ def test_rest_catalog_handles_are_bound_and_projected(
 
 
 @pytest.mark.parametrize(
-    "search_type",
-    ["semantic", "fts", pytest.param("regex", marks=pytest.mark.slow)],
+    "search_type", ["semantic", "fts", pytest.param("regex", marks=pytest.mark.slow)]
 )
 def test_multi_query_catalog_rows_are_projected(
-    client: TestClient, search_type: str
+    client: TestClient,
+    search_type: str,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
+    if search_type == "regex":
+        path_python = tmp_path / "python3"
+        path_python.write_text(
+            f"#!/bin/sh\nexec {shlex.quote(sys.executable)} -I -S -c 'import cidx_sdk'\n"
+        )
+        path_python.chmod(0o755)
+        monkeypatch.setenv("PATH", str(tmp_path), prepend=os.pathsep)
     query = "payments" if search_type == "semantic" else CANARY
     response = client.post(
         "/api/query/multi",
@@ -145,8 +159,11 @@ def test_multi_query_catalog_rows_are_projected(
         },
     )
     assert response.status_code == 200, response.text
-    results = response.json()["results"]
-    catalog_rows = results.get(CATALOG_ALIAS, [])
+    body = response.json()
+    assert CATALOG_ALIAS not in (body.get("errors") or {}), body["errors"]
+    results = body["results"]
+    assert CATALOG_ALIAS in results, "the catalog search must complete"
+    catalog_rows = results[CATALOG_ALIAS]
     if search_type == "semantic":
         assert catalog_rows
         dumped = dump(results)
@@ -202,7 +219,7 @@ def test_query_is_refused_without_the_access_service(
     monkeypatch: pytest.MonkeyPatch,
     mode: str,
 ) -> None:
-    monkeypatch.setattr(env.app.state, "access_filtering_service", None)
+    patch_app_state(monkeypatch, env.app.state, "access_filtering_service", None)
     response = client.post(
         "/api/query",
         json={

@@ -1,10 +1,16 @@
 """Image extraction for multimodal indexing - Stories #62 and #63."""
 
+import os
 import re
 from dataclasses import dataclass
 from html.parser import HTMLParser
 from pathlib import Path
-from typing import List, Union, Optional
+from typing import TYPE_CHECKING, List, Union, Optional
+
+from ..utils.path_confinement import lexical_relative_path
+
+if TYPE_CHECKING:
+    from ..services.multimodal_utils import ImageSource
 
 
 @dataclass
@@ -34,7 +40,11 @@ class ImageExtractor:
     MAX_IMAGE_SIZE_BYTES = 10 * 1024 * 1024
 
     def _resolve_image_path(
-        self, image_path: str, base_dir: Path, repo_root: Path
+        self,
+        image_path: str,
+        base_dir: Path,
+        repo_root: Path,
+        lexical: bool = False,
     ) -> str:
         """Resolve image path to be relative to repo_root.
 
@@ -42,10 +52,20 @@ class ImageExtractor:
             image_path: Raw image path (may be relative or absolute)
             base_dir: Directory containing the source file
             repo_root: Repository root directory
+            lexical: decide from the strings alone, reading nothing from this
+                machine's disk (a repository held by a delegated content
+                backend; symlinks are the backend's to refuse)
 
         Returns:
             Path relative to repo_root, or empty string if path escapes repo
         """
+        if lexical:
+            if image_path.startswith("/"):
+                candidate = repo_root / image_path.lstrip("/")
+            else:
+                candidate = base_dir / image_path
+            return lexical_relative_path(candidate, repo_root) or ""
+
         image_path_obj = Path(image_path)
 
         # Handle absolute paths (starting with /)
@@ -163,7 +183,11 @@ class MarkdownImageExtractor(ImageExtractor):
         self.md_image_pattern = re.compile(r"!\[([^\]]*)\]\(([^)]+)\)", re.MULTILINE)
 
     def extract_images(
-        self, content: str, base_path: Union[str, Path], repo_root: Union[str, Path]
+        self,
+        content: str,
+        base_path: Union[str, Path],
+        repo_root: Union[str, Path],
+        lexical: bool = False,
     ) -> List[str]:
         """Extract image paths from markdown content.
 
@@ -171,6 +195,7 @@ class MarkdownImageExtractor(ImageExtractor):
             content: Markdown content as string
             base_path: Path to the markdown file (for resolving relative paths)
             repo_root: Root directory of the repository
+            lexical: resolve references without reading this machine's disk
 
         Returns:
             List of relative image paths (relative to repo_root), filtered for:
@@ -202,7 +227,9 @@ class MarkdownImageExtractor(ImageExtractor):
                 continue
 
             # Resolve the image path
-            resolved_path = self._resolve_image_path(image_path, base_dir, repo_root)
+            resolved_path = self._resolve_image_path(
+                image_path, base_dir, repo_root, lexical
+            )
 
             if resolved_path:
                 extracted_images.append(resolved_path)
@@ -291,7 +318,11 @@ class HtmlImageExtractor(ImageExtractor):
         pass
 
     def extract_images(
-        self, content: str, base_path: Union[str, Path], repo_root: Union[str, Path]
+        self,
+        content: str,
+        base_path: Union[str, Path],
+        repo_root: Union[str, Path],
+        lexical: bool = False,
     ) -> List[str]:
         """Extract image paths from HTML content.
 
@@ -299,6 +330,7 @@ class HtmlImageExtractor(ImageExtractor):
             content: HTML content as string
             base_path: Path to the HTML file (for resolving relative paths)
             repo_root: Root directory of the repository
+            lexical: resolve references without reading this machine's disk
 
         Returns:
             List of relative image paths (relative to repo_root), filtered for:
@@ -336,7 +368,9 @@ class HtmlImageExtractor(ImageExtractor):
                 continue
 
             # Resolve the image path (inherited from ImageExtractor base class)
-            resolved_path = self._resolve_image_path(image_path, base_dir, repo_root)
+            resolved_path = self._resolve_image_path(
+                image_path, base_dir, repo_root, lexical
+            )
 
             if resolved_path:
                 extracted_images.append(resolved_path)
@@ -467,7 +501,10 @@ class ImageExtractorFactory:
 
 
 def extract_valid_image_paths(
-    text: str, file_path: Path, repo_root: Union[str, Path]
+    text: str,
+    file_path: Path,
+    repo_root: Union[str, Path],
+    image_source: Optional["ImageSource"] = None,
 ) -> List[str]:
     """Repo-relative paths of the images ``text`` references that are
     existing, regular, supported raster files inside ``repo_root``; [] for a
@@ -475,6 +512,18 @@ def extract_valid_image_paths(
     extractor = ImageExtractorFactory.get_extractor(file_path.suffix.lower())
     if extractor is None:
         return []
+    if image_source is not None:
+        # ^ why the image source, not the disk; a delegated pass holds no repository => every image reads as missing
+        held_paths: List[str] = []
+        for rel in extractor.extract_images(text, file_path, repo_root, lexical=True):
+            held = Path(os.path.normpath(Path(repo_root) / rel))
+            if (
+                held.suffix.lower() in ImageExtractor.SUPPORTED_FORMATS
+                and image_source.has(held)
+                and image_source.size(held) <= ImageExtractor.MAX_IMAGE_SIZE_BYTES
+            ):
+                held_paths.append(rel)
+        return held_paths
     # ^ hazard extract_images instead => unvalidated refs route prose to multimodal and fail the file; #2225
     valid_paths, _ = extractor.extract_images_with_validation(
         text, file_path, repo_root

@@ -26,10 +26,10 @@ from unittest.mock import patch
 
 import pytest
 
-from code_indexer.xray import rust_backend
-from code_indexer.xray.rust_backend import RustNativeBackend, _XRAY_CLI_DEFAULT
+from cidx_xray import rust_backend
+from cidx_xray.rust_backend import RustNativeBackend, resolve_xray_cli_path
 
-_MARKER_ENV = "CIDX_TEST_XRAY_JOB_MARKER"
+_CACHE_ENV = "CIDX_DATA_DIR"
 _WAIT_FOR_RUSTC_SECONDS = 30.0
 _POLL_SECONDS = 0.02
 
@@ -40,8 +40,8 @@ if [ "$1" = "--version" ] || [ "$1" = "-vV" ]; then
   exit 0
 fi
 sleep 300 &
-echo "$$ $!" > "$FAKE_RUSTC_LOG.tmp"
-mv "$FAKE_RUSTC_LOG.tmp" "$FAKE_RUSTC_LOG"
+echo "$$ $!" > "$CIDX_DATA_DIR/rustc.pids.tmp"
+mv "$CIDX_DATA_DIR/rustc.pids.tmp" "$CIDX_DATA_DIR/rustc.pids"
 wait
 """
 
@@ -56,7 +56,7 @@ def _alive(pid: int) -> bool:
 
 
 def _alive_with_marker(marker: str) -> List[int]:
-    needle = f"{_MARKER_ENV}={marker}".encode()
+    needle = f"{_CACHE_ENV}={marker}".encode()
     found = []
     for entry in Path("/proc").iterdir():
         if not entry.name.isdigit():
@@ -82,8 +82,9 @@ class _Job:
     """One X-Ray compile job: evaluator, candidate list, stand-in compiler."""
 
     def __init__(self, root: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-        if not _XRAY_CLI_DEFAULT.exists():
-            pytest.fail(f"xray-cli release binary missing at {_XRAY_CLI_DEFAULT}")
+        self.binary = resolve_xray_cli_path()
+        if not self.binary.is_file():
+            pytest.fail(f"xray-cli release binary missing at {self.binary}")
         bin_dir = root / "bin"
         bin_dir.mkdir()
         rustc = bin_dir / "rustc"
@@ -99,16 +100,17 @@ class _Job:
             "fn evaluate_node(node: &OwnedNode) -> Vec<EvalFinding> "
             f'{{ let _ = "{self.marker}"; Vec::new() }}'
         )
-        self.log = root / "rustc.pids"
+        data_dir = root / self.marker
+        data_dir.mkdir()
+        self.log = data_dir / "rustc.pids"
+        self.process_marker = str(data_dir)
         monkeypatch.setenv("PATH", f"{bin_dir}:{os.environ.get('PATH', '')}")
-        monkeypatch.setenv("CIDX_DATA_DIR", str(root / "data"))
-        monkeypatch.setenv("FAKE_RUSTC_LOG", str(self.log))
-        monkeypatch.setenv(_MARKER_ENV, self.marker)
+        monkeypatch.setenv(_CACHE_ENV, self.process_marker)
 
     @property
     def cmd(self) -> List[str]:
         return [
-            str(_XRAY_CLI_DEFAULT),
+            str(self.binary),
             "--dynlib",
             str(self.evaluator),
             "--files-from",
@@ -127,7 +129,7 @@ class _Job:
 
 
 def _free_compile_slots() -> int:
-    return rust_backend._compile_semaphore._value  # type: ignore[attr-defined]
+    return int(getattr(rust_backend._compile_semaphore, "_value"))
 
 
 def test_server_timeout_leaves_no_process_of_the_job(
@@ -139,9 +141,9 @@ def test_server_timeout_leaves_no_process_of_the_job(
         _, err = RustNativeBackend()._run_xray_cli_process(
             job.cmd, 3, None, acquire_compile_slot=True
         )
-        survivors = _alive_with_marker(job.marker)
+        survivors = _alive_with_marker(job.process_marker)
     finally:
-        _kill_quietly(_alive_with_marker(job.marker))
+        _kill_quietly(_alive_with_marker(job.process_marker))
     assert err is not None and "timed out" in err
     assert job.log.exists(), "the stand-in compiler never ran"
     assert survivors == [], f"processes of the job outlived the timeout: {survivors}"
@@ -215,9 +217,9 @@ def test_job_cancel_leaves_no_process_of_the_job(
         manager._terminate_child_processes(job_id)
         worker.join(timeout=30)
         returned = not worker.is_alive()
-        survivors = _alive_with_marker(job.marker)
+        survivors = _alive_with_marker(job.process_marker)
     finally:
-        _kill_quietly(_alive_with_marker(job.marker))
+        _kill_quietly(_alive_with_marker(job.process_marker))
     assert returned, "the X-Ray call did not return after the cancel"
     assert result and result[0] is not None
     assert survivors == [], f"processes of the job outlived the cancel: {survivors}"

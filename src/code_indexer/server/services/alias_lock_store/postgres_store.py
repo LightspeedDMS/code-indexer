@@ -23,7 +23,7 @@ from __future__ import annotations
 import logging
 import os
 import uuid
-from typing import Any, Dict, Optional, Tuple
+from typing import Any, Dict, Optional, Tuple, cast
 
 from code_indexer.global_repos.write_lock_manager import (
     DEFAULT_LOCK_TTL_SECONDS,
@@ -358,15 +358,36 @@ class PostgresAliasLockStore:
             conn.rollback()
             conn.close()
 
-    def get_holder(self, lock_key: str) -> Optional[Dict[str, object]]:
+    def is_held_by(self, lock_key: str, operation: str, owner_token: str) -> bool:
+        current = self._live_holder(lock_key, detect_contention=True)
+        return current is not None and _owner_matches(current, operation, owner_token)
+
+    def _live_holder(
+        self, lock_key: str, *, detect_contention: bool = False
+    ) -> Optional[_HolderRow]:
         lock_key = _validate_non_empty_str(lock_key, "lock_key")
+        query = (
+            _SELECT_HOLDER_SQL + " FOR SHARE NOWAIT"
+            if detect_contention
+            else _SELECT_HOLDER_SQL
+        )
         conn = self._open()
         try:
-            current = conn.execute(_SELECT_HOLDER_SQL, (lock_key,)).fetchone()
+            current = conn.execute(query, (lock_key,)).fetchone()
+            if detect_contention and current is None:
+                # ^ external PostgreSQL row locks miss uncommitted inserts => guard absence with a table lock
+                conn.execute("LOCK TABLE golden_repo_alias_locks IN SHARE MODE NOWAIT")
+                current = conn.execute(query, (lock_key,)).fetchone()
         finally:
             conn.rollback()
             conn.close()
         if current is None or _holder_is_stale(current, self._node_id):
+            return None
+        return cast(_HolderRow, current)
+
+    def get_holder(self, lock_key: str) -> Optional[Dict[str, object]]:
+        current = self._live_holder(lock_key)
+        if current is None:
             return None
         _token, operation, hostname, pid, ttl_seconds, acquired_at, _elapsed = current
         return {

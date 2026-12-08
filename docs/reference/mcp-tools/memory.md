@@ -11,7 +11,7 @@ Shared technical memory store - persistent, evidence-backed facts indexed alongs
 Create a persistent, evidence-backed technical memory in the shared memory store.
 
 - Permission: `repository:write`
-- Source: [memory/create_memory.md](../../../src/code_indexer/server/mcp/tool_docs/memory/create_memory.md)
+- Source: [memory/create_memory.md](../../../packages/features/cidx-memory/src/cidx_memory/server/tool_docs/create_memory.md)
 
 | Parameter | Type | Required | Description |
 |-----------|------|----------|-------------|
@@ -28,7 +28,7 @@ Create a persistent, evidence-backed technical memory in the shared memory store
 Permanently remove a memory from the store with optimistic concurrency.
 
 - Permission: `repository:write`
-- Source: [memory/delete_memory.md](../../../src/code_indexer/server/mcp/tool_docs/memory/delete_memory.md)
+- Source: [memory/delete_memory.md](../../../packages/features/cidx-memory/src/cidx_memory/server/tool_docs/delete_memory.md)
 
 | Parameter | Type | Required | Description |
 |-----------|------|----------|-------------|
@@ -40,7 +40,7 @@ Permanently remove a memory from the store with optimistic concurrency.
 Update mutable fields on an existing memory entry with optimistic concurrency.
 
 - Permission: `repository:write`
-- Source: [memory/edit_memory.md](../../../src/code_indexer/server/mcp/tool_docs/memory/edit_memory.md)
+- Source: [memory/edit_memory.md](../../../packages/features/cidx-memory/src/cidx_memory/server/tool_docs/edit_memory.md)
 
 | Parameter | Type | Required | Description |
 |-----------|------|----------|-------------|

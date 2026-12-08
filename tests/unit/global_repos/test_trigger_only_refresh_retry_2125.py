@@ -17,6 +17,7 @@ only the job submission boundary is recorded (``RecordingJobManager``).
 
 from __future__ import annotations
 
+import errno
 import json
 import os
 import time
@@ -26,7 +27,9 @@ from typing import Any, Iterator
 
 import pytest
 
+from code_indexer.config import Config, ConfigManager
 from code_indexer.global_repos import refresh_failure_recovery as recovery
+from code_indexer.global_repos import refresh_integrity_gate
 from code_indexer.server.services.embedding_call_stats import (
     EmbeddingCallRecord,
     EmbeddingCallStatsSqliteBackend,
@@ -35,6 +38,13 @@ from code_indexer.server.services.index_spend_alarm import (
     DEFERRAL_SECONDS,
     IndexSpendAlarm,
 )
+from code_indexer.storage.sqlite_chunk_store import ChunkStore
+from tests.unit.global_repos.test_refresh_integrity_gate_1506 import (
+    _empty,
+    _make_chunks_db_collection,
+    _real_records,
+)
+from tests.utils.fatal_chunk_store_fixtures import COLLECTION_NAME
 from tests.utils.fake_index_child import (
     PARTIAL_FAILED_FILES,
     STALE_FAILED_FILES,
@@ -50,6 +60,7 @@ from tests.utils.refresh_fatal_store_harness import (
     REPO,
     Harness,
     RecordingJobManager,
+    age_source_files,
     build_harness,
     run_one_scheduler_iteration,
 )
@@ -167,7 +178,7 @@ def test_a_recorded_fatal_failure_keeps_its_failure_backoff(metadata: Any) -> No
         ALIAS,
         "refresh failed",
         state["trigger_generation"],
-        fatal_failure_recorded=True,
+        failure_backoff_recorded=True,
     )
 
     after = _state(metadata)
@@ -177,6 +188,79 @@ def test_a_recorded_fatal_failure_keeps_its_failure_backoff(metadata: Any) -> No
     assert due_at == pytest.approx(
         state["last_failed_at"] + recovery.failure_backoff_seconds(1)
     )
+
+
+@pytest.mark.slow
+@pytest.mark.parametrize("published_count_error", [False, True])
+def test_refused_zero_point_refresh_retries_after_backoff(
+    tmp_path: Path,
+    metadata: Any,
+    monkeypatch: pytest.MonkeyPatch,
+    published_count_error: bool,
+) -> None:
+    def build_source(source: Path) -> None:
+        state_dir = source / ".code-indexer"
+        _make_chunks_db_collection(
+            state_dir / "index" / COLLECTION_NAME, _real_records(20)
+        )
+        ConfigManager(state_dir / "config.json").save(Config(codebase_dir=source))
+        (source / "retained.py").write_text("value = 1\n")
+
+    harness = build_harness(
+        tmp_path, metadata, snapshot_mode="clean", source_builder=build_source
+    )
+    published_db = harness.snapshot_db()
+    with ChunkStore(published_db, read_only=True) as store:
+        published_points = store.count()
+    assert published_points > 0
+
+    def count_store(path: Path, **kwargs: Any) -> ChunkStore:
+        if path == published_db:
+            raise OSError(errno.EIO, "published count unavailable")
+        return ChunkStore(path, **kwargs)
+
+    if published_count_error:
+        monkeypatch.setattr(refresh_integrity_gate, "ChunkStore", count_store)
+    monkeypatch.setattr(
+        harness.scheduler, "_index_source", lambda **_: _empty(harness.source_db)
+    )
+    monkeypatch.setattr(harness.scheduler, "_has_local_changes", lambda *_: True)
+
+    result = harness.scheduler._execute_refresh(ALIAS)
+
+    assert result["success"] is False
+    assert "refusing to publish an emptied index" in result["integrity_gate_detail"]
+    assert harness.scheduler.alias_manager.read_alias(ALIAS) == str(harness.snapshot)
+    with ChunkStore(published_db, read_only=True) as store:
+        assert store.count() == published_points
+    assert harness.strikes() == 0
+    state = _state(metadata)
+    assert state["consecutive_failure_count"] == 1
+    assert ALIAS in metadata.list_refresh_collapse_refusals()
+
+    (harness.source / "retained.py").unlink()
+    jobs = _with_recorded_jobs(harness)
+    clock = _Clock(monkeypatch)
+    run_one_scheduler_iteration(harness)
+    assert jobs.submitted == [], "retried inside failure backoff"
+
+    clock.offset = recovery.failure_backoff_seconds(1) + 1
+    run_one_scheduler_iteration(harness)
+    assert jobs.submitted == [ALIAS]
+    assert state["pending_due_at"] == pytest.approx(
+        state["last_failed_at"] + recovery.failure_backoff_seconds(1)
+    )
+
+    result = harness.scheduler._execute_refresh(jobs.submitted[0])
+    assert result["success"] is True
+    target = harness.scheduler.alias_manager.read_alias(ALIAS)
+    assert target is not None and target != str(harness.snapshot)
+    published_index = Path(target) / ".code-indexer" / "index"
+    assert refresh_integrity_gate.count_collection_points(published_index) == {
+        published_db.parent.name: 0
+    }
+    assert _state(metadata) is None
+    assert harness.strikes() == 0
 
 
 # Runs real git and indexing subprocesses: seconds alone, slower under load.
@@ -421,15 +505,33 @@ def test_a_stale_failure_counter_is_reported_but_never_retried(
     child: FakeIndexChild,
     caplog: pytest.LogCaptureFixture,
 ) -> None:
+    """a provider counting failures it recorded no path for
+    (``stale``: failed_files=5, failed_file_paths=[]) used to be "reported
+    but never retried", so the count -- and the missing files -- stayed
+    forever. It now owes a retry like any recorded failure (same owed-retry
+    record and backoff), and that retry runs ``--reconcile``, which
+    re-indexes whatever is missing; a clean run clears it."""
     harness = build_harness(tmp_path, metadata, snapshot_mode="clean")
+    age_source_files(harness)
 
     with caplog.at_level("WARNING"):
         result = _refresh_with_outcome(harness, child, "stale")
 
     assert result.get("partial") is True
     assert result.get("failed_files") == STALE_FAILED_FILES
-    assert _state(metadata) is None, "a stale counter scheduled a retry"
-    assert any("not retried" in m for m in _warnings_about_alias(caplog))
+    state = _state(metadata)
+    assert state is not None, "a count without paths scheduled no retry"
+    assert state["pending_trigger"] is True
+    assert "full reconcile owed" in state["last_detail"]
+    assert any("full reconcile at" in m for m in _warnings_about_alias(caplog))
+    assert "--reconcile" in child.index_args()[0]
+
+    age_source_files(harness)
+    result = _refresh_with_outcome(harness, child, "recover")
+
+    assert "--reconcile" in child.index_args()[1], "the retry was not a reconcile"
+    assert not result.get("partial"), result
+    assert _state(metadata) is None
 
 
 # Runs real snapshot/indexing subprocesses: seconds alone, slower under load.

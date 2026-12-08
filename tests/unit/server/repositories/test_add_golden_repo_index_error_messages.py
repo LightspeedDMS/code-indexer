@@ -21,6 +21,8 @@ from unittest.mock import MagicMock, Mock, patch
 
 import pytest
 
+from tests.unit.server._scip_feature import scip_pipeline_installed
+
 _REPO_PATH = "/fake/data/golden-repos/test-repo"
 
 
@@ -291,11 +293,11 @@ class TestSCIPIndexErrorMessages:
 
     def _run_scip_worker_with_result(self, scip_result):
         manager, GoldenRepoError = _make_manager_for_add_index()
-        worker = _extract_background_worker(manager, "scip")
-
-        with patch("subprocess.run", return_value=scip_result):
-            with pytest.raises(GoldenRepoError) as exc_info:
-                worker()
+        with scip_pipeline_installed():
+            worker = _extract_background_worker(manager, "scip")
+            with patch("subprocess.run", return_value=scip_result):
+                with pytest.raises(GoldenRepoError) as exc_info:
+                    worker()
 
         return exc_info
 

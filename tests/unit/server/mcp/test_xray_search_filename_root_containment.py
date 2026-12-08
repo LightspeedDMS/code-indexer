@@ -28,6 +28,7 @@ import pytest
 pytest.importorskip("tree_sitter_languages", reason="xray extras not installed")
 
 from code_indexer.server.auth.user_manager import User, UserRole
+from tests.unit.server._xray_feature import xray_tools_installed
 
 
 @pytest.fixture(autouse=True)
@@ -147,23 +148,27 @@ def _real_engine_env(repo_path: Path) -> Generator[None, None, None]:
             create=True,
         ),
         patch(
-            "code_indexer.server.mcp.handlers.xray._search._resolve_repo_path",
+            "cidx_xray.server.mcp.xray._search._resolve_repo_path",
             return_value=str(repo_path),
         ),
         patch(
-            "code_indexer.server.mcp.handlers.xray._search._get_background_job_manager",
+            "cidx_xray.server.mcp.xray._search._get_background_job_manager",
             return_value=mock_bjm,
         ),
         patch(
-            "code_indexer.server.mcp.handlers.xray._search._get_job_tracker",
+            "cidx_xray.server.mcp.xray._search._get_job_tracker",
             return_value=mock_jt,
         ),
         patch(
-            "code_indexer.server.mcp.handlers.xray._search._get_xray_executor",
+            "cidx_xray.server.mcp.xray._search._get_xray_executor",
             return_value=mock_exec,
         ),
         patch(
-            "code_indexer.server.mcp.handlers.xray._search._get_xray_cell_limiter",
+            "cidx_xray.server.mcp.xray._infra._get_xray_executor",
+            return_value=mock_exec,
+        ),
+        patch(
+            "cidx_xray.server.mcp.xray._search._get_xray_cell_limiter",
             return_value=None,
         ),
         patch("asyncio.get_running_loop", return_value=loop_instance),
@@ -184,7 +189,7 @@ async def _run_filename_search(repo_path: Path) -> Dict[str, Any]:
             "await_seconds": 10,
         },
     }
-    with _real_engine_env(repo_path):
+    with _real_engine_env(repo_path), xray_tools_installed():
         result = await handle_tools_call(call_params, _make_user())
     return _parse_response(result)
 

@@ -36,7 +36,7 @@ def _make_config_manager():
 
 
 def _import_service():
-    from code_indexer.server.services.dependency_map_domain_service import (
+    from cidx_depmap.server.dependency_map_domain_service import (
         DependencyMapDomainService,
     )
 
@@ -90,7 +90,7 @@ class TestGetDomainList:
                     {
                         "name": "authentication",
                         "description": "Handles user auth",
-                        "participating_repos": ["auth-service", "api-gateway"],
+                        "participating_repos": ["auth-service", "gateway"],
                     },
                     {
                         "name": "billing",
@@ -118,7 +118,7 @@ class TestGetDomainList:
                     {
                         "name": "authentication",
                         "description": "Handles user auth",
-                        "participating_repos": ["auth-service", "api-gateway"],
+                        "participating_repos": ["auth-service", "gateway"],
                     },
                 ],
             )
@@ -145,7 +145,7 @@ class TestGetDomainList:
                         "description": "Handles user auth",
                         "participating_repos": [
                             "auth-service",
-                            "api-gateway",
+                            "gateway",
                             "user-db",
                         ],
                     },
@@ -435,7 +435,7 @@ class TestGetDomainDetail:
                     {
                         "name": "authentication",
                         "description": "Handles user auth",
-                        "participating_repos": ["auth-service", "api-gateway"],
+                        "participating_repos": ["auth-service", "gateway"],
                     },
                 ],
             )
@@ -462,14 +462,14 @@ class TestGetDomainDetail:
                     {
                         "name": "authentication",
                         "description": "Handles user auth",
-                        "participating_repos": ["auth-service", "api-gateway"],
+                        "participating_repos": ["auth-service", "gateway"],
                     },
                 ],
             )
             dep_map_svc = _make_dep_map_service(tmp)
             service = Service(dep_map_svc, _make_config_manager())
             result = service.get_domain_detail("authentication")
-            assert set(result["repos"]) == {"auth-service", "api-gateway"}
+            assert set(result["repos"]) == {"auth-service", "gateway"}
 
     def test_detail_outgoing_deps(self):
         """AC3: outgoing_deps lists domains that authentication depends on."""
@@ -1356,7 +1356,7 @@ class TestIdentifyAffectedDomainsIntegration:
     def _make_service(self, tmp: str):
         """Build a minimal DependencyMapService for testing."""
         from unittest.mock import Mock
-        from code_indexer.server.services.dependency_map_service import (
+        from cidx_depmap.server.dependency_map_service import (
             DependencyMapService,
         )
 

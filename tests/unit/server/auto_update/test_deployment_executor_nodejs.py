@@ -24,6 +24,8 @@ import tempfile
 from pathlib import Path
 from unittest.mock import MagicMock, patch
 
+import pytest
+
 from code_indexer.server.auto_update.deployment_executor import (
     NODEJS_DIST_URL,
     NODEJS_VERSION,
@@ -618,6 +620,7 @@ class TestExecuteWiresEnsureNodejsBeforeNpmConsumers:
     which is unit-tested independently elsewhere).
     """
 
+    @pytest.mark.usefixtures("refuse_host_sudo")
     def test_ensure_nodejs_called_before_scip_python_and_codex(self) -> None:
         executor = DeploymentExecutor(
             repo_path=Path("/test/repo"), service_name=SERVICE_NAME

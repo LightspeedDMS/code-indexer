@@ -280,6 +280,7 @@ class TestGetRepo:
             42,  # category_id
             False,  # category_auto_assigned
             True,  # wiki_enabled
+            None,  # workspace_id
         )
         mock_pool, _, _ = _make_mock_pool(fetchone_return=row)
         backend = GoldenRepoMetadataPostgresBackend(mock_pool)
@@ -330,6 +331,7 @@ class TestGetRepo:
             None,
             False,
             False,
+            None,  # workspace_id
         )
         mock_pool, _, _ = _make_mock_pool(fetchone_return=row)
         backend = GoldenRepoMetadataPostgresBackend(mock_pool)
@@ -386,6 +388,7 @@ class TestListRepos:
                 False,
                 None,
                 False,
+                None,  # workspace_id
             ),
             (
                 "a2",
@@ -396,6 +399,7 @@ class TestListRepos:
                 True,
                 '{"d":7}',
                 True,
+                None,  # workspace_id
             ),
         ]
         mock_pool, _, _ = _make_mock_pool(fetchall_return=rows)
@@ -962,6 +966,7 @@ class TestListReposWithCategories:
                 5,
                 True,
                 False,
+                None,  # workspace_id
             ),
         ]
         mock_pool, _, _ = _make_mock_pool(fetchall_return=rows)

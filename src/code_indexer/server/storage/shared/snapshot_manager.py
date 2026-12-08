@@ -36,6 +36,7 @@ from typing import TYPE_CHECKING, List, Optional, Tuple
 from code_indexer.global_repos.snapshot_deletion_errors import (
     SnapshotDeleteError,
     SnapshotInUseError,
+    remove_tree_already_gone_ok,
 )
 from code_indexer.server.telemetry.spans import create_span
 
@@ -44,7 +45,7 @@ from code_indexer.global_repos.trigram_index_manager import (
     trigram_index_dir,
 )
 
-from .clone_backend import _RETRYABLE_DELETE_ERRNOS
+from .clone_backend import DelegatedCloneBackend, _RETRYABLE_DELETE_ERRNOS
 from .snapshot_paths import is_versioned_snapshot as _is_versioned_snapshot
 from .snapshot_paths import resolve_versioned_snapshot_root
 
@@ -383,7 +384,11 @@ class VersionedSnapshotManager:
                 source_path, catalog=is_internal_meta_repo(alias)
             )
 
-        backend_versioned_base = getattr(self._clone_backend, "_versioned_base", None)
+        backend_versioned_base = (
+            self._versioned_base
+            if isinstance(self._clone_backend, DelegatedCloneBackend)
+            else getattr(self._clone_backend, "_versioned_base", None)
+        )
         if backend_versioned_base is None:
             return self._clone_backend.create_clone(
                 source_path, alias, f"v_{timestamp}"
@@ -492,6 +497,8 @@ class VersionedSnapshotManager:
         only the canonical ``.versioned`` shape applies there.
         """
         backend = self._clone_backend
+        if isinstance(backend, DelegatedCloneBackend):
+            return None
         if backend is not None:
             mount = getattr(backend, "_mount_point", None)
             if mount:
@@ -522,7 +529,7 @@ class VersionedSnapshotManager:
           ``previous_path`` carry. Pre-migration LEGACY snapshots
           (``{mount}/{ns}/v_<ts>``) are intentionally NOT listed; see
           :meth:`_list_cow_daemon_snapshots` for the transition rationale.
-        - **local CloneBackend / CoW-filesystem mode:** glob
+        - **local or delegated CloneBackend / CoW-filesystem mode:** glob
           ``{versioned_base}/.versioned/{ns}/v_*``.
         - **ONTAP / FlexClone:** returns ``[]`` — ``list_clones`` ignores the
           namespace, so per-alias retention is impossible (spec section 6);
@@ -535,7 +542,9 @@ class VersionedSnapshotManager:
             backend_cls = type(backend).__name__
             if backend_cls == "CowDaemonBackend":
                 return self._list_cow_daemon_snapshots(backend, namespace)
-            if backend_cls == "LocalCloneBackend":
+            if backend_cls == "LocalCloneBackend" or isinstance(
+                backend, DelegatedCloneBackend
+            ):
                 return self._list_local_snapshots(namespace)
             # OntapCloneBackend (and any future namespace-blind backend): disabled.
             return []
@@ -746,7 +755,6 @@ class VersionedSnapshotManager:
         the backend paths and a hard failure on the fallback path.
         """
         import errno  # noqa: PLC0415
-        import shutil  # noqa: PLC0415
 
         path = Path(version_path)
         if not path.exists():
@@ -758,7 +766,8 @@ class VersionedSnapshotManager:
 
         logger.info("Deleting CoW snapshot at '%s'", version_path)
         try:
-            shutil.rmtree(str(path))
+            # Already gone (another pod's cleanup won the race) is deleted.
+            remove_tree_already_gone_ok(path)
         except OSError as exc:
             errno_name = (
                 errno.errorcode.get(exc.errno, str(exc.errno))

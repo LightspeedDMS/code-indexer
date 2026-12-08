@@ -29,9 +29,9 @@ from unittest.mock import Mock
 import uuid
 
 from ...conftest import get_local_tmp_dir
-from code_indexer.config import Config
+from code_indexer.config import Config, VoyageAIConfig
 from code_indexer.services.high_throughput_processor import HighThroughputProcessor
-from ..services.test_vector_calculation_manager import MockEmbeddingProvider
+from tests.shared.mock_providers import MockEmbeddingProvider
 
 
 class TestSourceKBsThroughputReporting:
@@ -69,6 +69,8 @@ def function_{i}():
 
         # Create mock config
         self.config = Mock(spec=Config)
+        self.config.embedding_provider = "voyage-ai"
+        self.config.voyage_ai = VoyageAIConfig()
         self.config.codebase_dir = self.temp_path
         self.config.exclude_dirs = []
         self.config.exclude_files = []
@@ -90,6 +92,7 @@ def function_{i}():
 
         # Mock Filesystem client
         self.mock_filesystem = Mock()
+        self.mock_filesystem.get_existing_content_hashes.return_value = {}
         self.mock_filesystem.upsert_points.return_value = True
         self.mock_filesystem.create_point.return_value = {"id": "test-point"}
         self.mock_filesystem.ensure_provider_aware_collection.return_value = (

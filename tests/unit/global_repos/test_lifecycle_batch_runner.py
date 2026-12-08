@@ -284,17 +284,24 @@ def test_run_calls_complete_job_after_all_sub_batches(golden_repos_dir: Path) ->
 # ---------------------------------------------------------------------------
 
 
-def test_run_signals_debouncer_after_all_sub_batches(golden_repos_dir: Path) -> None:
+@pytest.mark.parametrize("parent_job_id", ["job-3", None])
+def test_run_signals_debouncer_after_all_sub_batches(
+    golden_repos_dir: Path, parent_job_id: Optional[str]
+) -> None:
     """
     Ordering: signal_dirty appears after every release event in the event log.
     Proves the debouncer fires exactly once per run after all sub-batches join.
     """
     aliases = ["s", "t", "u", "v"]
     log = _EventLog()
-    runner, _, _, debouncer = _make_runner(
+    runner, _, job_tracker, debouncer = _make_runner(
         golden_repos_dir, log, sub_batch_size_override=FORCED_SUB_BATCH_SIZE
     )
-    runner.run(aliases, parent_job_id="job-3")
+    runner.run(aliases, parent_job_id=parent_job_id)
+
+    if parent_job_id is None:
+        assert job_tracker.complete_calls == []
+        assert job_tracker.fail_calls == []
 
     assert debouncer.signal_count == 1
     signal_idx = log.events.index("signal_dirty")

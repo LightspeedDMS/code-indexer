@@ -23,8 +23,11 @@ import pytest
 from code_indexer.server.services.dashboard_service import DashboardService
 
 
+pytestmark = pytest.mark.usefixtures("xray_dispatch_policy")
+
+
 @pytest.fixture
-def dashboard_service():
+def dashboard_service() -> DashboardService:
     return DashboardService()
 
 

@@ -21,14 +21,13 @@ from typing import Any, Dict, Iterator, Optional, Tuple
 
 import pytest
 from fastapi.testclient import TestClient
-from httpx import Response
 
 from code_indexer.server.auth import dependencies
 from code_indexer.server.auth.user_manager import UserManager, UserRole
 from code_indexer.server.services.git_operations_service import (
     git_operations_service,
 )
-from tests.unit.server._isolated_app import isolated_app
+from tests.unit.server._isolated_app import ClientResponse, isolated_app
 from tests.unit.server.query.query_repo_access_env import (
     ADMIN,
     GRANTED_REPO,
@@ -37,6 +36,7 @@ from tests.unit.server.query.query_repo_access_env import (
     QueryAccessEnv,
     build_server_db_template,
 )
+from tests.unit.server.app_state_patch import patch_app_state
 
 PASSWORD = "Example-Activation-Passw0rd!"
 # A second non-admin in USER's group: granted the same repositories.
@@ -67,6 +67,7 @@ _MANAGER_STATE = (
     "golden_repo_manager",
     "background_job_manager",
     "_clone_backend",
+    "_git_backend",
     "_index_manager",
     "_query_tracker",
 )
@@ -126,14 +127,11 @@ def _route_to_env(
     # env's access service but not these two names, so they are ADDED
     # (raising=False: the attribute does not exist yet).
     stand_in = vars(importlib.import_module("code_indexer.server.app"))["app"]
-    monkeypatch.setattr(
-        stand_in.state,
-        "activated_repo_manager",
-        e.activated_repo_manager,
-        raising=False,
+    patch_app_state(
+        monkeypatch, stand_in.state, "activated_repo_manager", e.activated_repo_manager
     )
-    monkeypatch.setattr(
-        stand_in.state, "background_job_manager", e.job_manager, raising=False
+    patch_app_state(
+        monkeypatch, stand_in.state, "background_job_manager", e.job_manager
     )
     # Routers that read the request's app (inline repos, v1/v2, wiki). The
     # access service is installed by the lifespan, which TestClient(app)
@@ -166,7 +164,7 @@ def call(
     probe: Probe,
     alias: str,
     params: Optional[Dict[str, Any]] = None,
-) -> Response:
+) -> ClientResponse:
     """One request as *username*, with ``{a}`` in *probe* set to *alias*."""
     method, template, kwargs, _ = probe
     account = _app_state(client).user_manager.get_user(username)
@@ -186,7 +184,7 @@ def call(
     )
 
 
-def shape(response: Response, alias: str) -> Tuple[int, str]:
+def shape(response: ClientResponse, alias: str) -> Tuple[int, str]:
     """Status and body with the requested alias masked."""
     return response.status_code, response.text.replace(alias, "<alias>")
 

@@ -7,14 +7,8 @@ psycopg v3 sync connections via `ConnectionPool`. Interface-identical
 (`record_sample`/`get_k`) so a caller can select whichever backend
 `storage_mode` implies without branching on its own logic.
 
-Schema (`xray_graph_k_calibration_samples` table and its index) is owned
-entirely by the SQL migration
-(storage/postgres/migrations/sql/051_xray_graph_k_calibration_samples.sql)
--- this backend does NOT create or alter any table, mirroring
-`QueryEmbeddingCachePostgresBackend`'s established convention.
-`service_init.py` always runs `MigrationRunner` before any backend is
-constructed, so schema is guaranteed present by the time an instance of
-this class exists.
+X-Ray feature migration 1 owns the calibration table and index. Server
+startup runs that migration before starting the X-Ray store.
 """
 
 from __future__ import annotations

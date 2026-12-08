@@ -100,7 +100,7 @@ class VectorQuantizer:
         quantized = (normalized * 3.999).astype(np.uint8)  # [0, 3]
 
         # Ensure values are in valid range
-        return np.clip(quantized, 0, 3)
+        return cast(np.ndarray, np.clip(quantized, 0, 3))
 
     def _bits_to_hex(self, quantized: np.ndarray) -> str:
         """Convert 2-bit quantized values to hex string.

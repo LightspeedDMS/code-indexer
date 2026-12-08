@@ -33,6 +33,7 @@ _REPORT_ENV = (
 
 
 _PHASE7_HELPERS = Path("tests/e2e/siem_delivery/phase7_helpers.sh")
+_ENABLED_FEATURES = Path("tests/e2e/enabled_features.json")
 _OTEL_SUBCHECK = Path("tests/e2e/server/test_21_otel_live_collector_1676.py")
 _PHASE_TEST_DIR = Path("tests/e2e/cli_standalone")
 # Neutral placeholders the phase helpers reference under `set -u`.
@@ -89,6 +90,8 @@ def _harness_copy(home: Path) -> None:
     (root / _PHASE7_HELPERS.parent).mkdir(parents=True)
     shutil.copy2(E2E_SCRIPT, root / E2E_SCRIPT.name)
     shutil.copy2(REPO_ROOT / _PHASE7_HELPERS, root / _PHASE7_HELPERS)
+    # ^ why copy _ENABLED_FEATURES, not just E2E_SCRIPT; e2e-automation.sh reads it when sourced
+    shutil.copy2(REPO_ROOT / _ENABLED_FEATURES, root / _ENABLED_FEATURES)
     (root / _PHASE_TEST_DIR).mkdir(parents=True)
     (root / _OTEL_SUBCHECK).parent.mkdir(parents=True)
     (root / _OTEL_SUBCHECK).write_text("")

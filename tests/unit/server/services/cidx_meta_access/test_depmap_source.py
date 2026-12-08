@@ -2,10 +2,20 @@
 
 from __future__ import annotations
 
+import json
+import shutil
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
+from cidx_depmap.server.dependency_map_service import DependencyMapService
+from cidx_depmap.server.mcp.handlers import depmap_get_repo_domains_handler
 
+from code_indexer.global_repos.alias_manager import AliasManager, read_alias_from_disk
+from code_indexer.global_repos.control_plane_metadata import (
+    KIND_ALIAS,
+    ControlPlaneMetadata,
+)
 from code_indexer.server.services.cidx_meta_access import (
     MetaProjector,
     MetaVisibility,
@@ -18,6 +28,9 @@ from code_indexer.server.services.cidx_meta_access.universe_provider import (
     process_alias_universe,
 )
 from code_indexer.server.services.dep_map_source import FilesystemDepMapSource
+from code_indexer.server.storage.sqlite_backends import (
+    ControlPlaneMetadataSqliteBackend,
+)
 from tests.shared.cidx_meta_visibility_fixture import (
     ADMIN_USER,
     ALPHA,
@@ -28,6 +41,11 @@ from tests.shared.cidx_meta_visibility_fixture import (
     CidxMetaFixture,
     add_depmap_extension,
     build_cidx_meta_fixture,
+)
+from tests.unit.server._depmap_feature import depmap_started
+from tests.utils.control_plane_metadata_fixtures import (
+    build_schema_template,
+    scoped_install,
 )
 
 
@@ -126,3 +144,48 @@ def test_restricted_projection_without_registry_fails_loudly(
 
 def test_one_universe_per_registry(fx: CidxMetaFixture) -> None:
     assert process_alias_universe(fx.registry) is process_alias_universe(fx.registry)
+
+
+@pytest.mark.parametrize("disk_pointer", ["stale", "missing"])
+def test_bound_mcp_reads_the_published_catalog_before_file_outbox_drains(
+    tmp_path: Path, fx: CidxMetaFixture, disk_pointer: str
+) -> None:
+    golden = tmp_path / "golden-repos"
+    snapshots = golden / ".versioned" / "cidx-meta"
+    old, published, unpublished = (snapshots / f"v_{i}" for i in range(1, 4))
+    old.mkdir(parents=True)
+    unpublished.mkdir()
+    shutil.copytree(fx.dep_map_dir, published / "dependency-map")
+
+    metadata = ControlPlaneMetadata(
+        golden,
+        backend=ControlPlaneMetadataSqliteBackend(str(build_schema_template(tmp_path))),
+    )
+    alias = "cidx-meta-global"
+    if disk_pointer == "stale":
+        metadata.files.write(KIND_ALIAS, alias, {"target_path": str(old)})
+    manager = SimpleNamespace(golden_repos_dir=str(golden))
+    service = DependencyMapService(manager, None, None, None)
+    state = SimpleNamespace(
+        golden_repo_manager=manager,
+        access_filtering_service=fx.access_service,
+        backend_registry=SimpleNamespace(global_repos=fx.registry),
+    )
+
+    with scoped_install(metadata), depmap_started(service, state):
+        aliases = AliasManager(golden / "aliases")
+        aliases.create_alias(alias, str(old))
+        aliases.swap_alias(alias, str(published), str(old))
+        assert aliases.read_alias(alias) == str(published)
+        assert read_alias_from_disk(golden / "aliases", alias) == (
+            str(old) if disk_pointer == "stale" else None
+        )
+
+        reply = depmap_get_repo_domains_handler(
+            {"repo_name": ALPHA}, SimpleNamespace(username=RESTRICTED_USER)
+        )
+
+    payload = json.loads(reply["content"][0]["text"])
+    assert payload["success"] is True, payload
+    assert "payments" in {entry["domain"] for entry in payload["domains"]}
+    assert CANARY not in json.dumps(payload)

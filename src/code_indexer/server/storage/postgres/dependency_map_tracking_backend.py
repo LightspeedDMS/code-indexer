@@ -57,7 +57,8 @@ class DependencyMapTrackingPostgresBackend:
             row = cursor.fetchone()
             if row is None:
                 conn.execute(
-                    "INSERT INTO dependency_map_tracking (id, status) VALUES (1, 'pending')"
+                    """INSERT INTO dependency_map_tracking (id, status) VALUES (1, 'pending')
+                       ON CONFLICT (id) DO NOTHING"""
                 )
                 cursor = conn.execute(
                     """SELECT id, last_run, next_run, status, commit_hashes, error_message,

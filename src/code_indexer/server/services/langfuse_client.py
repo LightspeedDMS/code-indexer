@@ -41,6 +41,13 @@ def _export_safe(**fields: Any) -> Dict[str, Any]:
     return {name: redact_secret_fields(value) for name, value in fields.items()}
 
 
+class _TraceObject:
+    def __init__(self, trace_id: str, span: Any) -> None:
+        self.id = trace_id
+        self.trace_id = trace_id
+        self.span = span
+
+
 class LangfuseClient:
     """
     Wrapper around Langfuse Python SDK for research session tracing.
@@ -156,9 +163,7 @@ class LangfuseClient:
         """
         Create a new trace in Langfuse.
 
-        Langfuse 3.7.0 API creates traces implicitly when starting root spans.
-        We use start_as_current_span() to create the root span (which creates
-        the trace), then update_current_trace() to set session_id/user_id/tags.
+        Starting the root observation creates the trace implicitly.
 
         The span is stored in the returned TraceObject and must be ended via
         end_trace() before flush() will send data to Langfuse.
@@ -179,44 +184,31 @@ class LangfuseClient:
 
         try:
             assert self._langfuse is not None
-            # Create root span with context (creates trace implicitly)
-            # Use end_on_exit=False so we control lifecycle manually via end_trace()
-            span_cm = self._langfuse.start_as_current_span(
+            attributes = _export_safe(session_id=session_id, user_id=user_id)
+            if tags is not None:
+                attributes.update(_export_safe(tags=tags))
+
+            legacy_start = getattr(self._langfuse, "start_as_current_span", None)
+            start = legacy_start or self._langfuse.start_as_current_observation
+            with start(
                 **_export_safe(name=name),
                 metadata=metadata,
                 input=input,
                 end_on_exit=False,
-            )
+            ) as span:
+                if legacy_start is not None:
+                    self._langfuse.update_current_trace(**attributes)
+                else:
+                    from langfuse import propagate_attributes
 
-            # Enter context to activate span
-            span = span_cm.__enter__()
-
-            # Update trace with session_id, user_id, and tags
-            update_kwargs: Dict[str, Any] = {
-                "session_id": session_id,
-                "user_id": user_id,
-            }
-            if tags is not None:
-                update_kwargs["tags"] = tags
-
-            self._langfuse.update_current_trace(**_export_safe(**update_kwargs))
-
-            # Exit context but keep span active - it will be ended in end_trace()
-            span_cm.__exit__(None, None, None)
+                    with propagate_attributes(**attributes):
+                        pass
 
             logger.debug(
                 f"Created trace: {name} (session={session_id}, trace_id={span.trace_id})"
             )
 
-            # Return object with span stored for later ending
-            # TraceStateManager accesses trace.id and we store span for end_trace()
-            class TraceObject:
-                def __init__(self, trace_id: str, span_obj: Any):
-                    self.id = trace_id  # TraceStateManager expects .id
-                    self.trace_id = trace_id  # Also provide .trace_id for consistency
-                    self.span = span_obj  # Store span for end_trace() to call .end()
-
-            return TraceObject(span.trace_id, span)
+            return _TraceObject(span.trace_id, span)
 
         except Exception as e:
             logger.error(f"Failed to create trace '{name}': {e}")
@@ -230,14 +222,10 @@ class LangfuseClient:
         tags: Optional[list] = None,
     ) -> bool:
         """
-        Update a trace by re-entering its span context and calling update_current_trace.
-
-        Story #185: Langfuse SDK 3.7.0 only has update_current_trace(), which updates
-        the currently active trace in the context. To update a trace that's no longer
-        current, we must re-enter the span's context.
+        Update an open trace through its root span.
 
         Args:
-            span: The span object returned from start_as_current_span (stored in TraceObject)
+            span: The root span or TraceObject from create_trace()
             output: Optional output text (Claude's response)
             metadata: Optional metadata to merge into trace
             tags: Optional list of tags to add
@@ -249,27 +237,40 @@ class LangfuseClient:
             return False
 
         try:
-            # Re-enter the span's context to make it current
-            # The span was created with end_on_exit=False, so we can safely enter/exit multiple times
-            span_cm = span  # The span object IS the context manager
-            span_cm.__enter__()
-            try:
-                assert self._langfuse is not None
-                # Now update_current_trace will work because span is active
-                update_kwargs: Dict[str, Any] = {}
+            root = span.span if isinstance(span, _TraceObject) else span
+            update: Dict[str, Any] = {}
+            if output is not None:
+                update["output"] = output
+            if metadata is not None:
+                update["metadata"] = metadata
+            safe_tags = _export_safe(tags=tags) if tags is not None else {}
+
+            assert self._langfuse is not None
+            if hasattr(self._langfuse, "start_as_current_span"):
+                if hasattr(root, "__enter__"):
+                    with root:
+                        self._langfuse.update_current_trace(**update, **safe_tags)
+                else:
+                    root.update_trace(**update, **safe_tags)
+            else:
                 if output is not None:
-                    update_kwargs["output"] = output
+                    root.update(output=output)
+                set_trace_io = getattr(root, "set_trace_io", None)
+                if output is not None and set_trace_io is not None:
+                    set_trace_io(output=output)
+                trace_attributes = dict(safe_tags)
                 if metadata is not None:
-                    update_kwargs["metadata"] = metadata
-                if tags is not None:
-                    update_kwargs["tags"] = _export_safe(tags=tags)["tags"]
+                    trace_attributes.update(_export_safe(metadata=metadata))
+                if trace_attributes:
+                    from langfuse import propagate_attributes
+                    from opentelemetry.trace import use_span
 
-                self._langfuse.update_current_trace(**update_kwargs)
-            finally:
-                # Always exit context (but don't end span - that happens in end_trace)
-                span_cm.__exit__(None, None, None)
+                    # ^ external Langfuse 4 writes trace-level tags and metadata only to the active OTel span; root.update(metadata=) is observation-level
+                    with use_span(root._otel_span, end_on_exit=False):
+                        with propagate_attributes(**trace_attributes):
+                            pass
 
-            logger.debug(f"Updated trace {span.trace_id}")
+            logger.debug(f"Updated trace {root.trace_id}")
             return True
 
         except Exception as e:
@@ -322,8 +323,7 @@ class LangfuseClient:
         """
         Create a new span within a trace.
 
-        Langfuse 3.7.0 API uses start_span() with a TraceContext parameter
-        to attach spans to specific traces.
+        The trace context attaches the observation to an existing trace.
 
         Args:
             trace_id: ID of parent trace
@@ -339,16 +339,12 @@ class LangfuseClient:
             return None
 
         try:
-            # Import TraceContext for type hints
-            from langfuse.types import TraceContext
-
-            # Create TraceContext to attach span to existing trace
-            trace_context = TraceContext(trace_id=trace_id)  # type: ignore[typeddict-item]
-
             assert self._langfuse is not None
-            # Create span attached to the trace
-            span = self._langfuse.start_span(
-                trace_context=trace_context,
+            start = getattr(self._langfuse, "start_span", None)
+            if start is None:
+                start = self._langfuse.start_observation
+            span = start(
+                trace_context={"trace_id": trace_id},
                 **_export_safe(name=name),
                 metadata=metadata,
                 input=input_data,

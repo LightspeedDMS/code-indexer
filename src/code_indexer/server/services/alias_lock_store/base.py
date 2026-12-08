@@ -275,6 +275,13 @@ class AliasLockStore(Protocol):
         for a holder to finish."""
         ...
 
+    def is_held_by(self, lock_key: str, operation: str, owner_token: str) -> bool:
+        """True only when the exact token owns a live lease.
+
+        Writes nothing and raises when ownership is indeterminate.
+        """
+        ...
+
     def get_holder(self, lock_key: str) -> Optional[Dict[str, object]]:
         """Metadata of the live holder (owner, pid, hostname, acquired_at,
         ttl_seconds, db_backed), or None when not held or stale."""

@@ -22,13 +22,14 @@ import pytest
 
 from _audit_accounts_support import AuditStore, bound_audit_store
 from code_indexer.server.auth.user_manager import User, UserRole
-from code_indexer.server.mcp.handlers.xray import handle_store_xray_pattern
+from cidx_xray.server.mcp.xray import handle_store_xray_pattern
 from code_indexer.server.mcp.tools import TOOL_REGISTRY
 from code_indexer.server.services.access_filtering_service import (
     AccessFilteringService,
 )
 from code_indexer.server.services.group_access_manager import GroupAccessManager
-from code_indexer.server.services.xray_pattern_service import XrayPatternService
+from cidx_xray.server.pattern_service import XrayPatternService
+from code_indexer.server.feature_platform import ServerPlatform
 
 GRANTED_REPO = "granted-repo"
 UNGRANTED_REPO = "ungranted-repo"
@@ -63,6 +64,14 @@ def _body(result: Dict[str, Any]) -> Dict[str, Any]:
     return parsed
 
 
+@pytest.fixture(autouse=True)
+def _install_xray_tool() -> Iterator[None]:
+    from tests.unit.server._xray_feature import xray_tools_installed
+
+    with xray_tools_installed():
+        yield
+
+
 @pytest.fixture()
 def store(tmp_path: Path) -> Iterator[AuditStore]:
     (tmp_path / "audit").mkdir()
@@ -92,7 +101,7 @@ def server(tmp_path: Path, cidx_meta: Path) -> Iterator[SimpleNamespace]:
     with (
         patch("code_indexer.server.mcp.handlers._utils.app_module", app_module),
         patch(
-            "code_indexer.server.mcp.handlers.xray._store_pattern._get_cidx_meta_path",
+            "cidx_xray.server.mcp.xray._store_pattern._get_cidx_meta_path",
             return_value=cidx_meta,
         ),
     ):
@@ -248,6 +257,20 @@ def test_admin_may_overwrite_a_global_pattern(server, store, cidx_meta) -> None:
     assert (last.actor, last.details["overwrite"]) == (ADMIN.username, True)
 
 
+def test_identical_global_replacement_keeps_its_permissions_and_audit(
+    server, store, cidx_meta
+) -> None:
+    pattern = _pattern("p-identical")
+    assert _store(ADMIN, "__any__", pattern).get("success") is True
+    assert (
+        _store(POWER, "__any__", pattern, overwrite=True).get("error")
+        == "global_pattern_overwrite_forbidden"
+    )
+    assert _store(ADMIN, "__any__", pattern, overwrite=True).get("success") is True
+    last = store.rows("xray_pattern")[-1]
+    assert (last.actor, last.details["overwrite"]) == (ADMIN.username, True)
+
+
 def test_an_invalid_pattern_is_recorded_as_a_failure(server, store) -> None:
     body = _store(POWER, "__any__", "name: [unterminated")
     assert body.get("success") is not True
@@ -365,20 +388,18 @@ def test_a_pattern_appearing_between_the_locked_check_and_the_read_is_not_overwr
     server, store, cidx_meta, monkeypatch
 ) -> None:
     target = cidx_meta / "xray-patterns" / "__any__" / "p14.yaml"
-    real_refusal = XrayPatternService._replace_refusal
-    calls = []
+    read_bytes = Path.read_bytes
+    read_target = False
 
-    def refusal_then_peer_publishes(self, *args, **kwargs):
-        result = real_refusal(self, *args, **kwargs)
-        calls.append(1)
-        if len(calls) == 2:
+    def read_after_peer_publishes(path: Path) -> bytes:
+        nonlocal read_target
+        if path == target and not read_target:
+            read_target = True
             target.parent.mkdir(parents=True, exist_ok=True)
             target.write_text(_pattern("p14", "peer"))
-        return result
+        return read_bytes(path)
 
-    monkeypatch.setattr(
-        XrayPatternService, "_replace_refusal", refusal_then_peer_publishes
-    )
+    monkeypatch.setattr(Path, "read_bytes", read_after_peer_publishes)
 
     body = _store(POWER, "__any__", _pattern("p14", "mine"))
 
@@ -390,11 +411,11 @@ def test_a_peer_replacing_right_after_the_publish_is_never_taken_for_ours(
     server, store, cidx_meta, monkeypatch
 ) -> None:
     target = cidx_meta / "xray-patterns" / "__any__" / "p15.yaml"
-    real_put = XrayPatternService._put_catalog_file
+    real_put = ServerPlatform.publish_cidx_meta_file
     calls = []
 
-    def put_then_peer_replaces(self, *args, **kwargs):
-        identity = real_put(self, *args, **kwargs)
+    def put_then_peer_replaces(*args, **kwargs):
+        identity = real_put(*args, **kwargs)
         calls.append(1)
         if len(calls) == 1:
             peer = target.with_name("p15.peer")
@@ -402,7 +423,9 @@ def test_a_peer_replacing_right_after_the_publish_is_never_taken_for_ours(
             peer.replace(target)
         return identity
 
-    monkeypatch.setattr(XrayPatternService, "_put_catalog_file", put_then_peer_replaces)
+    monkeypatch.setattr(
+        ServerPlatform, "publish_cidx_meta_file", put_then_peer_replaces
+    )
     hook = cidx_meta / ".git" / "hooks" / "pre-commit"
     hook.write_text("#!/bin/sh\nexit 1\n")
     hook.chmod(0o755)

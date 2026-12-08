@@ -334,6 +334,7 @@ def _create_file(worker: _Worker, golden: Path, file_path: str) -> Dict[str, Any
         # ^ why access judging is a separate concern from write-mode lock ownership
         patch.object(files, "_judge", return_value=UNRESTRICTED),
         patch.object(files._utils, "_get_app_refresh_scheduler", return_value=worker),
+        patch.object(files._utils, "app_module", SimpleNamespace(app=app)),
         patch.object(files, "_get_golden_repos_dir", return_value=str(golden)),
         patch.object(files._utils, "_lazy_module_attr_or_none", return_value=app),
     ):

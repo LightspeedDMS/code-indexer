@@ -27,7 +27,6 @@ from typing import Any, Dict, Iterator
 
 import pytest
 from fastapi.testclient import TestClient
-from httpx import Response
 
 from code_indexer.global_repos.alias_manager import AliasManager
 from code_indexer.server.auth import dependencies
@@ -37,7 +36,7 @@ from code_indexer.server.services.access_filtering_service import (
 )
 from code_indexer.server.services.group_access_manager import GroupAccessManager
 from code_indexer.server.storage.factory import StorageFactory
-from tests.unit.server._isolated_app import isolated_app
+from tests.unit.server._isolated_app import ClientResponse, isolated_app
 
 SECRET = "example-token-123"
 URL_USER = "example-user"
@@ -105,21 +104,22 @@ def init_cloned_repo(path: Path, origin_url: str) -> None:
 
 def _wire_lifespan_state(app: Any, server_dir: Path) -> ThreadPoolExecutor:
     """Attach what the lifespan attaches (TestClient(app) never runs it),
-    including the dedicated X-Ray executor and cell limiter; returns the
-    executor for shutdown."""
-    from code_indexer.server.mcp.handlers.xray import (
+    including what the xray feature's on_startup installs (its executor and
+    cell limiter) and its MCP tools, as an app with "xray" enabled has them;
+    returns the executor for shutdown."""
+    from cidx_xray.server.mcp.xray import (
         set_xray_cell_limiter,
         set_xray_executor,
     )
+    from code_indexer.server.features.tools import install_feature_tools
     from code_indexer.server.routers.groups import set_group_manager
     from code_indexer.server.services.resizable_limiter import ResizableLimiter
+    from tests.unit.server._xray_feature import loaded_xray
 
     xray_executor = ThreadPoolExecutor(max_workers=2)
-    app.state.xray_executor = xray_executor
     set_xray_executor(xray_executor)
-    limiter = ResizableLimiter(initial=4, k_min=1, k_max=50)
-    app.state.xray_cell_limiter = limiter
-    set_xray_cell_limiter(limiter)
+    set_xray_cell_limiter(ResizableLimiter(initial=4, k_min=1, k_max=50))
+    install_feature_tools([loaded_xray()])
 
     registry = StorageFactory.create_backends(
         config={"storage_mode": "sqlite"}, data_dir=str(app.state.data_dir)
@@ -135,6 +135,20 @@ def _wire_lifespan_state(app: Any, server_dir: Path) -> ThreadPoolExecutor:
         group_manager, activated_repo_manager=app.state.activated_repo_manager
     )
     return xray_executor
+
+
+def _unwire_xray(xray_executor: ThreadPoolExecutor) -> None:
+    """Undo what _wire_lifespan_state installed for the xray feature."""
+    from code_indexer.server.features.tools import install_feature_tools
+    from cidx_xray.server.mcp.xray import (
+        set_xray_cell_limiter,
+        set_xray_executor,
+    )
+
+    install_feature_tools([])
+    set_xray_executor(None)
+    set_xray_cell_limiter(None)
+    xray_executor.shutdown(wait=True)
 
 
 def _seed_repository(app: Any) -> Path:
@@ -185,6 +199,11 @@ def app(tmp_path_factory: pytest.TempPathFactory) -> Iterator[Any]:
         accounts.create_user(ADMIN, PASSWORD, UserRole.ADMIN)
         accounts.create_user(USER, PASSWORD, UserRole.NORMAL_USER)
         xray_executor = _wire_lifespan_state(real_app, root / "server")
+        # The wiki's routes, as an app with "wiki" enabled mounts them
+        # (cidx-wiki feature, modular phase 4e).
+        from tests.unit.server._wiki_feature import mount_wiki_routes
+
+        mount_wiki_routes(real_app)
         # The process-wide git service resolves activations through THIS
         # app's manager, whatever an earlier test module bound it to.
         service_binding = pytest.MonkeyPatch()
@@ -199,7 +218,7 @@ def app(tmp_path_factory: pytest.TempPathFactory) -> Iterator[Any]:
             yield real_app
         finally:
             service_binding.undo()
-            xray_executor.shutdown(wait=True)
+            _unwire_xray(xray_executor)
 
 
 @pytest.fixture(scope="module")
@@ -229,7 +248,7 @@ def bearer(app: Any, username: str) -> Dict[str, str]:
 
 def get(
     client: TestClient, app: Any, username: str, path: str, **kwargs: Any
-) -> Response:
+) -> ClientResponse:
     client.cookies.clear()
     return client.get(path, headers=bearer(app, username), **kwargs)
 

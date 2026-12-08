@@ -68,17 +68,19 @@ _calculate_overall_status()'s aggregation/priority logic, and the
 unmocked.
 """
 
+from pathlib import Path
 import importlib
 import sqlite3
 import types
 
 import psutil
 import pytest
+from fastapi import FastAPI
 from fastapi.testclient import TestClient
-from httpx import Response
 
-from code_indexer.server.app import create_app
 from code_indexer.server.services.health_service import HealthCheckService
+from tests.unit.server._isolated_app import ClientResponse
+
 
 HEALTHZ_PATH = "/healthz"
 INLINE_MISC_MODULE_PATH = "code_indexer.server.routers.inline_misc"
@@ -143,10 +145,7 @@ def _clean_disk_usage(_path=None):
 
 def _clean_virtual_memory():
     """Bug #1932: deterministic stand-in for the real external
-    psutil.virtual_memory() syscall. Includes total/used/available/free
-    (not just percent) because real background services started by
-    create_app()'s real lifespan -- MemoryGovernor, SystemMetricsCollector
-    -- also call this same patched function and read those fields."""
+    psutil.virtual_memory() syscall with the fields the health check reads."""
     return types.SimpleNamespace(
         total=CLEAN_MEMORY_TOTAL_BYTES,
         used=CLEAN_MEMORY_USED_BYTES,
@@ -248,7 +247,9 @@ def _real_service_with_active_dedup_row(tmp_path, monkeypatch) -> HealthCheckSer
     return service
 
 
-def _call_real_healthz_with_active_dedup_row(tmp_path, monkeypatch) -> Response:
+def _call_real_healthz_with_active_dedup_row(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> ClientResponse:
     """Shared setup for both tests below: swap the module-level
     health_service singleton for a real instance carrying an active
     dedup-state row, then issue a real GET /healthz through the real
@@ -256,22 +257,21 @@ def _call_real_healthz_with_active_dedup_row(tmp_path, monkeypatch) -> Response:
     inline_misc = importlib.import_module(INLINE_MISC_MODULE_PATH)
     real_service = _real_service_with_active_dedup_row(tmp_path, monkeypatch)
     monkeypatch.setattr(inline_misc, "health_service", real_service)
-    app = create_app()
-    with TestClient(app) as client:
-        # Bug #1932: _collect_golden_repos_storage_failures() resolves
-        # app.state.golden_repos_dir via `from ..app import app as
-        # app_module` -- server/app.py's OWN lazily-initialized module
-        # singleton, not necessarily this TestClient's own app instance.
-        # Wiring the module's real `app` name directly to this test's
-        # real `app` (raising=False: the name may not exist in the
-        # module's __dict__ yet) makes the resolver read THIS test's
-        # real, controlled app.state -- a genuine external module-level
-        # dependency, not a HealthCheckService method.
-        server_app_module = importlib.import_module(SERVER_APP_MODULE_PATH)
-        monkeypatch.setattr(server_app_module, "app", app, raising=False)
-        app.state.golden_repos_dir = None
-        # ^ hazard lifespan's refresher answers healthy before its first evaluation => stop it so the probe evaluates this state
-        inline_misc._reset_healthz_cache()
+    app = FastAPI()
+    inline_misc.register_misc_routes(
+        app,
+        golden_repo_manager=None,
+        activated_repo_manager=None,
+        config_service=None,
+        server_config=None,
+        data_dir=str(tmp_path),
+        background_job_manager=None,
+        user_manager=None,
+    )
+    server_app_module = importlib.import_module(SERVER_APP_MODULE_PATH)
+    monkeypatch.setitem(vars(server_app_module), "app", app)
+    client = TestClient(app)
+    with client:
         return client.get(HEALTHZ_PATH)
 
 

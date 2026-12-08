@@ -20,7 +20,6 @@ import os
 from pathlib import Path
 from typing import Any, Iterator
 
-import httpx
 import pytest
 from fastapi.testclient import TestClient
 
@@ -58,7 +57,7 @@ def catalog_callers(
             return
         real_hook(repo_name, *args, **kwargs)
 
-    def _web_client() -> httpx.Client:
+    def _web_client() -> TestClient:
         # Same app, no second lifespan, its own cookie jar.
         return TestClient(test_client.app, raise_server_exceptions=False)
 
@@ -72,7 +71,7 @@ def catalog_callers(
             test_client_data_dir / "data" / "golden-repos" / "cidx-meta",
             tmp_path_factory.mktemp("catalog-repos"),
             _web_client,
-            # ^ why None: the in-process server locates its locks from this process's CIDX_DATA_DIR, not test_client_data_dir
+            # ^ hazard passing test_client_data_dir => locks diverge from CIDX_DATA_DIR
             sqlite_alias_lock_store(None),
         )
     creds = (os.environ["E2E_ADMIN_USER"], os.environ["E2E_ADMIN_PASS"])

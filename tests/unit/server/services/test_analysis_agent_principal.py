@@ -41,6 +41,7 @@ from code_indexer.server.services.mcp_self_registration_service import (
     MCPSelfRegistrationService,
 )
 from code_indexer.server.storage.database_manager import DatabaseSchema
+from tests.utils.in_tree_features import in_tree_feature_tools_installed
 
 ADMIN_PASSWORD = "Ex4mple#Strong!Pw9QzR"
 
@@ -109,6 +110,13 @@ def world(tmp_path: Path) -> _World:
     return _World(tmp_path)
 
 
+@pytest.fixture
+def feature_tools() -> Iterator[None]:
+    with in_tree_feature_tools_installed():
+        yield
+
+
+@pytest.mark.usefixtures("feature_tools")
 def test_allowlist_names_only_registered_tools() -> None:
     assert ANALYSIS_AGENT_TOOLS <= set(TOOL_REGISTRY)
     assert set(READ_TOOLS_THE_AGENTS_USE) <= ANALYSIS_AGENT_TOOLS
@@ -232,6 +240,7 @@ def _authorize(
     return None
 
 
+@pytest.mark.usefixtures("feature_tools")
 def test_principal_is_refused_admin_tools_and_admitted_to_read_tools(
     world: _World,
 ) -> None:

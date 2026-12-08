@@ -51,6 +51,9 @@ def argv_log(monkeypatch: pytest.MonkeyPatch) -> List[List[str]]:
 
 def _manager() -> GoldenRepoManager:
     manager = object.__new__(GoldenRepoManager)
+    from code_indexer.server.storage.shared.git_backend import local_git_backend
+
+    manager._git_backend = local_git_backend()
     manager.resource_config = ServerResourceConfig(
         git_pull_timeout=60, git_clone_timeout=60
     )

@@ -45,6 +45,9 @@ from types import ModuleType
 from typing import Any, Dict, Iterator, List, Set, Tuple
 
 import pytest
+from starlette import testclient
+
+ClientResponse = testclient.httpx.Response
 
 _ABSENT = object()
 _PACKAGE = "code_indexer"
@@ -187,6 +190,9 @@ def _import_what_create_app_imports_first() -> None:
     function-local imports whose import-time singletons hold server-home
     paths.  ``test_no_state_references_the_throwaway_root_after_exit``
     (test_isolated_app_restores_process_state.py) flags any new one."""
+    # ^ hazard _installed restored w/o HANDLER_REGISTRY => handlers leak; test:test_upgraded_config_serves_xray_and_scip_tools_after_boot
+    from code_indexer.server.features import tools as feature_tools  # noqa: F401
+    from code_indexer.server.mcp import handlers, tools  # noqa: F401
     from code_indexer.server.auth.oidc import state_manager  # noqa: F401
     from code_indexer.server.routers import (  # noqa: F401
         inline_admin_users,
@@ -198,16 +204,12 @@ def _import_what_create_app_imports_first() -> None:
         mcp_self_registration_service,
         memory_governor,
     )
-    from code_indexer.server.services.xray_graph_governor import (  # noqa: F401
-        k_calibration_store,
-    )
     from code_indexer.server.startup import (  # noqa: F401
         app_wiring,
         lifespan,
         service_init,
     )
     from code_indexer.server.web import auth  # noqa: F401
-    from code_indexer.server.wiki import wiki_cache_invalidator  # noqa: F401
     from code_indexer.utils import exception_logger  # noqa: F401
 
 

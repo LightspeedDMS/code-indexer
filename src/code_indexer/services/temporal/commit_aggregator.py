@@ -24,6 +24,8 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import List, Optional, Tuple
 
+from code_indexer.utils.git_runner import git_path_from_text, read_git_quoted_path
+
 from ...utils.never_indexed_paths import (
     SkippedPathReporter,
     escaped_path,
@@ -38,6 +40,38 @@ logger = logging.getLogger(__name__)
 # full initial tree for a root commit (no special-casing needed vs a normal
 # commit's single-parent diff).
 EMPTY_TREE_SHA = "4b825dc642cb6eb9a060e54bf8d69288fbee4904"
+
+# The commit-history record: null-byte fields (a pipe in a message cannot break
+# parsing), %B for the full multi-paragraph body, and a record separator (%x1e)
+# after each record so multi-line messages split correctly.
+COMMIT_LOG_FORMAT = "%H%x00%at%x00%an%x00%ae%x00%B%x00%P%x1e"
+
+
+def parse_commit_log(log_output: str) -> List[CommitInfo]:
+    """Parse ``git log --format=COMMIT_LOG_FORMAT`` output, in git's order."""
+    commits = []
+    # Split by record separator (%x1e) to handle multi-line commit messages correctly
+    for record in log_output.strip().split("\x1e"):
+        if record.strip():
+            # Use null-byte delimiter to match git format (%x00)
+            # This prevents pipe characters in commit messages from breaking parsing
+            parts = record.split("\x00")
+            if len(parts) >= 6:
+                # Strip trailing newline from message body (%B includes trailing newline)
+                message = parts[4].strip()
+                commits.append(
+                    CommitInfo(
+                        # Strip newlines from commit hash (BUG #1 FIX)
+                        hash=parts[0].strip(),
+                        timestamp=int(parts[1]),
+                        author_name=parts[2],
+                        author_email=parts[3],
+                        message=message,
+                        # Strip newlines from parent hashes too
+                        parent_hashes=parts[5].strip(),
+                    )
+                )
+    return commits
 
 
 @dataclass(frozen=True)
@@ -93,7 +127,7 @@ def commit_kind(commit: CommitInfo) -> str:
     return "merge"
 
 
-def _diff_base_ref(commit: CommitInfo) -> str:
+def diff_base_ref(commit: CommitInfo) -> str:
     """Return the ref to diff against: first parent, or the empty tree for a root commit."""
     parents = commit.parent_hashes.split()
     return parents[0] if parents else EMPTY_TREE_SHA
@@ -120,7 +154,7 @@ def get_file_changes(
     Returns:
         Ordered list of FileChange, in the order git emits them.
     """
-    base_ref = _diff_base_ref(commit)
+    base_ref = diff_base_ref(commit)
     result = subprocess.run(
         [
             "git",
@@ -139,9 +173,17 @@ def get_file_changes(
         capture_output=True,
         check=True,
     )
-    reporter = skipped_paths or new_temporal_skip_reporter()
+    return indexable_file_changes(result.stdout, skipped_paths)
+
+
+def indexable_file_changes(
+    raw_diff: bytes, skipped_paths: Optional[SkippedPathReporter] = None
+) -> List[FileChange]:
+    reporter = (
+        skipped_paths if skipped_paths is not None else new_temporal_skip_reporter()
+    )
     kept: List[FileChange] = []
-    for change in _parse_diff_output(_decode_diff_output(result.stdout)):
+    for change in parse_diff_output(_decode_diff_output(raw_diff)):
         if is_never_indexed(change.path):
             reporter.report(change.path, never_indexed_reason(change.path))
         else:
@@ -176,43 +218,6 @@ def _decode_diff_output(raw: bytes) -> str:
 
 _DIFF_PREFIX_LEN = len(b"a/")
 _HEADER_SEPARATOR = b" b/"
-_OCTAL_ESCAPE_LEN = len(b"\\303")
-_C_ESCAPES = {
-    ord("a"): 7,
-    ord("b"): 8,
-    ord("t"): 9,
-    ord("n"): 10,
-    ord("v"): 11,
-    ord("f"): 12,
-    ord("r"): 13,
-}
-
-
-# ^ external git C-quotes a path holding '"', '\\' or control chars even with core.quotePath=false
-def _read_quoted(raw: bytes) -> Tuple[bytes, bytes]:
-    out = bytearray()
-    index = 1
-    while index < len(raw):
-        byte = raw[index]
-        if byte == ord('"'):
-            return bytes(out), raw[index + 1 :]
-        if byte == ord("\\") and index + 1 < len(raw):
-            escaped = raw[index + 1]
-            if ord("0") <= escaped <= ord("7"):
-                out.append(int(raw[index + 1 : index + _OCTAL_ESCAPE_LEN], 8))
-                index += _OCTAL_ESCAPE_LEN
-                continue
-            out.append(_C_ESCAPES.get(escaped, escaped))
-            index += 2
-            continue
-        out.append(byte)
-        index += 1
-    raise ValueError(f"unterminated quoted path in git diff: {raw!r}")
-
-
-def _git_path(field_text: str) -> str:
-    raw = os.fsencode(field_text)
-    return os.fsdecode(_read_quoted(raw)[0] if raw.startswith(b'"') else raw)
 
 
 # ^ external git-diff(1) "a/ and b/ filenames are the same unless rename/copy"; renames carry rename from/to lines
@@ -220,9 +225,9 @@ def _git_path(field_text: str) -> str:
 def _header_paths(rest_text: str) -> Tuple[Optional[str], Optional[str]]:
     rest = os.fsencode(rest_text)
     if rest.startswith(b'"'):
-        old, tail = _read_quoted(rest)
+        old, tail = read_git_quoted_path(rest)
         tail = tail[1:]
-        new = _read_quoted(tail)[0] if tail.startswith(b'"') else tail
+        new = read_git_quoted_path(tail)[0] if tail.startswith(b'"') else tail
         return (
             os.fsdecode(old[_DIFF_PREFIX_LEN:]),
             os.fsdecode(new[_DIFF_PREFIX_LEN:]),
@@ -240,7 +245,7 @@ def _header_paths(rest_text: str) -> Tuple[Optional[str], Optional[str]]:
     return None, None
 
 
-def _parse_diff_output(diff_output: str) -> List[FileChange]:
+def parse_diff_output(diff_output: str) -> List[FileChange]:
     """Parse `git diff` unified output into FileChange entries.
 
     Unlike the legacy TemporalDiffScanner, this preserves actual hunk content
@@ -288,10 +293,10 @@ def _parse_diff_output(diff_output: str) -> List[FileChange]:
             current_diff_type = "deleted"
         elif line.startswith("rename from "):
             current_diff_type = "renamed"
-            current_old_path = _git_path(line[len("rename from ") :])
+            current_old_path = git_path_from_text(line[len("rename from ") :])
         elif line.startswith("rename to "):
             current_diff_type = "renamed"
-            current_path = _git_path(line[len("rename to ") :])
+            current_path = git_path_from_text(line[len("rename to ") :])
         elif line.startswith("Binary files"):
             current_diff_type = "binary"
             current_hunks = []

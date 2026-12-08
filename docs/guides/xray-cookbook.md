@@ -7,7 +7,7 @@ in `xray-core` (`dynlib.rs`) proves both that each template compiles and runs
 correctly against a real fixture AND that this doc copy has not drifted from
 its file. The current MCP and REST evaluator contract is Rust-based and is
 documented by the live tool documentation for
-`get_file_content(repository_alias='code-indexer-global', file_path='src/code_indexer/server/mcp/tool_docs/search/xray_search.md')`.
+`get_file_content(repository_alias='code-indexer-global', file_path='packages/features/cidx-xray/src/cidx_xray/server/tool_docs/xray_search.md')`.
 The examples below are request shapes and contract guidance; the templates in
 "Template library: single-file mode" and "Template library: graph mode" below
 are ready-to-adapt starting points for each execution mode.
@@ -695,7 +695,7 @@ language-specific paths, and `context_lines` can further focus the search.
 
 The full MCP schema, evaluator rules, output fields, timeout behavior, and
 security restrictions are maintained in the xray_search tool documentation:
-`get_file_content(repository_alias='code-indexer-global', file_path='src/code_indexer/server/mcp/tool_docs/search/xray_search.md')`.
+`get_file_content(repository_alias='code-indexer-global', file_path='packages/features/cidx-xray/src/cidx_xray/server/tool_docs/xray_search.md')`.
 
 ## REST field names
 
@@ -704,7 +704,7 @@ capability but retains its REST field names. Send `driver_regex` instead of
 the MCP `pattern`, and `max_files` instead of the MCP `max_results`. Do not
 copy REST field names into an MCP request. Refer to the REST section of the
 live xray_search contract,
-`get_file_content(repository_alias='code-indexer-global', file_path='src/code_indexer/server/mcp/tool_docs/search/xray_search.md')`,
+`get_file_content(repository_alias='code-indexer-global', file_path='packages/features/cidx-xray/src/cidx_xray/server/tool_docs/xray_search.md')`,
 when building an HTTP request.
 
 ## Graph mode
@@ -735,7 +735,7 @@ treating an empty `findings` list as a verified negative. When
 incomplete to trust as a clean bill of health.
 
 For the `UserFact`, `GraphResult`, `ReduceFinding`, graph-handle, and
-completeness contracts, fetch the full `analyze_graph` tool documentation: `get_file_content(repository_alias='code-indexer-global', file_path='src/code_indexer/server/mcp/tool_docs/search/analyze_graph.md')`.
+completeness contracts, fetch the full `analyze_graph` tool documentation: `get_file_content(repository_alias='code-indexer-global', file_path='packages/features/cidx-xray/src/cidx_xray/server/tool_docs/analyze_graph.md')`.
 
 ## Choosing the mode
 
@@ -750,6 +750,6 @@ their required function contracts must not be mixed.
 - For the engine architecture, its two execution modes, and the graph node/edge model: `get_file_content(repository_alias='code-indexer-global', file_path='docs/architecture/xray/architecture.md')` (X-Ray Architecture).
 - `get_file_content(repository_alias='code-indexer-global', file_path='docs/architecture/xray/sandbox.md')`
   describes how evaluator code is validated, compiled and isolated.
-- `get_file_content(repository_alias='code-indexer-global', file_path='src/code_indexer/server/mcp/tool_docs/search/xray_search.md')`
+- `get_file_content(repository_alias='code-indexer-global', file_path='packages/features/cidx-xray/src/cidx_xray/server/tool_docs/xray_search.md')`
   defines the single-file request and evaluator schema.
-- For graph extraction, reduction, and completeness semantics: `get_file_content(repository_alias='code-indexer-global', file_path='src/code_indexer/server/mcp/tool_docs/search/analyze_graph.md')` (analyze_graph MCP contract).
+- For graph extraction, reduction, and completeness semantics: `get_file_content(repository_alias='code-indexer-global', file_path='packages/features/cidx-xray/src/cidx_xray/server/tool_docs/analyze_graph.md')` (analyze_graph MCP contract).

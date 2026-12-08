@@ -56,6 +56,7 @@ from __future__ import annotations
 
 import os
 import uuid
+from hashlib import sha256
 from pathlib import Path
 from typing import Any, Callable, Dict, Iterator, List
 
@@ -181,8 +182,10 @@ def _assert_shared_audit_capture_works(test_client: TestClient, headers: dict) -
         test_client.delete(f"/api/v1/groups/{group_id}", headers=headers)
 
 
-def _shared_process_values(test_client: TestClient) -> Dict[str, Any]:
+def _shared_process_values() -> Dict[str, Any]:
     """The shared app's X-Ray and query-path process values, read directly."""
+    from cidx_xray.server import runtime
+
     from code_indexer.server.services.coalescer_registry import (
         get_coalescer_registry,
     )
@@ -190,10 +193,9 @@ def _shared_process_values(test_client: TestClient) -> Dict[str, Any]:
         get_query_embedding_cache,
     )
 
-    state = getattr(test_client.app, "state")
     shared = {
-        "xray_executor": getattr(state, "xray_executor", None),
-        "xray_cell_limiter": getattr(state, "xray_cell_limiter", None),
+        "xray_executor": runtime.EXECUTOR.get(),
+        "xray_cell_limiter": runtime.CELL_LIMITER.get(),
         "coalescer_registry": get_coalescer_registry(),
         "query_embedding_cache": get_query_embedding_cache(),
     }
@@ -299,20 +301,20 @@ def test_shared_session_xray_executor_survives_a_throwaway_app_lifespan(
     restore_shared_app_wiring: Callable[[], None],
     tmp_path: Path,
 ) -> None:
-    """The lifespan mirrors its X-Ray executor and cell limiter onto the
-    process-wide app singleton (the shared app) and shuts that executor down
-    at exit.  A multi-repo xray_explore submits every per-repo job to that
-    executor: it must be the shared app's live one and the jobs complete."""
+    """The X-Ray feature installs and tears down its process-wide executor
+    and cell limiter. Multi-repo xray_explore must submit every per-repo job
+    to the shared app's live executor after a throwaway lifespan."""
+    from cidx_xray.server import runtime
+
     client, alias = seeded_indexed_client
-    shared = _shared_process_values(client)
+    shared = _shared_process_values()
     _run_throwaway_app_lifespan(tmp_path / "throwaway")
     restore_shared_app_wiring()
-    state = getattr(client.app, "state")
-    assert state.xray_executor is shared["xray_executor"], (
+    assert runtime.EXECUTOR.get() is shared["xray_executor"], (
         "the X-Ray executor on the shared app is not its own after a "
         "throwaway app lifespan (the throwaway's shut-down one?)"
     )
-    assert state.xray_cell_limiter is shared["xray_cell_limiter"]
+    assert runtime.CELL_LIMITER.get() is shared["xray_cell_limiter"]
     resp = call_mcp_tool(
         client,
         "xray_explore",
@@ -360,7 +362,7 @@ def test_shared_session_query_coalescer_survives_a_throwaway_app_lifespan(
     )
 
     client, alias = seeded_indexed_client
-    shared = _shared_process_values(client)
+    shared = _shared_process_values()
     _run_throwaway_app_lifespan(tmp_path / "throwaway")
     restore_shared_app_wiring()
     assert get_coalescer_registry() is shared["coalescer_registry"], (
@@ -442,6 +444,51 @@ def _mcp_tool_result(
     resp = call_mcp_tool(client, tool, arguments, headers)
     assert resp.status_code == _HTTP_OK, f"{tool}: {resp.text[:300]}"
     return parse_mcp_result(resp.json())
+
+
+def test_catalog_write_mode_round_trip_on_one_app(
+    test_client: TestClient,
+    admin_token_provider: AdminTokenProvider,
+) -> None:
+    headers = admin_token_provider.get_headers()
+    alias = {"repo_alias": "cidx-meta-global"}
+    target = {
+        "repository_alias": "cidx-meta-global",
+        "file_path": f"e2e-write-mode-{uuid.uuid4().hex}.md",
+    }
+    entered = _mcp_tool_result(test_client, "enter_write_mode", alias, headers)
+    assert entered.get("success") is True, entered
+    source = Path(entered["source_path"]) / target["file_path"]
+    try:
+        created = _mcp_tool_result(
+            test_client, "create_file", {**target, "content": "initial"}, headers
+        )
+        edited = _mcp_tool_result(
+            test_client,
+            "edit_file",
+            {
+                **target,
+                "old_string": "initial",
+                "new_string": "updated",
+                "content_hash": created.get(
+                    "content_hash", sha256(b"initial").hexdigest()
+                ),
+            },
+            headers,
+        )
+        live_content = source.read_text() if source.is_file() else None
+    finally:
+        try:
+            if source.is_file():
+                deleted = _mcp_tool_result(test_client, "delete_file", target, headers)
+                assert deleted.get("success") is True, deleted
+        finally:
+            exited = _mcp_tool_result(test_client, "exit_write_mode", alias, headers)
+    outcomes = {"create": created, "edit": edited, "exit": exited}
+    assert all(result.get("success") is True for result in outcomes.values()), outcomes
+    assert exited.get("message", "").startswith("Refresh complete"), exited
+    assert live_content == "updated"
+    assert not source.exists()
 
 
 def test_shared_session_catalog_write_mode_survives_a_throwaway_app_lifespan(

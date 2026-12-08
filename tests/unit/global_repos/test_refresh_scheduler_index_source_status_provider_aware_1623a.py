@@ -77,6 +77,9 @@ def _make_source_repo(base: Path) -> Path:
     src = base / "my-repo"
     src.mkdir(parents=True, exist_ok=True)
     (src / ".code-indexer").mkdir(exist_ok=True)
+    # ^ why seed config.json, not an empty .code-indexer directory; _index_source otherwise invokes cidx init
+    written = (src / ".code-indexer" / "config.json").write_text("{}")
+    assert written > 0, "config fixture write must not be empty"
     (src / ".git").mkdir(exist_ok=True)
     return src
 

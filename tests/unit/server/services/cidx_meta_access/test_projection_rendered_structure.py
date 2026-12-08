@@ -14,7 +14,7 @@ import re
 from pathlib import Path
 from typing import List, Optional
 
-import markdown  # type: ignore[import-untyped]
+import markdown  # type: ignore[import-untyped]  # ^ external Python-Markdown renderer ships without typing metadata
 import pytest
 
 from code_indexer.server.services.cidx_meta_access import (

@@ -21,9 +21,9 @@ import json
 from pathlib import Path
 from typing import List
 
-from code_indexer.server.services.dep_map_repair_executor import DepMapRepairExecutor
-from code_indexer.server.services.dep_map_health_detector import DepMapHealthDetector
-from code_indexer.server.services.dep_map_index_regenerator import IndexRegenerator
+from cidx_depmap.server.dep_map_repair_executor import DepMapRepairExecutor
+from cidx_depmap.server.dep_map_health_detector import DepMapHealthDetector
+from cidx_depmap.server.dep_map_index_regenerator import IndexRegenerator
 
 
 # ---------------------------------------------------------------------------
@@ -168,3 +168,31 @@ def test_enable_flag_false_skips_all_repair_dry_run_or_not(tmp_path: Path) -> No
     # Both runs produce no changes when flag is disabled
     assert (output_dir / "domain-a.md").read_text(encoding="utf-8") == original_content
     assert not fixed_dry and not fixed_normal
+
+
+def test_repairs_every_self_loop_when_diagnostics_are_aggregated(
+    tmp_path: Path,
+) -> None:
+    output_dir = _write_self_loop_fixture(tmp_path / "dependency-map")
+    domains = json.loads((output_dir / "_domains.json").read_text())
+    for i in range(6):
+        name = f"domain-{i}"
+        (output_dir / f"{name}.md").write_text(
+            _SELF_LOOP_MD.replace("domain-a", name), encoding="utf-8"
+        )
+        domains.append({"name": name, "participating_repos": ["repo-a"]})
+    (output_dir / "_domains.json").write_text(json.dumps(domains), encoding="utf-8")
+
+    fixed: List[str] = []
+    errors: List[str] = []
+    _make_executor()._run_phase37(output_dir, fixed, errors)
+
+    assert errors == []
+    assert len(fixed) == 7
+    assert all(
+        "self-ref" not in path.read_text() for path in output_dir.glob("domain-*.md")
+    )
+    assert all(
+        "valid dep" in (output_dir / f"domain-{name}.md").read_text()
+        for name in ["a", *range(6)]
+    )

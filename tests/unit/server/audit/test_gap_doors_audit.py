@@ -21,9 +21,17 @@ from fastapi.testclient import TestClient
 
 from _audit_accounts_support import CAPTURE_LOGGER, capture_errors
 from _audit_front_doors import ACTING_ADMIN, front_door_env
+from tests.unit.server.app_state_patch import patch_app_state
 
 _MEMBER = "example-member"
 _REPO = "example-shared-repo"
+
+
+def _no_restart_in_progress(monkeypatch: pytest.MonkeyPatch) -> None:
+    # ^ hazard patching the forwarded web.routes name => undo deletes the flag
+    monkeypatch.setattr(
+        "code_indexer.server.web.pages.restart._restart_in_progress", False
+    )
 
 
 @pytest.fixture()
@@ -55,8 +63,8 @@ def doors(tmp_path: Path, monkeypatch) -> Iterator[SimpleNamespace]:
         monkeypatch.setattr(
             env.manager, "activated_repo_manager", activated, raising=False
         )
-        monkeypatch.setattr(
-            app_module.app.state, "activated_repo_manager", activated, raising=False
+        patch_app_state(
+            monkeypatch, app_module.app.state, "activated_repo_manager", activated
         )
         groups = app_module.app.state.group_manager
         monkeypatch.setattr(groups_router, "_group_manager", groups)
@@ -321,7 +329,7 @@ class TestRestartDoor:
                 env.rows("server_restart_requested")
             ),
         )
-        monkeypatch.setattr(web_routes, "_restart_in_progress", False)
+        _no_restart_in_progress(monkeypatch)
 
         resp = env.web("POST", "/admin/restart", headers={"X-CSRF-Token": "x"})
         assert resp.status_code == 202, resp.text
@@ -469,7 +477,7 @@ class TestFailurePaths:
         env = doors.env
         monkeypatch.setattr(config_module, "LAUNCH_CONFIG_PATH", tmp_path / "l.json")
         monkeypatch.setattr(web_routes, "_schedule_delayed_restart", _raise_broken)
-        monkeypatch.setattr(web_routes, "_restart_in_progress", False)
+        _no_restart_in_progress(monkeypatch)
         resp = env.web("POST", "/admin/restart", headers={"X-CSRF-Token": "x"})
         assert resp.status_code == 500
         rows = env.rows("server_restart_requested")

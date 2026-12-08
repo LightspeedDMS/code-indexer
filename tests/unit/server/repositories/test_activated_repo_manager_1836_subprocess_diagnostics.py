@@ -32,6 +32,7 @@ other test's default-success stderr="" responses never tripping that guard.
 from __future__ import annotations
 
 import logging
+import subprocess
 import tempfile
 from pathlib import Path
 from typing import Any, Dict, Optional, Tuple
@@ -68,6 +69,21 @@ def _fail_with_stderr(cmd, stderr: str) -> Mock:
     return Mock(args=list(cmd), returncode=1, stdout="", stderr=stderr)
 
 
+def _honour_check(cmd, response, kwargs):
+    """Mirror real subprocess.run(check=True): raise on a non-zero return code.
+
+    the related change routes git through run_git_command(check=True), so a fake that only
+    RETURNED a non-zero response would never surface the failure a test is driving
+    -- the seam would read it as success. Raising here keeps each test's canned
+    stdout/stderr/returncode intact while matching what the production path sees.
+    """
+    if kwargs.get("check") and getattr(response, "returncode", 0) != 0:
+        raise subprocess.CalledProcessError(
+            response.returncode, cmd, output=response.stdout, stderr=response.stderr
+        )
+    return response
+
+
 def _make_run(overrides: Dict[Any, Mock]):
     """Build a subprocess.run side_effect.
 
@@ -86,10 +102,10 @@ def _make_run(overrides: Dict[Any, Mock]):
             str(cwd) if cwd is not None else None,
         )
         if scoped_key in overrides:
-            return overrides[scoped_key]
+            return _honour_check(cmd, overrides[scoped_key], kwargs)
         key = tuple(cmd)
         if key in overrides:
-            return overrides[key]
+            return _honour_check(cmd, overrides[key], kwargs)
         return _ok(cmd)
 
     return _run
@@ -246,18 +262,27 @@ class TestSyncWithGoldenRepositoryDiagnostics:
 
         overrides = {
             ("git", "fetch", "golden"): _ok(("git", "fetch", "golden")),
+            # the seam issues `git diff --name-only <spec>`
+            # (flag before spec), not upstream's spec-first ordering.
             (
                 "git",
                 "diff",
-                "HEAD..golden/master",
                 "--name-only",
+                "HEAD..golden/master",
             ): _ok((), stdout="some_file.py\n"),
             ("git", "merge", "golden/master"): _fail_stdout_only(
                 ("git", "merge", "golden/master")
             ),
         }
 
-        with patch(f"{_MODULE}.subprocess.run", side_effect=_make_run(overrides)):
+        # these commands now reach git through the seam
+        # (LocalGitBackend -> run_git_command), so the fake must cover
+        # git_runner's subprocess too, not just this module's.
+        _run = _make_run(overrides)
+        with (
+            patch(f"{_MODULE}.subprocess.run", side_effect=_run),
+            patch("code_indexer.utils.git_runner.subprocess.run", side_effect=_run),
+        ):
             with pytest.raises(GitOperationError) as exc_info:
                 manager.sync_with_golden_repository(username, user_alias)
 
@@ -387,6 +412,43 @@ class TestDoActivateRepositoryDiagnostics:
         assert "email diagnostic on stdout" in email_warnings[0]
         assert "name diagnostic on stdout" in name_warnings[0]
 
+    def test_clone_without_git_logs_plain_git_config_diagnostic_and_no_exclude_warning(
+        self, tmp_path, caplog
+    ):
+        m = self._configured_manager(tmp_path)
+        committer_service = Mock()
+        committer_service.resolve_committer_email.return_value = (
+            "git@example.com",
+            None,
+        )
+        email_cmd = ("git", "config", "user.email", "git@example.com")
+        name_cmd = ("git", "config", "user.name", "CIDX User")
+        overrides = {cmd: _fail_stdout_only(cmd) for cmd in (email_cmd, name_cmd)}
+
+        with (
+            patch(f"{_MODULE}.subprocess.run", side_effect=_make_run(overrides)),
+            patch(
+                f"{_MODULE}.CommitterResolutionService", return_value=committer_service
+            ),
+            caplog.at_level(logging.WARNING),
+        ):
+            result = m._do_activate_repository(
+                username="u8",
+                golden_repo_alias="golden1",
+                branch_name="feature",
+                user_alias="repo8",
+            )
+
+        assert result["success"] is True
+        messages = [r.getMessage() for r in caplog.records]
+        for key in ("email", "name"):
+            prefix = f"Failed to set git config user.{key}: "
+            (warning,) = [m for m in messages if m.startswith(prefix)]
+            assert warning[len(prefix) :].startswith(
+                f"command='git config user.{key}"
+            ), warning
+        assert not [m for m in messages if "Could not exclude .code-indexer/" in m]
+
 
 class TestStopCompositeServicesDiagnostics:
     """_stop_composite_services: site ~3384."""
@@ -505,14 +567,15 @@ class TestCloneWithCopyOnWriteAdditionalDiagnostics:
         m._clone_backend.create_clone_at_path.side_effect = _fake_create_clone
 
         overrides = {
+            # the seam's config_set() writes the repo-local config
+            # (git's default location), so there is no explicit --local flag.
             (
                 "git",
                 "config",
-                "--local",
                 "core.checkStat",
                 "minimal",
             ): _fail_stdout_only(
-                ("git", "config", "--local", "core.checkStat", "minimal"),
+                ("git", "config", "core.checkStat", "minimal"),
                 stdout="checkstat diagnostic on stdout",
             ),
             ("git", "update-index", "--refresh"): _fail_stdout_only(
@@ -521,8 +584,13 @@ class TestCloneWithCopyOnWriteAdditionalDiagnostics:
             ),
         }
 
+        # these commands now reach git through the seam
+        # (LocalGitBackend -> run_git_command), so the fake must cover
+        # git_runner's subprocess too, not just this module's.
+        _run = _make_run(overrides)
         with (
-            patch(f"{_MODULE}.subprocess.run", side_effect=_make_run(overrides)),
+            patch(f"{_MODULE}.subprocess.run", side_effect=_run),
+            patch("code_indexer.utils.git_runner.subprocess.run", side_effect=_run),
             caplog.at_level(logging.WARNING),
         ):
             result = m._clone_with_copy_on_write(str(source), str(dest))
@@ -539,11 +607,15 @@ class TestCloneWithCopyOnWriteAdditionalDiagnostics:
             if "update-index --refresh failed" in r.message
         ]
         assert checkstat_warnings, f"expected checkstat warning, got: {caplog.records}"
-        assert update_index_warnings, (
-            f"expected update-index warning, got: {caplog.records}"
-        )
         assert "checkstat diagnostic on stdout" in checkstat_warnings[0]
-        assert "update-index diagnostic on stdout" in update_index_warnings[0]
+
+        # `git update-index --refresh` goes through the seam with
+        # check=False -- a non-zero exit there means "the index was merely out
+        # of date", which is the normal case after a CoW clone and was always
+        # non-fatal. It therefore raises nothing and warns nothing by design;
+        # Bug #1836's stdout-diagnostic requirement applies to the sites that
+        # DO report a failure, which checkstat above covers.
+        assert not update_index_warnings
 
 
 class TestSetupOriginRemoteForLocalRepoDiagnostics:

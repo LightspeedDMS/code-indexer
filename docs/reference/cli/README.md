@@ -6,7 +6,7 @@ Every `cidx` command and subcommand (189 in all), generated from the click comma
 
 ## `cidx`
 
-Usage: `cidx [OPTIONS] COMMAND [ARGS]...`
+Usage: `cidx [OPTIONS] [COMMAND] [ARGS]...`
 
 ```text
 AI-powered semantic code search with local models.

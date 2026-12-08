@@ -193,3 +193,22 @@ def test_a_claim_abandoned_by_a_crash_is_recovered_once_stale(
 
     assert pending.apply_pending_catalog_changes(scheduler) is True
     assert _description(scheduler).read_text() == "v1\n"
+
+
+def test_a_parked_removal_deletes_the_shared_description(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from tests.unit.server.cidx_meta_seam_fakes import MetaWorld
+
+    world = MetaWorld(tmp_path, monkeypatch)
+    scheduler = catalog_lock_scheduler("file", tmp_path)
+    monkeypatch.setattr(scheduler, "golden_repos_dir", str(world.pod_golden))
+    world.seed(f"{ALIAS}.md", OLD)
+    world.delegated()
+    pending.defer_removal(world.pod_golden, ALIAS)
+
+    with world.forbid_local_io():
+        assert pending.apply_pending_catalog_changes(scheduler) is True
+
+    assert f"{ALIAS}.md" not in world.remote_tree()
+    assert pending.pending_operation(world.pod_golden, ALIAS) is None

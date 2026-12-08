@@ -21,6 +21,11 @@ import time
 from datetime import datetime, timezone
 from typing import TYPE_CHECKING, Any, Callable, Dict, List, Optional, Tuple
 
+from code_indexer.global_repos.refresh_integrity_gate import (
+    REFRESH_COLLAPSE_REFUSAL_REASON,
+    REFRESH_INTEGRITY_UNAVAILABLE_REASON,
+)
+
 from ..shared.owed_refresh_retry import plan_owed_retry
 
 if TYPE_CHECKING:
@@ -221,6 +226,30 @@ class _RefreshFailureBackoffSqliteMixin:
             .fetchall()
         )
         return [{"golden_alias": row[0], "reason": row[1]} for row in rows]
+
+    def list_refresh_collapse_refusals(self) -> List[str]:
+        return [
+            alias
+            for alias, reason in self.list_refresh_publication_refusals()
+            if reason == REFRESH_COLLAPSE_REFUSAL_REASON
+        ]
+
+    def list_refresh_publication_refusals(self) -> List[Tuple[str, str]]:
+        """List active verification and collapse refusals with stable reasons."""
+        rows = (
+            self._conn_manager.get_connection()
+            .execute(
+                "SELECT golden_alias, last_detail FROM refresh_failure_backoff_state "
+                "WHERE consecutive_failure_count > 0 AND (last_detail LIKE ? OR last_detail LIKE ?) "
+                "ORDER BY golden_alias",
+                (
+                    REFRESH_COLLAPSE_REFUSAL_REASON + ":%",
+                    REFRESH_INTEGRITY_UNAVAILABLE_REASON + ":%",
+                ),
+            )
+            .fetchall()
+        )
+        return [(row[0], row[1].partition(":")[0]) for row in rows]
 
     def mark_refresh_trigger_pending(self, golden_alias: str, due_at: float) -> bool:
         """Remember a system refresh trigger deferred by the backoff, due at

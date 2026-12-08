@@ -37,6 +37,10 @@ import pytest
 from code_indexer.global_repos.refresh_scheduler import RefreshScheduler
 from code_indexer.global_repos.query_tracker import QueryTracker
 from code_indexer.global_repos.cleanup_manager import CleanupManager
+from code_indexer.services.chunk_coverage import (
+    CHUNK_COVERAGE_KEY,
+    CHUNK_COVERAGE_VERSION,
+)
 
 
 # ---------------------------------------------------------------------------
@@ -51,7 +55,7 @@ def real_git_repo():
     try:
         subprocess.run(["git", "init"], cwd=repo_dir, check=True, capture_output=True)
         subprocess.run(
-            ["git", "config", "user.email", "test@test.com"],
+            ["git", "config", "user.email", "test@example.com"],
             cwd=repo_dir,
             check=True,
             capture_output=True,
@@ -87,7 +91,7 @@ def real_git_repo_two_commits():
     try:
         subprocess.run(["git", "init"], cwd=repo_dir, check=True, capture_output=True)
         subprocess.run(
-            ["git", "config", "user.email", "test@test.com"],
+            ["git", "config", "user.email", "test@example.com"],
             cwd=repo_dir,
             check=True,
             capture_output=True,
@@ -141,14 +145,16 @@ def _actual_head(repo_dir: Path) -> str:
 def _write_metadata(source_path: Path, filename: str = "metadata.json", **fields):
     """Write a metadata JSON file under .code-indexer/.
 
-    filename defaults to the legacy bare "metadata.json". Pass
-    filename="metadata-voyage-ai.json" to write the REAL production
-    filename SmartIndexer uses for the default embedding provider --
-    confirmed via a live census of the dev golden-repos directory: 15
-    metadata-voyage-ai.json, 13 metadata-cohere.json, only 2 bare legacy
-    metadata.json. Bug #1591's provider-aware fix must read THIS file,
-    not just the legacy one.
+       filename defaults to the legacy bare "metadata.json". Pass
+       filename="metadata-voyage-ai.json" to write the REAL production
+       filename SmartIndexer uses for the default embedding provider --
+       confirmed via a live census of the dev golden-repos directory: 15
+       metadata-voyage-ai.json, 13 metadata-cohere.json, only 2 bare legacy
+       metadata.json. Bug #1591's provider-aware fix must read THIS file,
+       not just the legacy one. The index is one checked for missing chunks
+    unless a test says not.
     """
+    fields.setdefault(CHUNK_COVERAGE_KEY, CHUNK_COVERAGE_VERSION)
     meta_dir = source_path / ".code-indexer"
     meta_dir.mkdir(parents=True, exist_ok=True)
     with open(meta_dir / filename, "w") as f:

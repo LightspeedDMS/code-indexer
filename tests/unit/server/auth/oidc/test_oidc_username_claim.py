@@ -190,6 +190,7 @@ class TestJITProvisioningWithUsernameClaim:
 
         user = await manager.match_or_create_user(user_info)
 
+        assert user is not None
         assert user.username == "jdoe"
         # Verify create_oidc_user was called with username from claim
         user_manager.create_oidc_user.assert_called_once()

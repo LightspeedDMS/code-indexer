@@ -23,11 +23,16 @@ from code_indexer.server.services.jittered_dispatcher import (
 )
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Any, Callable, Dict, List, Optional, Union
+from typing import Any, Callable, Dict, List, Optional, TypedDict, Union
 
 import yaml
 
+from code_indexer.global_repos.catalog_staged_write import (
+    SHARED_CATALOG_FILE_MODE,
+    write_catalog_file,
+)
 from code_indexer.global_repos.orphaned_repo_error import OrphanedRepoError
+from code_indexer.server.services import cidx_meta_content
 from code_indexer.utils.credential_redaction import mask_url_credentials
 from code_indexer.global_repos.unified_response_parser import (
     CURRENT_LIFECYCLE_SCHEMA_VERSION,
@@ -220,10 +225,12 @@ def _do_write(
 
     content = f"---\n{frontmatter_yaml}---\n\n{body}\n"
 
-    from code_indexer.global_repos.catalog_staged_write import (
-        SHARED_CATALOG_FILE_MODE,
-        write_catalog_file,
-    )
+    # Delegated content backend: cidx-meta's shared content, replaced
+    # atomically by the content writer; this pod's disk is not touched.
+    shared = cidx_meta_content.shared_cidx_meta(cidx_meta_path)
+    if shared is not None:
+        shared.put_text(meta_md_path, content)
+        return
 
     if not write_catalog_file(
         cidx_meta_path, meta_md_path, content, mode=SHARED_CATALOG_FILE_MODE
@@ -233,6 +240,26 @@ def _do_write(
 
     # ^ invariant the new content is in place (the writer raises otherwise), so it supersedes any parked change
     discard_pending(cidx_meta_path.parent, meta_md_path.stem)
+
+
+def _read_meta_md(meta_md_path: Path, *, required: bool = False) -> Optional[str]:
+    """The text of cidx-meta/<alias>.md, or None when it does not exist.
+
+    Read from cidx-meta's shared content under a delegated content backend,
+    else from this disk exactly as before. *required* raises
+    FileNotFoundError instead of returning None.
+    """
+    shared = cidx_meta_content.shared_cidx_meta_for(meta_md_path)
+    if shared is not None:
+        try:
+            return shared.read_text(meta_md_path)
+        except FileNotFoundError:
+            if required:
+                raise
+            return None
+    if not required and not meta_md_path.exists():
+        return None
+    return meta_md_path.read_text(encoding="utf-8")
 
 
 # ---------------------------------------------------------------------------
@@ -420,11 +447,11 @@ class LifecycleFleetScanner:
             # INVARIANT: cidx-meta filenames use SHORT alias ({alias}.md), NOT {alias}-global.md
             meta_path = self._cidx_meta_dir / f"{alias}.md"
 
-            if not meta_path.exists():
+            content = _read_meta_md(meta_path)
+            if content is None:
                 broken.append(alias)
                 continue
 
-            content = meta_path.read_text(encoding="utf-8")
             frontmatter, _ = split_frontmatter_and_body(content)
 
             if not frontmatter:
@@ -472,6 +499,11 @@ _DEFAULT_ESTIMATED_SECONDS_PER_REPO: int = 30
 
 # Lock owner name used by the batch runner when acquiring cidx-meta write lock.
 BATCH_RUNNER_LOCK_OWNER: str = "lifecycle_batch_runner"
+
+
+class LifecycleFailure(TypedDict):
+    error_class: str
+    message: str
 
 
 class LifecycleBatchRunner:
@@ -588,8 +620,21 @@ class LifecycleBatchRunner:
     def run(
         self,
         repo_aliases: List[str],
-        parent_job_id: str,
+        parent_job_id: Optional[str],
     ) -> Dict[str, str]:
+        """Run lifecycle detection and return human-readable errors by alias."""
+        return {
+            alias: failure["message"]
+            for alias, failure in self.run_with_failure_details(
+                repo_aliases, parent_job_id
+            ).items()
+        }
+
+    def run_with_failure_details(
+        self,
+        repo_aliases: List[str],
+        parent_job_id: Optional[str],
+    ) -> Dict[str, LifecycleFailure]:
         """
         Run lifecycle detection for all aliases, sub-batching to stay within
         the write-lock TTL.
@@ -599,20 +644,21 @@ class LifecycleBatchRunner:
 
         Args:
             repo_aliases: Aliases to process.
-            parent_job_id: Job identifier for progress/completion reporting.
+            parent_job_id: Job identifier for progress/completion reporting, if any.
 
         Returns:
-            Mapping of failed alias to human-readable error message. Successful
+            Mapping of failed alias to its exception class and error message. Successful
             aliases are absent from the mapping.
         """
         total = len(repo_aliases)
-        failed: Dict[str, str] = {}
+        failed: Dict[str, LifecycleFailure] = {}
 
-        self._job_tracker.update_status(
-            job_id=parent_job_id,
-            status="running",
-            progress=0,
-        )
+        if parent_job_id is not None:
+            self._job_tracker.update_status(
+                job_id=parent_job_id,
+                status="running",
+                progress=0,
+            )
 
         sub_batch_size = (
             self._sub_batch_size_override
@@ -637,9 +683,11 @@ class LifecycleBatchRunner:
         # Signal debouncer ONCE after all sub-batches have been released.
         self._debouncer.signal_dirty()
 
+        if parent_job_id is None:
+            return failed
         if total > 0 and failed and len(failed) == total:
             error_summary = "; ".join(
-                f"{alias}: {message}" for alias, message in failed.items()
+                f"{alias}: {failure['message']}" for alias, failure in failed.items()
             )
             self._job_tracker.fail_job(parent_job_id, error=error_summary)
         else:
@@ -657,8 +705,8 @@ class LifecycleBatchRunner:
         return failed
 
     def _run_sub_batch(
-        self, sub_batch: List[str], parent_job_id: str
-    ) -> Dict[str, str]:
+        self, sub_batch: List[str], parent_job_id: Optional[str]
+    ) -> Dict[str, LifecycleFailure]:
         """
         Process all aliases in sub_batch concurrently under an already-held lock.
 
@@ -666,7 +714,7 @@ class LifecycleBatchRunner:
         sub-batch — all repos in the batch are attempted. Only BaseException
         subclasses that are not Exception (e.g. KeyboardInterrupt) propagate.
         """
-        failed: Dict[str, str] = {}
+        failed: Dict[str, LifecycleFailure] = {}
         futures_list = dispatch_parallel_with_jitter(
             sub_batch,
             concurrency=self._concurrency,
@@ -679,8 +727,12 @@ class LifecycleBatchRunner:
             exc = future.exception()
             if exc is not None:
                 if isinstance(exc, Exception):
-                    error_message = f"{type(exc).__name__}: {exc}"
-                    failed[alias] = error_message
+                    error_class = type(exc).__name__
+                    error_message = f"{error_class}: {exc}"
+                    failed[alias] = {
+                        "error_class": error_class,
+                        "message": error_message,
+                    }
                     # Log the failure; the sub-batch continues for other repos.
                     _logger.error(
                         "lifecycle-runner: failed to process alias %r: %s: %s",
@@ -713,7 +765,7 @@ class LifecycleBatchRunner:
                         )
         return failed
 
-    def _process_one_repo(self, alias: str, parent_job_id: str) -> None:
+    def _process_one_repo(self, alias: str, parent_job_id: Optional[str]) -> None:
         """
         Run one unified Claude CLI call for alias and write cidx-meta/<alias>.md.
 
@@ -744,8 +796,8 @@ class LifecycleBatchRunner:
         # burning a Claude invocation (Messi Rule #13 — fail-closed, fail-fast).
         existing_description: Optional[str] = None
         existing_last_analyzed: Optional[str] = None
-        if meta_md_path.exists():
-            pre_raw = meta_md_path.read_text(encoding="utf-8")
+        pre_raw = _read_meta_md(meta_md_path)
+        if pre_raw is not None:
             pre_fm, pre_body = split_frontmatter_and_body(pre_raw)
             if not pre_fm and pre_raw.startswith("---"):
                 raise ValueError(
@@ -758,6 +810,10 @@ class LifecycleBatchRunner:
             la = pre_fm.get("last_analyzed") if pre_fm else None
             existing_last_analyzed = str(la) if la is not None else None
 
+        from code_indexer.server.startup.content_backend_wiring import (
+            GoldenRepoEmptyError,
+        )
+
         try:
             result = self._claude_cli_invoker(
                 alias,
@@ -765,6 +821,12 @@ class LifecycleBatchRunner:
                 existing_description=existing_description,
                 last_analyzed=existing_last_analyzed,
             )
+        except GoldenRepoEmptyError as empty_exc:
+            # an empty repository (no commit) has nothing to
+            # describe. A state, not a failure: skip it without counting a
+            # per-alias failure; the next run looks again once it has commits.
+            _logger.info("lifecycle-runner: skipping %r: %s", alias, empty_exc)
+            return
         except OrphanedRepoError as orphan_exc:
             # Bug #1336 (hardened by #1338): an orphaned golden alias
             # (registry row present, on-disk clone directory absent at
@@ -813,8 +875,8 @@ class LifecycleBatchRunner:
                 "lifecycle_schema_version": CURRENT_LIFECYCLE_SCHEMA_VERSION,
                 "last_analyzed": datetime.now(timezone.utc).isoformat(),
             }
-            if meta_md_path.exists():
-                raw_content = meta_md_path.read_text(encoding="utf-8")
+            raw_content = _read_meta_md(meta_md_path)
+            if raw_content is not None:
                 existing_fm, _ = split_frontmatter_and_body(raw_content)
                 # Detect corrupt frontmatter: file starts with '---' but parsing
                 # returned empty dict (split_frontmatter_and_body swallows YAMLError
@@ -855,7 +917,7 @@ class LifecycleBatchRunner:
             # skipped under python -O via the __debug__ guard.
             if __debug__:
                 post_fm, _ = split_frontmatter_and_body(
-                    meta_md_path.read_text(encoding="utf-8")
+                    _read_meta_md(meta_md_path, required=True) or ""
                 )
                 assert post_fm.keys() >= merged_fm.keys(), (
                     f"Frontmatter key loss after write_meta_md: "

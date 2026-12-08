@@ -12,6 +12,8 @@ from pathlib import Path
 
 from click.testing import CliRunner, Result
 
+from tests.unit.cli import separate_stderr_runner
+
 
 # ---------------------------------------------------------------------------
 # Helpers
@@ -703,7 +705,7 @@ def test_xray_search_quiet_suppresses_progress(tmp_path: Path):
         tmp_path,
         {"main.py": "x = 1\n"},
     )
-    runner = CliRunner(mix_stderr=False)
+    runner = separate_stderr_runner()
     result = invoke_xray_search(
         runner,
         [
@@ -719,9 +721,9 @@ def test_xray_search_quiet_suppresses_progress(tmp_path: Path):
     assert result.exit_code == 0
     # stdout should still have table output
     assert (
-        "files" in result.output.lower()
-        or "matches" in result.output.lower()
-        or "elapsed" in result.output.lower()
+        "files" in result.stdout.lower()
+        or "matches" in result.stdout.lower()
+        or "elapsed" in result.stdout.lower()
     )
 
 
@@ -798,7 +800,7 @@ def test_xray_group_help():
 
 def test_xray_search_errors_go_to_stderr_not_stdout():
     """In --json mode, stdout MUST remain JSON-clean; errors go to stderr."""
-    runner = CliRunner(mix_stderr=False)
+    runner = separate_stderr_runner()
     from code_indexer.cli import cli
 
     result = runner.invoke(
@@ -818,8 +820,8 @@ def test_xray_search_errors_go_to_stderr_not_stdout():
     )
     assert result.exit_code == 2
     # stdout must be empty (JSON-clean) — no error text on stdout
-    assert result.output.strip() == "", (
-        f"Expected empty stdout in --json mode, got: {repr(result.output)}"
+    assert result.stdout.strip() == "", (
+        f"Expected empty stdout in --json mode, got: {repr(result.stdout)}"
     )
     # error must appear on stderr
     assert "evaluator validation failed" in result.stderr.lower(), (

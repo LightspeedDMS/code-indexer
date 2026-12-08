@@ -28,12 +28,11 @@ from code_indexer.server.services.cidx_meta_access.depmap_projection import (
 from code_indexer.server.services.cidx_meta_access.universe_provider import (
     process_alias_universe,
 )
-from code_indexer.server.wiki.catalog_wiki import (
-    CatalogWikiView,
-    filter_sidebar,
-    render_projected_page,
-)
-from code_indexer.server.wiki.wiki_service import WikiService
+from code_indexer.server.features.access_projection import CoreCatalogArticleView
+from code_indexer.server.services.cidx_meta_access.catalog_wiki import CatalogWikiView
+from cidx_wiki.server.catalog_view import filter_sidebar
+from cidx_wiki.server.routes import _render_projected
+from cidx_wiki.server.wiki_service import WikiService
 from tests.shared.cidx_meta_visibility_fixture import (
     ALPHA,
     CANARY,
@@ -68,8 +67,8 @@ def test_tagged_frontmatter_title_and_category_never_render_a_hidden_name(
         encoding="utf-8",
     )
     view = _view(fx)
-    page = render_projected_page(
-        view, WikiService(), article, f"{ALPHA}.md", "cidx-meta", "", None
+    page = _render_projected(
+        view, article.read_text(), f"{ALPHA}.md", "/wiki/cidx-meta", "", None
     )
     rendered = json.dumps([page["title"], page["metadata"], page["html"]], default=str)
     assert CANARY not in rendered
@@ -78,13 +77,15 @@ def test_tagged_frontmatter_title_and_category_never_render_a_hidden_name(
     assert CANARY not in json.dumps(filter_sidebar(shared, view))
 
 
-def _view(fx: CidxMetaFixture) -> CatalogWikiView:
+def _view(fx: CidxMetaFixture) -> CoreCatalogArticleView:
     vis = resolve_meta_visibility(RESTRICTED_USER, fx.access_service)
     projector = MetaProjector(
         vis, dep_map_dir=fx.dep_map_dir, universe=process_alias_universe(fx.registry)
     )
-    return CatalogWikiView(
-        vis, catalog_decider(fx.root, vis, fx.access_service), projector, fx.root
+    return CoreCatalogArticleView(
+        CatalogWikiView(
+            vis, catalog_decider(fx.root, vis, fx.access_service), projector, fx.root
+        )
     )
 
 
@@ -131,12 +132,11 @@ def test_sidebar_projection_never_touches_the_shared_projection_cache(
 
 
 def test_page_title_of_an_allowed_article_is_redacted(fx: CidxMetaFixture) -> None:
-    page = render_projected_page(
+    page = _render_projected(
         _view(fx),
-        WikiService(),
-        fx.root / f"{ALPHA}.md",
+        (fx.root / f"{ALPHA}.md").read_text(),
         f"{ALPHA}.md",
-        "cidx-meta",
+        "/wiki/cidx-meta",
         "",
         None,
     )

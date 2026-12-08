@@ -36,6 +36,8 @@ from tests.shared.cidx_meta_visibility_fixture import (
     build_cidx_meta_fixture,
 )
 
+from tests.unit.server._xray_feature import loaded_xray, xray_tools_installed
+
 from .conftest import extract_mcp_data
 
 CATALOG_CLONE = "team-notes"
@@ -110,6 +112,13 @@ def fx(module_tmp: Path) -> CidxMetaFixture:
 def server(module_tmp: Path, fx: CidxMetaFixture) -> Iterator[SimpleNamespace]:
     with pytest.MonkeyPatch.context() as monkeypatch:
         yield _build_server(module_tmp, fx, monkeypatch)
+
+
+@pytest.fixture
+def xray_server(server: SimpleNamespace) -> Iterator[SimpleNamespace]:
+    # ^ why per test, not module: a lazily built app on this worker re-installs the registries without "xray"
+    with xray_tools_installed():
+        yield server
 
 
 def _build_server(
@@ -326,8 +335,9 @@ XRAY_REFUSAL = CatalogSurface.XRAY.refusal
 # Every X-Ray tool that runs over a repository. store_xray_pattern only
 # stores a pattern in the catalog and is not search.
 XRAY_TOOLS = sorted(
-    {n for n in TOOL_REGISTRY if "xray" in n and n != "store_xray_pattern"}
-    | {"analyze_graph"}
+    tool.name
+    for tool in loaded_xray().contributions.tools
+    if tool.name != "store_xray_pattern"
 )
 # Tools that refuse a whole list naming the catalog. xray_dump_ast takes one
 # repository; xray_search_batch refuses per alias and continues with the
@@ -358,7 +368,7 @@ def _assert_xray_refused(data: Dict[str, Any]) -> None:
     assert "job_id" not in data and "job_ids" not in data
 
 
-def test_xray_lock_in_covers_the_xray_tools() -> None:
+def test_xray_lock_in_covers_the_xray_tools(xray_server: SimpleNamespace) -> None:
     expected = {"xray_search", "xray_explore", "xray_dump_ast", "xray_search_batch"}
     assert expected <= set(XRAY_TOOLS)
     assert "store_xray_pattern" not in XRAY_TOOLS
@@ -368,7 +378,7 @@ def test_xray_lock_in_covers_the_xray_tools() -> None:
 @pytest.mark.parametrize("alias", ["cidx-meta-global", "cidx-meta"])
 @pytest.mark.parametrize("tool", XRAY_TOOLS)
 def test_every_xray_tool_refuses_the_catalog_for_restricted_caller(
-    server: SimpleNamespace, tool: str, alias: str
+    xray_server: SimpleNamespace, tool: str, alias: str
 ) -> None:
     user = _user(RESTRICTED_USER, UserRole.NORMAL_USER)
     _assert_xray_refused(_call(tool, _xray_args(tool, alias), user))
@@ -376,7 +386,7 @@ def test_every_xray_tool_refuses_the_catalog_for_restricted_caller(
 
 @pytest.mark.parametrize("tool", XRAY_TOOLS)
 def test_role_admin_outside_admins_group_is_refused_xray(
-    server: SimpleNamespace, tool: str
+    xray_server: SimpleNamespace, tool: str
 ) -> None:
     user = _user(RESTRICTED_USER, UserRole.ADMIN)
     _assert_xray_refused(_call(tool, _xray_args(tool, "cidx-meta-global"), user))
@@ -384,7 +394,7 @@ def test_role_admin_outside_admins_group_is_refused_xray(
 
 @pytest.mark.parametrize("tool", XRAY_LIST_TOOLS)
 def test_xray_list_naming_the_catalog_refuses_it(
-    server: SimpleNamespace, tool: str
+    xray_server: SimpleNamespace, tool: str
 ) -> None:
     aliases = ["cidx-meta-global", f"{ALPHA}-global"]
     user = _user(RESTRICTED_USER, UserRole.NORMAL_USER)
@@ -392,7 +402,7 @@ def test_xray_list_naming_the_catalog_refuses_it(
 
 
 def test_xray_batch_reports_the_catalog_as_a_per_alias_error(
-    server: SimpleNamespace,
+    xray_server: SimpleNamespace,
 ) -> None:
     tool = "xray_search_batch"
     user = _user(RESTRICTED_USER, UserRole.NORMAL_USER)
@@ -406,7 +416,7 @@ def test_xray_batch_reports_the_catalog_as_a_per_alias_error(
 
 @pytest.mark.parametrize("tool", XRAY_TOOLS)
 def test_admin_xray_on_the_catalog_is_not_refused(
-    server: SimpleNamespace, tool: str
+    xray_server: SimpleNamespace, tool: str
 ) -> None:
     try:
         data = _call(

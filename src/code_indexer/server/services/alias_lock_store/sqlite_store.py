@@ -19,7 +19,7 @@ import logging
 import os
 import sqlite3
 import uuid
-from contextlib import contextmanager
+from contextlib import closing, contextmanager
 from pathlib import Path
 from typing import Any, Dict, Iterator, Optional, Tuple
 from urllib.parse import quote
@@ -66,9 +66,16 @@ CREATE TABLE IF NOT EXISTS golden_repo_alias_locks (
 """
 _LEASE_COLUMNS = (("hostname", "TEXT"), ("pid", "INTEGER"), ("ttl_seconds", "INTEGER"))
 
-_SELECT_HOLDER_SQL = """
+_HOLDER_ELAPSED_SQL = "(julianday('now') - julianday(last_renewed_at)) * 86400.0"
+
+_SELECT_HOLDER_SQL = f"""
 SELECT owner_token, operation, hostname, pid, ttl_seconds, acquired_at,
-       (julianday('now') - julianday(last_renewed_at)) * 86400.0
+       {_HOLDER_ELAPSED_SQL}
+FROM golden_repo_alias_locks WHERE lock_key = ?
+"""
+
+_SELECT_PROBE_SQL = f"""
+SELECT *, {_HOLDER_ELAPSED_SQL} AS elapsed_seconds
 FROM golden_repo_alias_locks WHERE lock_key = ?
 """
 
@@ -306,6 +313,44 @@ class SqliteAliasLockStore:
 
     def is_held(self, lock_key: str) -> bool:
         return self._live_holder(lock_key) is not None
+
+    def is_held_by(self, lock_key: str, operation: str, owner_token: str) -> bool:
+        lock_key = _validate_non_empty_str(lock_key, "lock_key")
+        path = _db_path_for_lock_key(self._lock_dir, lock_key)
+        try:
+            path.stat()
+        except FileNotFoundError:
+            return False
+        with closing(
+            sqlite3.connect(
+                f"{path.absolute().as_uri()}?mode=rw",
+                uri=True,
+                timeout=0,
+                isolation_level=None,
+            )
+        ) as conn:
+            conn.row_factory = sqlite3.Row
+            # ^ hazard a WAL read without the writer slot => stale expired snapshot under a pending renewal; test:test_raises_while_a_renewal_holds_the_writer_slot
+            conn.execute("BEGIN IMMEDIATE")
+            try:
+                row = conn.execute(_SELECT_PROBE_SQL, (lock_key,)).fetchone()
+            finally:
+                conn.execute("ROLLBACK")
+        if row is None:
+            return False
+        columns = dict(row)
+        current: _HolderRow = (
+            columns["owner_token"],
+            columns["operation"],
+            columns.get("hostname"),
+            columns.get("pid"),
+            columns.get("ttl_seconds"),
+            columns["acquired_at"],
+            columns["elapsed_seconds"],
+        )
+        return _owner_matches(current, operation, owner_token) and not _holder_is_stale(
+            current
+        )
 
     def get_holder(self, lock_key: str) -> Optional[Dict[str, object]]:
         current = self._live_holder(lock_key)

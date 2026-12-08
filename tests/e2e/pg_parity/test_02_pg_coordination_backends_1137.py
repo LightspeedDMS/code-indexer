@@ -82,8 +82,10 @@ import httpx
 import pyotp
 import pytest
 
+from code_indexer.server.features.web import FORM_FIELD_PREFIX
 from tests.e2e._stub_systemd_unit import write_stub_systemd_unit
 from tests.e2e.helpers import (
+    E2E_ENABLED_FEATURES,
     login,
     require_postgres,
     require_voyage_key,
@@ -141,7 +143,7 @@ _TERMINAL_JOB_STATES = frozenset({"completed", "failed", "cancelled"})
 # Web-config front door for enabling dep-map (out-of-process flow).
 WEB_LOGIN = "/login"
 WEB_CONFIG = "/admin/config"
-WEB_CONFIG_CLAUDE_CLI = "/admin/config/claude_cli"
+WEB_CONFIG_DEPMAP = "/admin/features/config/depmap"
 
 # api-metrics bucket dimensions.
 API_METRIC_OTHER = "other_api"
@@ -366,7 +368,7 @@ def _enable_dependency_map(server_url: str) -> None:
 
     Bug #1324: the config write is gated by TOTP step-up elevation
     (``Depends(dependencies.require_elevation())`` on
-    ``POST /admin/config/{section}``).  When
+    ``POST /admin/features/config/{feature}``).  When
     ``elevation_enforcement_enabled`` is False (the default -- see
     tests/e2e/cli_remote/test_03_admin_users.py / test_04_admin_groups.py),
     the gate is a passthrough and the first POST succeeds with zero side
@@ -399,8 +401,11 @@ def _enable_dependency_map(server_url: str) -> None:
 
         form_csrf = _fetch_csrf(web, WEB_CONFIG) or login_csrf
         save = web.post(
-            WEB_CONFIG_CLAUDE_CLI,
-            data={"dependency_map_enabled": "true", "csrf_token": form_csrf},
+            WEB_CONFIG_DEPMAP,
+            data={
+                f"{FORM_FIELD_PREFIX}dependency_map_enabled": "on",
+                "csrf_token": form_csrf,
+            },
         )
 
         error_code = _elevation_error_code(save)
@@ -408,8 +413,11 @@ def _enable_dependency_map(server_url: str) -> None:
             _obtain_elevation(web, admin_user)
             retry_csrf = _fetch_csrf(web, WEB_CONFIG) or form_csrf
             save = web.post(
-                WEB_CONFIG_CLAUDE_CLI,
-                data={"dependency_map_enabled": "true", "csrf_token": retry_csrf},
+                WEB_CONFIG_DEPMAP,
+                data={
+                    f"{FORM_FIELD_PREFIX}dependency_map_enabled": "on",
+                    "csrf_token": retry_csrf,
+                },
             )
 
         assert save.status_code in (200, 302, 303), (
@@ -426,7 +434,7 @@ def _sentinel():
     out-of-process server share this on-disk directory.
     """
     from code_indexer.server.services.shared_job_sentinel import SharedJobSentinel
-    from code_indexer.server.services.dependency_map_service import (
+    from cidx_depmap.server.dependency_map_service import (
         ANALYSIS_STALE_TIMEOUT_SECONDS,
     )
 
@@ -962,6 +970,7 @@ def _write_throwaway_config(data_dir: Path, port: int) -> None:
         "port": port,
         "storage_mode": "postgres",
         "postgres_dsn": _pg_dsn(),
+        "enabled_features": E2E_ENABLED_FEATURES,
     }
     (data_dir / "config.json").write_text(json.dumps(config), encoding="utf-8")
 

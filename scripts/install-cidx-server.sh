@@ -503,7 +503,7 @@ select_python_runtime() {
 install_python_deps() {
     info "--- Python dependencies ---"
     if [[ "${DRY_RUN}" == "true" ]]; then
-        echo "  [dry-run] cd ${INSTALL_DIR} && ${PYTHON} -m pip install --break-system-packages -e ."
+        echo "  [dry-run] cd ${INSTALL_DIR} && ${PYTHON} -m pip install --break-system-packages -e \".[cluster]\""
         echo "  [dry-run] ${PYTHON} -m pip install --break-system-packages \"psycopg[binary]\" psycopg-pool requests numpy"
         return 0
     fi
@@ -514,7 +514,7 @@ install_python_deps() {
         pip_flags=()
     fi
     cd "${INSTALL_DIR}"
-    "${PYTHON}" -m pip install "${pip_flags[@]}" -e . 2>&1 | tail -5
+    "${PYTHON}" -m pip install "${pip_flags[@]}" -e ".[cluster]" 2>&1 | tail -5
     "${PYTHON}" -m pip install "${pip_flags[@]}" "psycopg[binary]" psycopg-pool requests numpy 2>&1 | tail -3
 
     "${PYTHON}" -c "import code_indexer; print(f'code-indexer v{code_indexer.__version__} installed')"

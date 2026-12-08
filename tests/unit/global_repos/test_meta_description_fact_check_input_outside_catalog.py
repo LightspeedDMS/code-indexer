@@ -16,8 +16,11 @@ from unittest.mock import MagicMock, patch
 
 import pytest
 
+from cidx_depmap.server.lifecycle import DescriptionFactCheck
 from code_indexer.global_repos import meta_description_hook
-from code_indexer.global_repos.dependency_map_analyzer import DependencyMapAnalyzer
+from cidx_depmap.server.dependency_map_analyzer import DependencyMapAnalyzer
+from code_indexer.kernel.capabilities import DESCRIPTION_FACT_CHECK_HOST
+from tests.unit.server._depmap_feature import depmap_context_installed
 
 REPO = "example-repo"
 GENERATED = "# example-repo\n\nGenerated description.\n"
@@ -67,13 +70,23 @@ def test_fact_check_input_is_staged_outside_the_catalog(golden: Path) -> None:
             "code_indexer.server.services.config_service.get_config_service",
             return_value=config_service,
         ),
+        depmap_context_installed(
+            settings={
+                "dep_map_fact_check_enabled": True,
+                "dependency_map_pass_timeout_seconds": 60,
+            }
+        ),
     ):
-        meta_description_hook.on_repo_added(
-            REPO,
-            "https://example.com/example-repo.git",
-            str(golden / REPO),
-            str(golden),
-        )
+        DESCRIPTION_FACT_CHECK_HOST.install(DescriptionFactCheck())
+        try:
+            meta_description_hook.on_repo_added(
+                REPO,
+                "https://example.com/example-repo.git",
+                str(golden / REPO),
+                str(golden),
+            )
+        finally:
+            DESCRIPTION_FACT_CHECK_HOST.uninstall()
 
     document: Path = seen["path"]
     assert catalog.resolve() not in document.resolve().parents, (

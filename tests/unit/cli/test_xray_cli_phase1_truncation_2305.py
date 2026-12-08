@@ -17,7 +17,7 @@ _CUT_RESULT = {
 
 @pytest.mark.parametrize("renderer", ["_print_table", "_render_explore"])
 def test_renderer_reports_phase1_cut(renderer, capsys):
-    from code_indexer import cli_xray
+    from cidx_xray import cli as cli_xray
 
     getattr(cli_xray, renderer)(dict(_CUT_RESULT))
     out = capsys.readouterr().out

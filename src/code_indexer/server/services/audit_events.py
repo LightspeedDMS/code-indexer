@@ -271,7 +271,7 @@ _API_KEY_PROVIDER = _enum("anthropic", "voyageai", "cohere")
 _INDEX_TYPE = _enum("semantic", "fts", "temporal", "scip")
 _BULK_LIST_MAX = 100
 _CONFIG_KEYS_MAX = 200
-# ^ coupled with server/mcp/handlers/xray_batch.py:_MAX_SCANS; a batch row lists <= one hash per scan
+# ^ coupled with packages/features/cidx-xray/src/cidx_xray/server/mcp/xray_batch.py:_MAX_SCANS; a batch row lists <= one hash per scan
 _XRAY_SCANS_MAX = 50
 
 _ELEVATION = {"scope": _enum("full", "totp_repair"), "used_recovery_code": BOOL}
@@ -369,6 +369,18 @@ AUDIT_ACTION_CATALOG: Dict[str, ActionSpec] = {
     ),
     "golden_repo_branch_changed": _spec(
         "repo", {"new_branch": GIT_REF, "job_id": OPAQUE_ID}, job_based=True
+    ),
+    "golden_repo_renamed": _spec(
+        "repo", {"new_alias": REPO_ALIAS, "job_id": OPAQUE_ID}, job_based=True
+    ),
+    "golden_catalog_sync_requested": _spec(
+        "repo",
+        {
+            "scope": _enum("catalog", "workspaces", "all"),
+            "dry_run": BOOL,
+            "job_id": OPAQUE_ID,
+        },
+        job_based=True,
     ),
     "provider_index_added": _spec("provider_index", _PROVIDER_INDEX, job_based=True),
     "provider_index_recreated": _spec(

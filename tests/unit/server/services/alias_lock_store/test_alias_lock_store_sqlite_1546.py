@@ -12,7 +12,11 @@ from __future__ import annotations
 import multiprocessing
 import sqlite3
 import threading
+import time
+from contextlib import closing
 from pathlib import Path
+
+import pytest
 
 from code_indexer.server.services.alias_lock_store.base import LockOutcome
 from code_indexer.server.services.alias_lock_store.sqlite_store import (
@@ -73,6 +77,53 @@ class TestPerAliasFiles:
         assert handle is not None
         assert (tmp_path / "alias_locks" / "example-repo_1.db").is_file()
         store.release(handle)
+
+
+class TestExactTokenProbe:
+    def test_missing_database_stays_missing(self, tmp_path: Path) -> None:
+        lock_dir = tmp_path / "alias_locks"
+        store = SqliteAliasLockStore(lock_dir)
+
+        assert not store.is_held_by("example-repo", "op", "session")
+        assert list(lock_dir.iterdir()) == []
+
+    def test_previous_release_database_stays_unchanged(self, tmp_path: Path) -> None:
+        lock_dir = tmp_path / "locks ?#%"
+        db_path = lock_dir / "example-repo.db"
+        with closing(_previous_release_file(lock_dir)) as conn:
+            conn.execute(
+                "INSERT INTO golden_repo_alias_locks (lock_key, owner_token, operation) "
+                "VALUES ('example-repo', 'session', 'op')"
+            )
+        original = db_path.read_bytes()
+        store = SqliteAliasLockStore(lock_dir)
+
+        assert store.is_held_by("example-repo", "op", "session")
+        assert db_path.read_bytes() == original
+        assert list(lock_dir.iterdir()) == [db_path]
+
+    def test_raises_while_a_renewal_holds_the_writer_slot(self, tmp_path: Path) -> None:
+        store = _make_store(tmp_path)
+        assert store.try_acquire(
+            "example-repo", "op", owner_token="session", ttl_seconds=60
+        )
+        db_path = tmp_path / "alias_locks" / "example-repo.db"
+        with closing(sqlite3.connect(str(db_path), isolation_level=None)) as renewal:
+            renewal.execute(
+                "UPDATE golden_repo_alias_locks "
+                "SET last_renewed_at = datetime('now', '-1 hour')"
+            )
+            renewal.execute("BEGIN IMMEDIATE")
+            renewal.execute(
+                "UPDATE golden_repo_alias_locks SET last_renewed_at = datetime('now')"
+            )
+            started = time.monotonic()
+            with pytest.raises(sqlite3.OperationalError, match="locked"):
+                store.is_held_by("example-repo", "op", "session")
+            assert time.monotonic() - started < _SHORT_BUSY_TIMEOUT_SECONDS
+            renewal.rollback()
+
+        assert not store.is_held_by("example-repo", "op", "session")
 
 
 class TestPreviousRelease:

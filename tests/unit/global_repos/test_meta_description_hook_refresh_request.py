@@ -92,6 +92,10 @@ def _add(golden: Path) -> None:
     config_service = MagicMock()
     config_service.get_config.return_value = server_config
     with (
+        patch(
+            "code_indexer.server.services.cli_invoker_plugin.get_invoker_factory",
+            return_value=None,
+        ),
         patch.object(
             meta_description_hook,
             "get_claude_cli_manager",

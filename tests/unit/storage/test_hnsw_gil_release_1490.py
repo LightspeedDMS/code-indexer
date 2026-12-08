@@ -84,6 +84,17 @@ BINDINGS_CPP_PATH = (
     / "bindings.cpp"
 )
 
+# The source guards read the vendored fork's C++ source, which exists only
+# where the third_party/hnswlib submodule is checked out: CI clones with
+# CI checkout without initialized submodules and a `git worktree add`
+# does not initialise submodules. The runtime GIL tests in this file cover
+# the installed binding either way.
+_NEEDS_BINDINGS_SOURCE = pytest.mark.skipif(
+    not BINDINGS_CPP_PATH.exists(),
+    reason="third_party/hnswlib submodule not checked out "
+    "(git submodule update --init third_party/hnswlib)",
+)
+
 
 def _max_recorder_gap(
     blocking_fn: Callable[[], None], *, min_call_seconds: float
@@ -371,24 +382,6 @@ class TestCalibrateAndMeasureHelperErrorBehavior:
 
 @pytest.mark.slow
 class TestInitIndexReleasesGIL:
-    """init_index() allocates the internal graph-storage arrays sized by
-    max_elements -- a large max_elements makes this a meaningfully long
-    native call even with zero data added. dim=32/M=8 (rather than this
-    project's production dim=128/M=16) keeps peak RSS bounded to roughly
-    350MB instead of several GB, while still exceeding MIN_CALL_SECONDS.
-
-    Bug #1748: a fixed max_elements (originally 8,000,000, no retry) was
-    the OTHER still-flaky test after #1741 -- #1741 self-calibrated only
-    resize_index()'s test, leaving this one exposed to the identical
-    fast-host problem (observed live on this host: consistently
-    0.045-0.065s, under the 0.08s floor, on every one of 5 consecutive
-    runs). Fixed with the same self-calibrating workload sizing via the
-    shared _calibrate_and_measure() helper -- if a single init_index()
-    call at the current target doesn't clear MIN_CALL_SECONDS, the target
-    is grown by INITIAL_MAX_ELEMENTS_GROWTH_FACTOR and re-measured as a
-    fresh, independent single-call attempt, bounded by
-    MAX_CALIBRATION_ATTEMPTS."""
-
     DIM = 32
     INITIAL_MAX_ELEMENTS = 8_000_000
     INITIAL_MAX_ELEMENTS_GROWTH_FACTOR = 1.5
@@ -416,46 +409,6 @@ class TestInitIndexReleasesGIL:
 
 @pytest.mark.slow
 class TestResizeIndexReleasesGIL:
-    """resize_index() reallocates the internal storage arrays sized by the
-    NEW max_elements -- starting from a tiny index keeps the fixture build
-    cheap while the resize target alone makes the single call meaningfully
-    long. dim=32 bounds peak RSS to roughly 300MB at the initial target.
-
-    Bug #1741: a fixed resize target (originally 9,000,000) reliably cleared
-    MIN_CALL_SECONDS on the hardware this test was authored against, but a
-    sufficiently fast host completes that same call in under the floor
-    (observed live: ~0.0698s vs the 0.08s floor) -- the test then fails on
-    its own workload-too-small calibration guard inside _max_recorder_gap
-    before it ever reaches the GIL-release assertion it exists to verify.
-    Lowering the floor would only narrow the window this bug describes, not
-    fix it, so instead the workload self-calibrates: if a single
-    resize_index() call at the current target doesn't clear
-    MIN_CALL_SECONDS, the target is grown by RESIZE_TARGET_GROWTH_FACTOR and
-    re-measured as a fresh, independent single-call attempt, bounded by
-    MAX_CALIBRATION_ATTEMPTS so a pathologically fast host fails loudly with
-    a clear diagnostic instead of retrying forever (anti-unbounded-loop).
-    resize_index() supports being called again with a larger target on the
-    same index (hnswalg.h's resizeIndex() only requires
-    new_max_elements >= cur_element_count), so growing the target across
-    calibration attempts on the shared `tiny_index` fixture is valid.
-
-    This does NOT reintroduce the module docstring's forbidden
-    same-call-looping pattern: each calibration attempt is still exactly
-    ONE native call, timed in its own dedicated _max_recorder_gap()
-    invocation (its own recorder thread, its own warmup/cooldown) -- the
-    loop is across separate, independent measurements, never inside the
-    timed blocking_fn() region itself.
-
-    Bug #1748: the calibration loop above used to be hand-rolled directly
-    in this test method, with max_gap/call_duration seeded to None. mypy
-    (under --check-untyped-defs, the project's real lint.sh flags) could
-    not prove the loop always exits via break or raise, so it kept both
-    locals typed Optional[Any] at the final _assert_gil_released() call --
-    2 arg-type errors, even though None could never actually reach there
-    at runtime. Now uses the shared _calibrate_and_measure() helper, which
-    always returns a real (float, float) tuple or raises, eliminating the
-    Optional at its source instead of asserting it away."""
-
     DIM = 32
     TINY_ELEMENTS = 1_000
     INITIAL_RESIZE_TARGET = 9_000_000
@@ -510,6 +463,7 @@ class TestGetItemsGuardApplied:
     Verified instead via a structural check that the fix is genuinely
     present in the vendored source, plus the correctness test below."""
 
+    @_NEEDS_BINDINGS_SOURCE
     def test_get_items_body_has_gil_release_scope_in_source(self):
         source = BINDINGS_CPP_PATH.read_text()
         def_marker = "py::object getData("
@@ -750,6 +704,7 @@ class TestBFIndexLoadIndexReleasesGIL:
 
 
 class TestMarkDeletedGuardApplied:
+    @_NEEDS_BINDINGS_SOURCE
     def test_mark_deleted_binding_has_gil_release_guard_in_source(self):
         source = BINDINGS_CPP_PATH.read_text()
         def_marker = '.def("mark_deleted"'

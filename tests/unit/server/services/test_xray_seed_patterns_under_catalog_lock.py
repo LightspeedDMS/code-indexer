@@ -24,7 +24,7 @@ from code_indexer.global_repos import meta_description_hook
 from code_indexer.global_repos.cleanup_manager import CleanupManager
 from code_indexer.global_repos.query_tracker import QueryTracker
 from code_indexer.global_repos.refresh_scheduler import RefreshScheduler
-from code_indexer.server.services.xray_pattern_service import (
+from cidx_xray.server.pattern_service import (
     XRAY_PATTERN_LOCK_OWNER_PREFIX,
     XrayPatternService,
 )
@@ -174,7 +174,7 @@ def batch_scheduler(
     triggers: List[str],
     monkeypatch: pytest.MonkeyPatch,
 ) -> RefreshScheduler:
-    from code_indexer.server.mcp.handlers.xray import _infra
+    from cidx_xray.server.mcp.xray import _infra
 
     real = catalog_lock_scheduler(str(request.param), tmp_path)
     meta = Path(real.golden_repos_dir) / CATALOG
@@ -203,14 +203,14 @@ def test_the_batch_door_hands_the_app_scheduler_to_its_job(
     from datetime import datetime, timezone
 
     from code_indexer.server.auth.user_manager import User, UserRole
-    from code_indexer.server.mcp.handlers import _utils, xray_batch
+    from cidx_xray.server.mcp import xray_batch
 
     scheduler = object()
     jobs = _RecordingJobManager()
     handed: List[Any] = []
     access = MagicMock()
     access.is_admin_user.return_value = True
-    monkeypatch.setattr(_utils, "_get_app_refresh_scheduler", lambda: scheduler)
+    monkeypatch.setattr(xray_batch, "_get_app_refresh_scheduler", lambda: scheduler)
     monkeypatch.setattr(xray_batch, "_get_access_filtering_service", lambda: access)
     monkeypatch.setattr(xray_batch, "_resolve_repo_path", lambda alias: "/repos/x")
     monkeypatch.setattr(xray_batch, "_get_arm_and_grm", lambda: (None, None))
@@ -240,8 +240,8 @@ def test_the_batch_door_hands_the_app_scheduler_to_its_job(
 def test_the_batch_job_refuses_seeds_under_write_mode(
     batch_scheduler: RefreshScheduler,
 ) -> None:
-    from code_indexer.server.mcp.handlers import xray_batch
-    from code_indexer.server.mcp.handlers.xray import _infra
+    from cidx_xray.server.mcp import xray_batch
+    from cidx_xray.server.mcp.xray import _infra
 
     meta = Path(batch_scheduler.golden_repos_dir) / CATALOG
     head = _git(meta, "rev-parse", "HEAD")
@@ -265,8 +265,8 @@ def test_the_batch_job_refuses_seeds_under_write_mode(
 def test_the_batch_job_piggybacks_seeds_on_a_refresh(
     batch_scheduler: RefreshScheduler,
 ) -> None:
-    from code_indexer.server.mcp.handlers import xray_batch
-    from code_indexer.server.mcp.handlers.xray import _infra
+    from cidx_xray.server.mcp import xray_batch
+    from cidx_xray.server.mcp.xray import _infra
 
     meta = Path(batch_scheduler.golden_repos_dir) / CATALOG
     head = _git(meta, "rev-parse", "HEAD")

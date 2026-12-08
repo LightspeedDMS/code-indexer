@@ -390,6 +390,15 @@ class AliasLockCoordinator:
             owner_token=owner_token,
         )
 
+    def is_held_by(self, alias: str, operation: str, owner_token: str) -> bool:
+        """True only when this exact token holds a live lock under either
+        mechanism. Read-only; a store that cannot be read raises."""
+        if self._store_resolver is not None and self._store_resolver().is_held_by(
+            alias, operation, owner_token
+        ):
+            return True
+        return self._file_manager.is_held_by(alias, operation, owner_token)
+
     def is_locked(self, alias: str) -> bool:
         """True if a live holder exists under EITHER mechanism."""
         if self._file_manager.is_locked(alias):

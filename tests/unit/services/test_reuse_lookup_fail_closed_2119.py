@@ -20,6 +20,7 @@ import pytest
 from code_indexer.services.clean_slot_tracker import CleanSlotTracker
 from code_indexer.services.file_chunking_manager import FileChunkingManager
 from code_indexer.services.high_throughput_processor import (
+    _content_key,
     _first_copies_then_duplicates,
 )
 from code_indexer.services.index_failure_exit_codes import (
@@ -171,6 +172,26 @@ def test_first_copies_come_before_their_duplicates() -> None:
     )
 
     assert ordered == [a1, b1, c1, gone, a2, b2, a3]
+
+
+def test_a_deferred_file_hash_groups_copies_by_blob_hash() -> None:
+    a1, a2, b1, u1, b2 = (Path(n) for n in "a1 a2 b1 u1 b2".split())
+    blobs = {a1: "A", a2: "A", b1: "B", u1: None, b2: "B"}
+    hash_results = {
+        p: ({"file_hash": None, "git_hash": h}, 10) for p, h in blobs.items()
+    }
+
+    ordered = _first_copies_then_duplicates([a1, a2, b1, u1, b2], hash_results)
+
+    assert ordered == [a1, b1, u1, a2, b2]
+
+
+def test_content_key_identifies_bytes_or_nothing() -> None:
+    deferred = {"file_hash": None, "git_hash": "A"}
+    assert _content_key(deferred) == _content_key(dict(deferred))
+    assert _content_key(deferred) != _content_key({"file_hash": None, "git_hash": "B"})
+    assert _content_key({"file_hash": "sha256:A"}) == "sha256:A"
+    assert _content_key({"file_hash": None, "git_hash": None}) is None
 
 
 def test_a_copy_of_a_cancelled_first_copy_is_cancelled(tmp_path: Path) -> None:

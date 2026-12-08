@@ -103,15 +103,27 @@ FIXTURE_ALLOWLIST: Mapping[str, str] = {
     "tests/unit/server/query/extension_filter_env_2047.py": _SYNTHETIC_REPO,
     "tests/unit/server/query/test_extension_filter_2047.py": _PATH_AS_DATA,
     "tests/unit/services/test_multi_index_query_errors_2109.py": _PATH_AS_DATA,
+    "tests/unit/server/services/test_activated_file_tools_content_seam.py": (
+        _SYNTHETIC_REPO
+    ),
     "tests/unit/server/services/test_file_crud_service_symlink_escape_1891.py": (
         _SYNTHETIC_REPO
     ),
+    "tests/unit/server/services/test_file_tools_content_seam.py": _SYNTHETIC_REPO,
+    "tests/unit/server/services/test_golden_repo_writes_through_content_writer.py": (
+        _SYNTHETIC_REPO
+    ),
+    "tests/unit/server/services/test_scip_repo_reads_mountless.py": _SYNTHETIC_REPO,
+    "tests/unit/server/test_activated_rest_surfaces_content_seam.py": _SYNTHETIC_REPO,
     "tests/unit/server/wiki/test_wiki_cache_invalidator.py": _PATH_AS_DATA,
     "tests/unit/server/wiki/test_wiki_invalidation_hooks.py": _PATH_AS_DATA,
     "tests/unit/services/test_chunk_migration_cli_multimodal_1488.py": _PATH_AS_DATA,
     "tests/unit/services/test_claude_integration_gitignore_patterns.py": (
         _SYNTHETIC_REPO
     ),
+    "tests/unit/services/test_delegated_index_pass_local_reads.py": _PATH_AS_DATA,
+    "tests/unit/services/test_index_git_seam.py": _PATH_AS_DATA,
+    "tests/unit/services/test_multimodal_content_seam.py": _SYNTHETIC_REPO,
     "tests/unit/services/test_multi_index_query_service.py": _PATH_AS_DATA,
     "tests/unit/services/test_multi_index_query_service_1496.py": _PATH_AS_DATA,
     "tests/unit/services/test_multi_index_query_service_separate_kwargs_1480.py": (
@@ -124,7 +136,7 @@ FIXTURE_ALLOWLIST: Mapping[str, str] = {
     "tests/unit/services/test_tantivy_fuzzy_snippet.py": _PATH_AS_DATA,
     "tests/unit/storage/test_filesystem_status_monitoring.py": _PATH_AS_DATA,
     "tests/unit/storage/test_filesystem_vector_store_subdirectory.py": _PATH_AS_DATA,
-    "tests/unit/xray/test_search_engine_filename_glob_path_1876.py": _SYNTHETIC_REPO,
+    "tests/unit/xray/test_xray_content_probe_only_unmatched.py": _PATH_AS_DATA,
     "tests/unit/xray/test_search_engine_include_exclude_trigram_1876.py": (
         _SYNTHETIC_REPO
     ),

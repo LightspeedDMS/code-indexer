@@ -13,7 +13,7 @@ Tests the _extract_json method's ability to handle:
 
 import pytest
 
-from code_indexer.global_repos.dependency_map_analyzer import DependencyMapAnalyzer
+from cidx_depmap.server.dependency_map_analyzer import DependencyMapAnalyzer
 
 
 class TestJsonExtraction:
@@ -107,7 +107,7 @@ class TestJsonExtraction:
   {
     "name": "api-layer",
     "description": "API services",
-    "participating_repos": ["api-gateway", "auth-service"],
+    "participating_repos": ["gateway", "auth-service"],
     "metadata": {
       "complexity": "high",
       "dependencies": {

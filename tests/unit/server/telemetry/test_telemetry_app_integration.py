@@ -95,7 +95,9 @@ class TestTelemetryAppIntegration:
         # Create data directory structure needed by lifespan
         (config_dir / "data" / "golden-repos").mkdir(parents=True)
         config_file = config_dir / "config.json"
-        config_file.write_text(json.dumps({"telemetry_config": {"enabled": False}}))
+        config_file.write_text(
+            json.dumps({"telemetry_config": {"enabled": False}, "enabled_features": []})
+        )
 
         with patch.dict(
             os.environ,
@@ -158,7 +160,8 @@ class TestTelemetryDbConfigEnablesTelemetry:
                             "enabled": True,
                             "export_traces": False,
                             "export_metrics": False,
-                        }
+                        },
+                        "enabled_features": [],
                     }
                 )
             )
@@ -236,7 +239,9 @@ class TestApplicationMetricsStartupWiring:
             config_dir.mkdir(parents=True)
             (config_dir / "data" / "golden-repos").mkdir(parents=True)
             config_file = config_dir / "config.json"
-            config_file.write_text(json.dumps({"telemetry_config": telemetry}))
+            config_file.write_text(
+                json.dumps({"telemetry_config": telemetry, "enabled_features": []})
+            )
 
             with patch.dict(os.environ, {"CIDX_SERVER_DATA_DIR": str(config_dir)}):
                 reset_all_singletons()

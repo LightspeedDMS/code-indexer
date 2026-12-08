@@ -203,7 +203,8 @@ class TestLifespanWiresHttpxInstrumentation:
                         "enabled": telemetry_enabled,
                         "export_traces": False,
                         "export_metrics": False,
-                    }
+                    },
+                    "enabled_features": [],
                 }
             )
         )

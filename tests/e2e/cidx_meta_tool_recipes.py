@@ -1,6 +1,6 @@
 """A catalog recipe for every MCP tool that takes a repository.
 
-``repository_tools()`` selects every ``TOOL_REGISTRY`` tool whose input schema
+``repository_tools()`` selects every in-tree MCP tool whose input schema
 names a repository: a top-level parameter the dispatcher's own
 ``_recognized_repo_param_names`` recognises, or any field, at any depth, whose
 name or description is about repositories (``schema_repository_tools``).
@@ -130,23 +130,26 @@ def schema_repository_tools(registry: Mapping[str, Any]) -> FrozenSet[str]:
 
 
 def repository_tools() -> FrozenSet[str]:
-    """Every registered MCP tool that names a repository: recognised by the
-    dispatcher, or found by the schema audit."""
+    """Find repository parameters in core and in-tree feature tool definitions."""
     from code_indexer.server.mcp.protocol import _recognized_repo_param_names
-    from code_indexer.server.mcp.tools import TOOL_REGISTRY
+    from tests.utils.in_tree_features import in_tree_tool_definitions
 
+    registry = in_tree_tool_definitions()
     dispatcher = {
         name
-        for name, tool in TOOL_REGISTRY.items()
+        for name, tool in registry.items()
         if set((tool.get("inputSchema") or {}).get("properties", {}))
         & set(_recognized_repo_param_names(name))
     }
-    return frozenset(dispatcher) | schema_repository_tools(TOOL_REGISTRY)
+    return frozenset(dispatcher) | schema_repository_tools(registry)
 
 
 _G: Dict[str, Any] = {"repository_alias": CATALOG_GLOBAL}
 _HIDDEN_PATH = f"{CANARY}.md"
-_NO_SCIP_INDEX = "the catalog has no SCIP index: the admin gets the same empty answer"
+_NO_SCIP_INDEX = (
+    "the catalog has no SCIP index: the admin gets the same no-index answer"
+)
+_NO_SCIP_ANSWER: Dict[str, Any] = {"success": False}
 _NO_SCIP_RESULTS: Dict[str, Any] = {"total_results": 0, "results": []}
 
 RECIPES: Dict[str, ToolRecipe] = {
@@ -197,6 +200,7 @@ RECIPES: Dict[str, ToolRecipe] = {
     "manage_provider_indexes": call(action="status", **_G),
     "query_audit_logs": call(target_type="repository", target_id=CATALOG),
     "refresh_golden_repo": call(alias=CATALOG),
+    "rename_golden_repo": call(alias=CATALOG, new_alias="e2e-catalog-renamed"),
     # Activation-owned aliases: the restricted caller has no catalog one.
     "deactivate_repository": call(
         user_alias=CATALOG,
@@ -259,7 +263,12 @@ RECIPES: Dict[str, ToolRecipe] = {
     "list_repositories": shows(ALPHA, admin_shows=CANARY),
     # SCIP on the catalog.
     **{
-        tool: same_as_admin(_NO_SCIP_INDEX, expect, symbol="alpha_entry", **_G)
+        tool: same_as_admin(
+            _NO_SCIP_INDEX,
+            {**_NO_SCIP_ANSWER, **expect},
+            symbol="alpha_entry",
+            **_G,
+        )
         for tool, expect in (
             ("scip_context", {"total_files": 0, "files": []}),
             ("scip_definition", _NO_SCIP_RESULTS),
@@ -271,7 +280,7 @@ RECIPES: Dict[str, ToolRecipe] = {
     },
     "scip_callchain": same_as_admin(
         _NO_SCIP_INDEX,
-        {"total_chains_found": 0, "scip_files_searched": 0},
+        {**_NO_SCIP_ANSWER, "total_chains_found": 0, "scip_files_searched": 0},
         from_symbol="alpha_entry",
         to_symbol=ALPHA,
         **_G,

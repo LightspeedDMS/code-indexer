@@ -1,8 +1,8 @@
 """Generate ``docs/reference/mcp-tools/`` from the MCP tool docs frontmatter.
 
 Output: ``README.md`` (categories with tool counts, one line per tool) and one
-page per category. Tool docs are read with the server's own
-``ToolDocLoader``; a doc is a tool when it has an ``inputSchema`` (the same
+page per category. Core and feature docs use the server's tool-doc parser.
+A doc is a tool when it has an ``inputSchema`` (the same
 rule ``build_tool_registry`` applies to build ``TOOL_REGISTRY``).
 
 Usage (from the repository root)::
@@ -44,10 +44,17 @@ def default_docs_dir() -> Path:
 
 
 def _loader(docs_dir: Optional[Path]) -> ToolDocLoader:
-    from code_indexer.server.mcp.tool_doc_loader import ToolDocLoader
+    from code_indexer.server.mcp.tool_doc_loader import ToolDocLoader, parse_tool_doc
 
     loader = ToolDocLoader(default_docs_dir() if docs_dir is None else docs_dir)
-    loader.load_all_docs()
+    core_docs = set(loader.load_all_docs())
+    if docs_dir is None:
+        for source in sorted(
+            (REPO_ROOT / "packages" / "features").glob("*/src/*/server/tool_docs/*.md")
+        ):
+            doc = parse_tool_doc(source.read_text(encoding="utf-8"), source)
+            if doc.inputSchema is not None and doc.name not in core_docs:
+                loader.register_doc(doc)
     return loader
 
 
@@ -111,7 +118,11 @@ def _parameter_lines(schema: Mapping[str, Any]) -> List[str]:
 def _tool_lines(doc: ToolDoc, docs_dir: Path, target_dir: Path) -> List[str]:
     if doc.source_path is None:
         raise ValueError(f"Tool doc {doc.name!r} has no source path")
-    shown = doc.source_path.relative_to(docs_dir).as_posix()
+    shown = (
+        doc.source_path.relative_to(docs_dir).as_posix()
+        if doc.source_path.is_relative_to(docs_dir)
+        else f"{doc.category}/{doc.source_path.name}"
+    )
     link = Path(os.path.relpath(doc.source_path, target_dir)).as_posix()
     lines = ["", f"## `{doc.name}`", "", md_cell(doc.tl_dr), ""]
     lines.append(f"- Permission: `{doc.required_permission}`")
@@ -131,10 +142,10 @@ def _index_page(
         "",
         "# MCP Tool Catalog",
         "",
-        f"The server exposes {total} MCP tools in {len(by_category)} "
-        "categories. This catalog is generated from the YAML frontmatter of the "
-        "tool docs under `src/code_indexer/server/mcp/tool_docs/`, the files the "
-        "server loads into `TOOL_REGISTRY`. Each category page lists its tools' "
+        f"The catalog covers {total} MCP tools in {len(by_category)} "
+        "categories. It uses the YAML frontmatter of core and feature tool docs. "
+        "Feature tools are available when their add-on is enabled. "
+        "Each category page lists its tools' "
         "permission, parameters and a link to the tool doc, which holds the full "
         "description. Parameter descriptions are the first sentence of the "
         "schema description; Permission is the tool's `required_permission`.",
@@ -179,7 +190,7 @@ def render(
 ) -> Dict[str, str]:
     """Return ``{page name: Markdown}`` for the MCP tool catalog."""
     resolved_dir = (default_docs_dir() if docs_dir is None else docs_dir).resolve()
-    loader = _loader(resolved_dir)
+    loader = _loader(None if docs_dir is None else resolved_dir)
     tools = _tools_of(loader)
     if not tools:
         raise ValueError(f"No MCP tool docs found under {resolved_dir}")

@@ -140,13 +140,8 @@ class TestMigration052Exists:
         sql_dir = _migrations_sql_dir()
         assert (sql_dir / "052_tool_group_access.sql").exists()
 
-    def test_is_the_next_migration_after_051(self):
-        """052 must exist and immediately follow 051 in the sorted sequence.
-
-        Deliberately NOT asserting 52 is the global max: this test only
-        verifies 052's own position relative to 051, so it stays valid
-        regardless of how many migrations are added after it.
-        """
+    def test_is_the_next_core_migration_after_050(self):
+        """052 follows 050 in core after X-Ray took ownership of 051."""
         sql_dir = _migrations_sql_dir()
         numbers = sorted(
             int(p.name.split("_", 1)[0])
@@ -156,7 +151,7 @@ class TestMigration052Exists:
         assert 52 in numbers
         idx_52 = numbers.index(52)
         assert idx_52 > 0, "052 must have a predecessor in the sorted sequence"
-        assert numbers[idx_52 - 1] == 51
+        assert numbers[idx_52 - 1] == 50
 
 
 class TestMigration052TableAndColumns:
