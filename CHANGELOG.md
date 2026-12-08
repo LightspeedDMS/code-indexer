@@ -5,6 +5,17 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [12.108.0] - 2026-12-08
+
+### Fixed
+
+- Server: a golden-repository or catalog refresh no longer fails as a "possible collection collapse" when a collection that was already empty in the published index (for example the multimodal collection of a text-only repository) is still empty. Only a collection that may have lost every point needs the emptiness proof; a published collection whose metadata is missing or unreadable still requires it.
+- Server: refresh collection discovery skips bookkeeping directories in the index that hold no `chunks.db` (`.dedup-quarantine`, temporal bookkeeping), so such a directory no longer makes every refresh fail with "could not discover collections".
+- Server auto-update: when the auto-updater unit uses its own interpreter and that interpreter does not report the checkout's release, the deployment installs the release into it and restarts the auto-updater, as it already does when the auto-updater's code changes. A node whose auto-updater was never given the release now heals on the next deployment. If the install does not take, the run ends `failed` without restarting.
+- Server: the startup registry backfill no longer registers a removal quarantine directory (`<alias>.corrupt-<timestamp>`) as a golden repository. An alias registered from one by an earlier release is removed with `DELETE /api/admin/golden-repos/{alias}` or MCP `remove_golden_repo`.
+- Server: with several uvicorn workers, the one-time `enabled_features` startup migration is written by one worker only, under a lock beside `config.json`, and every worker reloads the recorded list before loading add-ons, so every worker serves all installed add-ons and none writes an older configuration back.
+- Server: validation errors use the numeric status 422 instead of a deprecated Starlette constant, removing a deprecation warning at startup.
+
 ## [12.107.0] - 2026-12-08
 
 This release integrates the modularization series contributed in LightspeedDMS/code-indexer#2121 through LightspeedDMS/code-indexer#2136. Parts of the series that depend on deployment-specific services or configuration names are not included (all of LightspeedDMS/code-indexer#2124, the delegated git plugin, the workspace-registration client and the clone-startup retry); a deployment that needs them installs them as external plugins on the published entry-point groups.
