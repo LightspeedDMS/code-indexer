@@ -5,6 +5,12 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [12.109.0] - 2026-12-08
+
+### Fixed
+
+- Server auto-update and installer: a release that changed an in-repo package under `packages/` (the SDK, a backend or a feature add-on) without changing that package's version did not reach the server, because pip 26.1 and earlier reinstalled the package from the wheel it cached at an earlier deploy. Every deployment and `scripts/install-cidx-server.sh` now name each in-repo package directory on the pip command line, so pip builds it from the checkout. After the install, each installed in-repo package is compared with the checkout file by file; a difference fails the install with `DEPLOY-GENERAL-237` and no restart. A node already holding stale package copies heals on its next deployment without manual steps. The 12.108.0 numeric-422 change in the X-Ray and memory add-ons, which did not deploy for this reason, takes effect with this release.
+
 ## [12.108.0] - 2026-12-08
 
 ### Fixed
