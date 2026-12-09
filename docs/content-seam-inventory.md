@@ -27,7 +27,7 @@ uses the running server's backend selections, state paths, and mount information
 | refused | 8 |
 | local-only | 522 |
 | cidx-state | 974 |
-| not-repo | 524 |
+| not-repo | 538 |
 
 ## Modules with open rows
 

@@ -2,6 +2,7 @@
 release even when the auto_update code itself did not change."""
 
 from pathlib import Path
+from typing import Callable, Optional
 from unittest.mock import MagicMock, patch
 
 from code_indexer.server.auto_update import python_runtime
@@ -25,6 +26,7 @@ def _run_stale_updater_execute(
     versions: tuple[str, str],
     *,
     server_python: str = _SEPARATE_SERVER_PYTHON,
+    prepare_repo: Optional[Callable[[Path], None]] = None,
 ) -> dict:
     """versions: the updater's installed release before / after the install."""
     from code_indexer.server.auto_update.deployment_executor import (
@@ -35,6 +37,8 @@ def _run_stale_updater_execute(
     (repo_path / "src" / "code_indexer" / "__init__.py").write_text(
         f'__version__ = "{_CHECKOUT_VERSION}"\n'
     )
+    if prepare_repo is not None:
+        prepare_repo(repo_path / "pyproject.toml")
     calls: list = []
 
     def router(cmd, **kwargs):

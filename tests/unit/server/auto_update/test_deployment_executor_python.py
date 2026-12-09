@@ -192,10 +192,12 @@ class TestPipInstallUsesServerPython:
         assert result is True
         mock_get_python.assert_called_once()
 
-        # Verify subprocess.run was called three times:
-        # _is_user_install probe + pip --version probe + pip install
+        # _is_user_install probe + pip --version probe + pip install + release check (#2377)
         calls = mock_run.call_args_list
-        assert len(calls) == 3
+        assert len(calls) == 4
+        check_cmd = calls[3][0][0]
+        assert check_cmd[0] == server_python
+        assert check_cmd[-3:] == ["verify", "--repo", str(executor.repo_path)]
 
         # [2] is the actual pip install — verify it uses sudo + env TMPDIR + server python
         # Bug #1243: command is now ["sudo", "env", "TMPDIR=<dir>", python, "-m", "pip", ...]

@@ -73,6 +73,10 @@ def test_pending_deployment_reaches_dependency_install_without_path_distribution
     data_dir.mkdir()
     repo = tmp_path / "repo"
     repo.mkdir()
+    (repo / "pyproject.toml").write_text(
+        '[project]\nname = "code-indexer"\n'
+        'dependencies = ["demo-feature @ {root:uri}/packages/demo-feature"]\n'
+    )
     site = tmp_path / "site"
     (site / "code_indexer").mkdir(parents=True)
     log = tmp_path / "shim.log"
@@ -109,7 +113,9 @@ def test_pending_deployment_reaches_dependency_install_without_path_distribution
     )
 
     recorded = log.read_text().splitlines() if log.exists() else []
-    assert "-m pip install -e .[cluster]" in recorded, child.stderr
+    assert "-m pip install -e .[cluster] packages/demo-feature" in recorded, (
+        child.stderr
+    )
     assert json.loads((data_dir / "python-runtime-status.json").read_text()) == {
         "status": "ok"
     }

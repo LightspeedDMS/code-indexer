@@ -56,6 +56,21 @@ def _scratch_run_once_redeploy_marker(
     monkeypatch.setattr(run_once, "PENDING_REDEPLOY_MARKER", scratch)
 
 
+@pytest.fixture(autouse=True)
+def _fake_checkouts_install_the_root_only(monkeypatch: pytest.MonkeyPatch) -> None:
+    from code_indexer.server.auto_update import release_install
+
+    real = release_install.pip_install_args
+
+    def pip_install_args(repo: Path) -> list:
+        if (Path(repo) / "pyproject.toml").is_file():
+            return real(repo)
+        return list(release_install.ROOT_INSTALL_ARGS)
+
+    # ^ why only checkouts without a pyproject.toml; the package list is covered on real files by test:test_the_release_install_names_every_in_repo_package_of_this_repository
+    monkeypatch.setattr(release_install, "pip_install_args", pip_install_args)
+
+
 @pytest.fixture
 def make_interpreter(tmp_path: Path) -> Callable[..., Path]:
     """Factory for a fake interpreter with version and pip wheel responses.

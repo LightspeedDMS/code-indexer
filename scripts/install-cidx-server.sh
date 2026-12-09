@@ -405,6 +405,8 @@ setup_git_auth() {
 
 RUNTIME_HELPER_PATH="src/code_indexer/server/auto_update/python_runtime.py"
 RUNTIME_HELPER=""
+# ^ see src/code_indexer/server/auto_update/release_install.py; shared with DeploymentExecutor._build_pip_install_cmd
+RELEASE_INSTALL_HELPER_PATH="src/code_indexer/server/auto_update/release_install.py"
 # ^ coupled python_runtime.RESTART_SERVER_EXIT: check-live asks for a server restart on the current checkout
 RUNTIME_RESTART_SERVER_EXIT=3
 
@@ -502,9 +504,11 @@ select_python_runtime() {
 
 install_python_deps() {
     info "--- Python dependencies ---"
+    local release_helper="${INSTALL_DIR}/${RELEASE_INSTALL_HELPER_PATH}"
     if [[ "${DRY_RUN}" == "true" ]]; then
-        echo "  [dry-run] cd ${INSTALL_DIR} && ${PYTHON} -m pip install --break-system-packages -e \".[cluster]\""
+        echo "  [dry-run] cd ${INSTALL_DIR} && ${PYTHON} -m pip install --break-system-packages \$(python3 ${release_helper} pip-args --repo ${INSTALL_DIR})"
         echo "  [dry-run] ${PYTHON} -m pip install --break-system-packages \"psycopg[binary]\" psycopg-pool requests numpy"
+        echo "  [dry-run] ${PYTHON} ${release_helper} verify --repo ${INSTALL_DIR}"
         return 0
     fi
 
@@ -513,9 +517,16 @@ install_python_deps() {
     if [[ -n "${PYTHON_PATH_PREFIX}" ]]; then
         pip_flags=()
     fi
+    local release_args_text
+    release_args_text="$(python3 "${release_helper}" pip-args --repo "${INSTALL_DIR}")" \
+        || die "Could not read the in-repo packages from ${INSTALL_DIR}/pyproject.toml"
+    local -a release_args
+    mapfile -t release_args <<< "${release_args_text}"
     cd "${INSTALL_DIR}"
-    "${PYTHON}" -m pip install "${pip_flags[@]}" -e ".[cluster]" 2>&1 | tail -5
+    "${PYTHON}" -m pip install "${pip_flags[@]}" "${release_args[@]}" 2>&1 | tail -5
     "${PYTHON}" -m pip install "${pip_flags[@]}" "psycopg[binary]" psycopg-pool requests numpy 2>&1 | tail -3
+    "${PYTHON}" "${release_helper}" verify --repo "${INSTALL_DIR}" \
+        || die "In-repo packages installed in ${PYTHON} do not match the checkout ${INSTALL_DIR}"
 
     "${PYTHON}" -c "import code_indexer; print(f'code-indexer v{code_indexer.__version__} installed')"
     "${PYTHON}" -c "import psycopg; print(f'psycopg v{psycopg.__version__} installed')"

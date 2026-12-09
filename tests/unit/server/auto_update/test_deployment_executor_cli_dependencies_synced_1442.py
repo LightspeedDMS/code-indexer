@@ -75,7 +75,12 @@ def _setup_cli_entrypoint(tmp_path: Path) -> Path:
 
 
 def _make_explicit_dispatch(
-    calls: list, install_path: str, install_rc: int = 0, install_stderr: str = ""
+    calls: list,
+    install_path: str,
+    install_rc: int = 0,
+    install_stderr: str = "",
+    verify_rc: int = 0,
+    checks: list | None = None,
 ):
     """subprocess.run side_effect answering every REAL subprocess call issued
     by `_is_user_install()` (the `import code_indexer` probe),
@@ -97,6 +102,10 @@ def _make_explicit_dispatch(
         if "-e" in cmd:
             calls.append(list(cmd))
             return Mock(returncode=install_rc, stdout="", stderr=install_stderr)
+        if "verify" in cmd and "--repo" in cmd:
+            if checks is not None:
+                checks.append(list(cmd))
+            return Mock(returncode=verify_rc, stdout="", stderr="demo: a.py differs")
         raise AssertionError(f"Unexpected subprocess command in this test: {cmd}")
 
     return dispatch
@@ -117,6 +126,34 @@ class TestEnsureCliDependenciesSynced:
 
         assert result is True
         mock_run.assert_not_called()
+
+    def test_stale_release_install_returns_false(
+        self, tmp_path: Path, patched_data_dir: Path
+    ) -> None:
+        interpreter = _setup_cli_entrypoint(tmp_path)
+        install_dir = tmp_path / "editable" / "code_indexer"
+        install_dir.mkdir(parents=True)
+        calls: list = []
+        checks: list = []
+
+        executor = _executor(tmp_path)
+        with (
+            patch("shutil.which", return_value=str(tmp_path / "cidx")),
+            patch(
+                "subprocess.run",
+                side_effect=_make_explicit_dispatch(
+                    calls,
+                    str(install_dir / "__init__.py"),
+                    verify_rc=1,
+                    checks=checks,
+                ),
+            ),
+        ):
+            result = executor._ensure_cli_dependencies_synced()
+
+        assert result is False
+        assert len(calls) == 1
+        assert [c[0] for c in checks] == [str(interpreter)]
 
     def test_pip_install_succeeds_returns_true(
         self, tmp_path: Path, patched_data_dir: Path

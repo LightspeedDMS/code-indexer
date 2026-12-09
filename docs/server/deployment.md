@@ -74,9 +74,10 @@ In order, as printed by `--dry-run`:
    exact fetched commit and checks it with each service account's interpreter and pip before fast-forwarding.
    The check runs the runtime helper copied from the checkout before fetching; a checkout without it is refused.
    It initializes the `third_party/hnswlib` submodule.
-3. Selects a compatible interpreter with pip or provisions the Python 3.11 venv. Runs `pip install -e '.[cluster]'`
-   and installs `psycopg[binary] psycopg-pool requests numpy` with the selected Python. This installs the same extras
-   as the auto-updater. PostgreSQL checks and the cluster summary use that Python too.
+3. Selects a compatible interpreter with pip or provisions the Python 3.11 venv. Installs the release exactly as the
+   auto-updater does ([Installing the release](auto-update.md#installing-the-release)), installs
+   `psycopg[binary] psycopg-pool requests numpy` with the selected Python, then stops if an in-repo package differs
+   from the checkout. PostgreSQL checks and the cluster summary use that Python too.
 4. Creates `~/.cidx-server/data/golden-repos`, `~/.cidx-server/logs` and `~/.cidx-server/locks`, and writes a
    default `~/.cidx-server/config.json` only if none exists.
 5. Clones and installs pace-maker into `~/claude-pace-maker`; on a fresh install it switches pace-maker's master

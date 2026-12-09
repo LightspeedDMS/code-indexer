@@ -230,7 +230,11 @@ transitional: each method group is a candidate SDK capability.
 The core depends on the SDK by path:
 `"cidx-sdk @ {root:uri}/packages/cidx-sdk"` (hatchling context formatting).
 `pip install .`, `pip install -e .`, the CI smoke job and the Dockerfile build
-resolve it with no extra step. mypy reads the SDK from `packages/cidx-sdk/src`.
+resolve it with no extra step. A deployment also names every in-repo package
+directory on the pip command line, so changed package code installs without a
+version bump (see
+[Installing the release](../server/auto-update.md#installing-the-release)).
+mypy reads the SDK from `packages/cidx-sdk/src`.
 Registry publishing comes later (see the decisions in
 `plans/designs/modular-packaging-addons.md`).
 

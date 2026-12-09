@@ -26,7 +26,11 @@ import platform
 import requests
 from code_indexer.server.logging_utils import format_error_log
 from code_indexer.server.utils.host_validation import is_valid_server_host
-from code_indexer.server.auto_update import python_runtime, service_unit_limits
+from code_indexer.server.auto_update import (
+    python_runtime,
+    release_install,
+    service_unit_limits,
+)
 from code_indexer.server.auto_update.cow_daemon_service_group import (
     COW_DAEMON_SERVICE_NAME,
     account_name_for_uid,
@@ -3090,12 +3094,12 @@ class DeploymentExecutor:
         Returns:
             The full pip install command as a list of argv tokens.
         """
-        if service_user is None:
-            prefix = self._server_python_prefix(python_path)
-            use_sudo = not prefix and not self._is_user_install(python_path)
-        else:
-            prefix = python_runtime.service_user_prefix(service_user)
-            use_sudo = False
+        prefix = self._install_prefix(python_path, service_user)
+        use_sudo = (
+            service_user is None
+            and not prefix
+            and not self._is_user_install(python_path)
+        )
         pip_cmd = (
             [
                 "sudo",
@@ -3113,8 +3117,53 @@ class DeploymentExecutor:
             python_path, use_sudo=use_sudo
         ):
             pip_cmd.append("--break-system-packages")
-        pip_cmd.extend(["-e", ".[cluster]"])
+        pip_cmd.extend(release_install.pip_install_args(self.repo_path))
         return pip_cmd
+
+    def _install_prefix(self, python_path: str, service_user: str | None) -> list:
+        if service_user is None:
+            return self._server_python_prefix(python_path)
+        return python_runtime.service_user_prefix(service_user)
+
+    def _verify_release_install(
+        self, python_path: str, *, service_user: str | None = None
+    ) -> bool:
+        problem = self._release_install_problem(python_path, service_user)
+        if problem is None:
+            return True
+        logger.error(
+            format_error_log(
+                "DEPLOY-GENERAL-237",
+                f"In-repo packages installed in {python_path} do not match the "
+                f"checkout: {problem}",
+            )
+        )
+        return False
+
+    def _release_install_problem(
+        self, python_path: str, service_user: str | None
+    ) -> Optional[str]:
+        """None when *python_path* runs the checkout's code of every in-repo package."""
+        cmd = [
+            *self._install_prefix(python_path, service_user),
+            python_path,
+            str(Path(release_install.__file__).resolve()),
+            "verify",
+            "--repo",
+            str(self.repo_path),
+        ]
+        try:
+            probe = subprocess.run(
+                cmd,
+                capture_output=True,
+                text=True,
+                timeout=python_runtime.PROBE_TIMEOUT_SECONDS,
+            )
+        except (OSError, subprocess.TimeoutExpired) as e:
+            return f"could not run the check: {e}"
+        if probe.returncode == 0:
+            return None
+        return probe.stderr.strip() or f"exit {probe.returncode}"
 
     def _run_pip_install_cmd(self, pip_cmd: list) -> Any:
         """Run a pip install command built by `_build_pip_install_cmd()`.
@@ -3193,6 +3242,8 @@ class DeploymentExecutor:
                     )
                 )
                 return False
+            if not self._verify_release_install(python_path, service_user=service_user):
+                return False
 
             logger.info(
                 "Pip install successful", extra={"correlation_id": get_correlation_id()}
@@ -3252,6 +3303,8 @@ class DeploymentExecutor:
                         f"dependencies via pip install -e .: {result.stderr}",
                     )
                 )
+                return False
+            if not self._verify_release_install(cli_python):
                 return False
 
             logger.info(
@@ -4615,7 +4668,19 @@ class DeploymentExecutor:
             )
             return True
         installed = probe.stdout.strip() if probe.returncode == 0 else None
-        return installed != release
+        if installed != release:
+            return True
+        problem = self._release_install_problem(
+            self._release_updater_python, self._release_updater_user
+        )
+        if problem is not None:
+            logger.info(
+                "Auto-updater interpreter runs in-repo package code that differs "
+                "from the checkout: %s",
+                problem,
+                extra={"correlation_id": get_correlation_id()},
+            )
+        return problem is not None
 
     def execute(self) -> bool:
         """Execute complete deployment: git pull + pip install.

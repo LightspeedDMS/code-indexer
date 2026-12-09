@@ -88,12 +88,12 @@ The server app loads the installed packages when it uses their capabilities.
 |---|---------------|-----------------|-------|
 | 0 | `TMPDIR` | Sets `TMPDIR` for all child processes (the unit runs with `PrivateTmp=yes`) | - |
 | 1 | `git_pull()` | Fetch the exact commit, check it with each unit's pip, check the running interpreters, then fast-forward to the verified commit (see [Publishing a release](#publishing-a-release)) | yes |
-| 1.1 | self-restart | If the fast-forward changed the auto-updater's own code, installs the release with `pip install -e '.[cluster]'` using the updater unit's Python and account, then import-tests the new `run_once` with the same identity. On success it writes status `pending_restart` and the `pending-redeploy` marker, restarts `cidx-auto-update`, and returns. The next run (case 1) finishes the deployment on the new code. If the install or smoke import fails, the status becomes `failed` and nothing restarts. The same step also runs when the updater's own code did not change but its unit uses a different interpreter path from the server unit and that interpreter, probed as the updater unit's account, does not report the checkout's `code-indexer` version (a node whose updater was never given the release). When both units use the same interpreter this check is skipped, because step 2 installs the release into it. A failed updater install (DEPLOY-GENERAL-235), or a version that still differs after the install (DEPLOY-GENERAL-236), ends the run with status `failed` and no restart, so a broken install cannot restart the updater on every run. The checkout has already advanced, so the deployment is retried only when the next commit arrives or on a forced redeploy (case 3) | - |
+| 1.1 | self-restart | If the fast-forward changed the auto-updater's own code, installs the release (see [Installing the release](#installing-the-release)) using the updater unit's Python and account, then import-tests the new `run_once` with the same identity. On success it writes status `pending_restart` and the `pending-redeploy` marker, restarts `cidx-auto-update`, and returns. The next run (case 1) finishes the deployment on the new code. If the install or smoke import fails, the status becomes `failed` and nothing restarts. The same step also runs when the updater's own code did not change but its unit uses a different interpreter path from the server unit and that interpreter, probed as the updater unit's account, does not report the checkout's `code-indexer` version or runs in-repo package code that differs from the checkout (a node whose updater was never given the release, or was given a stale copy). When both units use the same interpreter this check is skipped, because step 2 installs the release into it. A failed updater install (DEPLOY-GENERAL-235, which includes a post-install check failure, DEPLOY-GENERAL-237), or a release that still differs after the install (DEPLOY-GENERAL-236), ends the run with status `failed` and no restart, so a broken install cannot restart the updater on every run. The checkout has already advanced, so the deployment is retried only when the next commit arrives or on a forced redeploy (case 3) | - |
 | 1.5 | `git_submodule_update()` | `third_party/hnswlib` submodule is initialized (falls back to a standalone clone under `/var/tmp/cidx-hnswlib`) | no |
 | 1.6 | `_build_hnswlib_with_fallback()` | The custom hnswlib fork is built into the server's Python (skipped when the submodule commit equals the last built one) | yes |
 | 1.7 | `_ensure_cli_hnswlib_capability()` | Verifies or repairs the custom fork in a separate Python environment used by bare `cidx` on the server's PATH (see [Custom hnswlib Build](hnswlib-custom-build.md)) | no |
-| 1.8 | `_ensure_cli_dependencies_synced()` | Synchronizes dependencies in that separate CLI environment. Step 2 handles a shared server and CLI environment | no |
-| 2 | `pip_install()` | Installs the package and its dependencies using the server unit's Python and account with `pip install -e '.[cluster]'`. Pip builds and installs regular copies of the root project's in-tree path dependencies under `packages/`, including `cidx-sdk`, so a change there lands on the next deploy even when its version is unchanged. The installer uses the same extras | yes |
+| 1.8 | `_ensure_cli_dependencies_synced()` | Installs the release (see [Installing the release](#installing-the-release)) into that separate CLI environment. A failed install or post-install check (DEPLOY-GENERAL-237) is logged and the deploy continues. Step 2 handles a shared server and CLI environment | no |
+| 2 | `pip_install()` | Installs the release (see [Installing the release](#installing-the-release)) using the server unit's Python and account. If the post-install check finds an in-repo package that differs from the checkout (DEPLOY-GENERAL-237), the deploy fails before any restart, so the server never restarts onto stale code. The installer uses the same install and check | yes |
 | 3 | `_ensure_launch_config("DEPLOY")` | `cidx-server` `ExecStart` `--host/--port/--workers` match `applied_launch.json`; when that file is missing the live `ExecStart` is preserved | no |
 | 4 | `_ensure_cidx_repo_root()` | `CIDX_REPO_ROOT` in the `cidx-server` unit | no |
 | 5 | `_ensure_git_safe_directory()` | git `safe.directory` entry for the `cidx-server` unit's `WorkingDirectory` (the checkout), for the unit's `User=` | no |
@@ -216,8 +216,33 @@ checkout and defers publication to a later tick (`DEPLOY-GENERAL-234`). The inst
 
 After admission, Git fast-forwards to the fetched commit and the normal deployment steps handle the dependency
 install, smoke check, and restarts. The integration release's updater entry point imports independently of the
-new in-tree packages, and its executor installs those packages as dependencies of
-`pip install -e '.[cluster]'`.
+new in-tree packages, and its executor installs them as described in
+[Installing the release](#installing-the-release).
+
+### Installing the release
+
+Every install of the project, by the updater (steps 1.1, 1.8 and 2) and by the installer, runs the arguments
+`src/code_indexer/server/auto_update/release_install.py` builds from the checkout's `pyproject.toml`:
+`pip install -e '.[cluster]'` followed by the directory of every in-repo package the root project depends on
+by path, in `[project] dependencies` or in the installed `cluster` extra (`packages/cidx-sdk`, the backends and
+the feature add-ons). It reads `pyproject.toml` with a small TOML subset (Python 3.9 has no `tomllib`). If
+`[project]` writes its optional dependencies in another form (a dotted `optional-dependencies.*` key, an inline
+table, or a table header with quoted names or spaces around the dot), the install fails with an error and never skips a package.
+
+The directories are named on purpose. The root project references each in-repo package as
+`name @ {root:uri}/packages/...`, and pip 26.1 and earlier (26.2 is the first version that rebuilds it)
+installs such a reference from the wheel it cached for that URL at an earlier deploy when the package version
+is unchanged, so changed code never reached the server.
+Pip builds a directory named on the command line from source. Third-party packages keep using pip's cache.
+
+After the install, the same file runs `verify` in the target interpreter, under the unit's account. For every
+in-repo package it compares each installed file with the checkout byte for byte (an editable install must point
+at the checkout directory) and reports a module that exists in the checkout but was not installed. A mismatch is
+logged as `DEPLOY-GENERAL-237` and the install counts as failed.
+
+A node that was deployed with stale package copies heals on its next deployment: step 2 rebuilds every in-repo
+package from the checkout, and step 1.1 treats an updater interpreter with stale package code like one lacking
+the release. No manual step is needed.
 
 ### Verify the bridge on each node
 
@@ -336,6 +361,7 @@ Do not:
 | `DEPLOY-GENERAL-231` | Read the journal for the failed provisioning, verification or unit operation. Check `python-runtime-status.json` for the last heal result. |
 | `DEPLOY-GENERAL-232` | The checkout stayed at its current revision. Read the Git, pip or interpreter error in the journal. |
 | `DEPLOY-GENERAL-234` | The running server needs to restart on the current checkout before a new commit can be published. |
+| `DEPLOY-GENERAL-237` | An in-repo package installed in the named interpreter differs from the checkout; the message lists the files. See [Installing the release](#installing-the-release). |
 
 Confirm the applied version with authenticated `GET /health` and its `version` field. Authenticated
 `GET /api/system/health` reports the server interpreter in `system.python_version`. The server environment's
