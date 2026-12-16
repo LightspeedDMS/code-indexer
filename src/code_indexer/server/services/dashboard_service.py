@@ -9,7 +9,7 @@ import logging
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Dict, Any, List, Optional
+from typing import TYPE_CHECKING, Dict, Any, List, Optional
 
 from .api_metrics_service import api_metrics_service
 from .health_service import health_service
@@ -20,6 +20,9 @@ from ..models.api_models import (
     SystemHealthInfo,
 )
 from code_indexer.server.logging_utils import format_error_log
+
+if TYPE_CHECKING:
+    from fastapi import FastAPI
 
 logger = logging.getLogger(__name__)
 
@@ -695,7 +698,11 @@ class DashboardService:
             # which is stale after lifespan.py refactor)
             from ..app import app as _app
 
-            langfuse_sync_service = getattr(_app.state, "langfuse_sync_service", None)
+            # ^ why annotated FastAPI, not bare _app.state; app.py:__getattr__ may bind unanalyzed (Any?) in the import cycle => mypy attr-defined; #2392
+            application: FastAPI = _app
+            langfuse_sync_service = getattr(
+                application.state, "langfuse_sync_service", None
+            )
 
             # Get config
             config_service = get_config_service()
@@ -877,7 +884,9 @@ class DashboardService:
             # Global repos use BackendRegistry via app.state to get index_path
             from code_indexer.server import app as app_module
 
-            backend_registry = getattr(app_module.app.state, "backend_registry", None)
+            # ^ see DashboardService.get_langfuse_metrics annotated FastAPI; #2392
+            application: FastAPI = app_module.app
+            backend_registry = getattr(application.state, "backend_registry", None)
             if not backend_registry:
                 raise RuntimeError("BackendRegistry not initialized on app.state")
             repos_dict = backend_registry.global_repos.list_repos()
