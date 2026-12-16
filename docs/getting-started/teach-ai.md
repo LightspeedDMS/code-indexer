@@ -84,8 +84,8 @@ All of these exit with status 1.
   and leaves the directory empty. Do not run it from an installed package.
 
 Until this is fixed, run `teach-ai` from a source checkout, for example
-`PYTHONPATH=<checkout>/src python3 -m code_indexer.cli teach-ai --claude --project`, or from an editable install
-(`python3 -m pip install -e <checkout>`).
+`PYTHONPATH=<checkout>/src python3 -m code_indexer.cli teach-ai --claude --project`, or from a development install
+made with the setup command in [CONTRIBUTING.md](../../CONTRIBUTING.md#setup).
 
 ## Verifying
 

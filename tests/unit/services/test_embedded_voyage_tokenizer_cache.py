@@ -6,12 +6,14 @@ cache-first behavior added to VoyageTokenizer.
 """
 
 import os
+import re
 import time
 from pathlib import Path
 from typing import Optional
 from unittest.mock import MagicMock, patch
 
 import pytest
+from packaging.requirements import Requirement
 
 from code_indexer.services.embedded_voyage_tokenizer import VoyageTokenizer
 
@@ -464,3 +466,18 @@ class TestIntegrationCacheVsNetwork:
                 f"Token count mismatch for text {text!r}: "
                 f"from_file={count_file}, from_pretrained={count_net}"
             )
+
+
+_PYPROJECT = Path(__file__).resolve().parents[3] / "pyproject.toml"
+_TOKENIZERS_REQUIREMENT = re.compile(r'"(tokenizers\s*(?:[<>=!~;][^"]*)?)"')
+
+
+# ^ external tokenizers >= 1.0 lacks Tokenizer.no_truncation => VoyageTokenizer._load_tokenizer fails; #2389
+def test_tokenizers_requirement_keeps_the_no_truncation_api():
+    from tokenizers import Tokenizer
+
+    found = _TOKENIZERS_REQUIREMENT.findall(_PYPROJECT.read_text())
+    assert len(found) == 1, found
+
+    assert {str(s) for s in Requirement(found[0]).specifier} == {">=0.13.0", "<1"}
+    assert callable(getattr(Tokenizer, "no_truncation", None))

@@ -18,9 +18,28 @@ git clone https://github.com/LightspeedDMS/code-indexer.git
 cd code-indexer
 git submodule update --init --recursive
 python3 -m venv .venv && source .venv/bin/activate
-python3 -m pip install -e ".[dev]"
+python3 -m pip install -e ".[dev]" \
+  $(python3 src/code_indexer/server/auto_update/release_install.py pip-args --repo . | grep '^packages/')
 pre-commit install
 ```
+
+Use a Python 3.10, 3.11 or 3.12 interpreter for the virtual environment; `cidx` refuses to start on an older one.
+Run the install from the checkout root. The root is installed editable; the in-repo distributions under
+`packages/` are named as plain directories, so pip builds each one from this checkout instead of reusing a cached
+wheel. Do not pass `-e` for a package directory: the root declares each of them as a non-editable
+`name @ {root:uri}/packages/...` reference, and pip refuses the conflicting editable request with
+`ResolutionImpossible`.
+
+The `$(...)` part prints the package directories of the in-repo references in the root `pyproject.toml`, so the
+list never goes stale; they are named so pip rebuilds them from this checkout.
+
+The in-repo distributions are not editable, so after a `git pull` that adds a package or changes one, re-run the
+install command above. `cidx` checks only two cases. When an in-repo distribution it imports at start is missing,
+it stops with "the in-repo distribution '...' is missing or out of date for this interpreter". When you run an
+unknown command (for example `cidx xray` without `cidx-xray`) and some in-repo distributions are not installed, it
+keeps click's "No such command" error and adds a note naming them. Both print the exact command for your checkout.
+A package that changed but is still installed is not detected: `cidx` keeps running the previously installed code
+until you re-run the install command.
 
 Submodules: `third_party/hnswlib` (the hnswlib fork), `test-fixtures/multimodal-mock-repo` and
 `test-fixtures/scip-python-mock`. The last one is configured with an SSH URL (`git@github.com:...`), so
@@ -28,7 +47,8 @@ Submodules: `third_party/hnswlib` (the hnswlib fork), `test-fixtures/multimodal-
 (`git submodule update --init third_party/hnswlib test-fixtures/multimodal-mock-repo`).
 
 `fast-automation.sh` and `server-fast-automation.sh` run `pip install -e ".[dev]"` from the current checkout
-before testing, so running them points your editable install at that checkout.
+before testing, so running them points your editable install at that checkout. That command installs the in-repo
+packages non-editable from the checkout; it does not replace the setup command above.
 
 ## Dependencies
 
@@ -36,10 +56,14 @@ All dependencies are declared in `pyproject.toml`, the only source of truth: `[p
 install and `[project.optional-dependencies]` for the `cluster`, `cohere` and `dev` extras. There is no
 `requirements.txt`.
 
+The in-repo distributions under `packages/` are root dependencies too; install them as shown in [Setup](#setup):
+
 ```bash
-python3 -m pip install -e ".[dev]"            # development
-python3 -m pip install -e ".[dev,cluster]"    # also PostgreSQL drivers, for cluster-mode tests
+python3 -m pip install -e ".[dev]" packages/...            # development
+python3 -m pip install -e ".[dev,cluster]" packages/...    # also PostgreSQL drivers, for cluster-mode tests
 ```
+
+`packages/...` stands for the `$(...)` package list from [Setup](#setup).
 
 CI installs `".[dev,cluster]"` plus `third_party/hnswlib` in editable mode. End-user installation is described in
 [docs/getting-started/installation.md](docs/getting-started/installation.md).

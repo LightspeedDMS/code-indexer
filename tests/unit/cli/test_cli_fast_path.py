@@ -4,11 +4,17 @@ These tests ensure the CLI startup time is minimized when daemon mode
 is enabled by avoiding heavy imports until absolutely necessary.
 """
 
+import ast
 import json
+import re
 import sys
 import time
 from pathlib import Path
 from unittest.mock import patch
+
+import pytest
+
+_REPO_ROOT = Path(__file__).resolve().parents[3]
 
 
 class TestQuickDaemonCheck:
@@ -483,3 +489,261 @@ class TestFallbackBehavior:
         # Assert - should have attempted fast path, then fallen back
         mock_execute.assert_called_once()
         mock_cli.assert_called_once()
+
+
+class TestInterpreterAndInstallGuards:
+    def test_unsupported_python_is_refused_with_version_and_interpreter(
+        self, monkeypatch, capsys
+    ):
+        from code_indexer.cli_fast_entry import main
+
+        monkeypatch.setattr(sys, "version_info", (3, 9, 25, "final", 0))
+        monkeypatch.setattr(sys, "argv", ["cidx", "--help"])
+
+        assert main() == 1
+        stderr = capsys.readouterr().err
+        assert "Python 3.9.25" in stderr
+        assert sys.executable in stderr
+        assert ">=3.10,<3.13" in stderr
+
+    def test_python_floor_matches_pyproject_requires_python(self):
+        from code_indexer import cli_install_guard
+
+        pyproject = (_REPO_ROOT / "pyproject.toml").read_text()
+        spec = re.search(r'(?m)^requires-python = "([^"]+)"', pyproject)
+        assert spec is not None
+        floor = re.search(r">=\s*(\d+)\.(\d+)", spec[1])
+        assert floor is not None
+
+        assert cli_install_guard.REQUIRES_PYTHON == spec[1]
+        assert cli_install_guard.MIN_PYTHON == (int(floor[1]), int(floor[2]))
+
+    # ^ hazard dropping the __future__ import => `X | None` annotations raise on 3.9; feature_version misses them
+    @pytest.mark.parametrize(
+        "module", ["__init__.py", "cli_fast_entry.py", "cli_install_guard.py"]
+    )
+    def test_cli_entry_path_parses_on_python_3_9(self, module):
+        source = (_REPO_ROOT / "src" / "code_indexer" / module).read_text()
+
+        tree = ast.parse(source, feature_version=(3, 9))
+
+        assert module == "__init__.py" or any(
+            isinstance(node, ast.ImportFrom)
+            and node.module == "__future__"
+            and any(alias.name == "annotations" for alias in node.names)
+            for node in tree.body
+        )
+
+    @pytest.mark.slow
+    @pytest.mark.parametrize(
+        "argv, daemon",
+        [
+            (["cidx", "--help"], False),
+            (["cidx", "--version"], False),
+            (["cidx", "query", "anything"], True),
+        ],
+        ids=["help-path", "slow-path", "daemon-fast-path"],
+    )
+    def test_missing_in_repo_distribution_names_the_reinstall_command(
+        self, tmp_path, argv, daemon
+    ):
+        if daemon:
+            (tmp_path / ".code-indexer").mkdir()
+            (tmp_path / ".code-indexer" / "config.json").write_text(
+                json.dumps({"daemon": {"enabled": True}})
+            )
+
+        result = _run_entry_without_module("cidx_sdk", argv, tmp_path)
+
+        assert result.returncode == 1
+        assert "cidx-sdk" in result.stderr
+        assert sys.executable in result.stderr
+        assert "-m pip install -e" in result.stderr
+        assert "packages/cidx-sdk" in result.stderr
+        assert "Traceback" not in result.stderr
+        assert "Daemon unavailable" not in result.stdout + result.stderr
+
+    def test_outside_a_checkout_the_message_reinstalls_the_running_release(
+        self, tmp_path
+    ):
+        from code_indexer import __version__
+        from code_indexer.cli_install_guard import (
+            missing_in_repo_distribution_message,
+        )
+
+        message = missing_in_repo_distribution_message(
+            ModuleNotFoundError(name="cidx_sdk.seams"),
+            package_dir=tmp_path / "site-packages" / "code_indexer",
+        )
+
+        assert message is not None
+        assert "'cidx-sdk'" in message
+        assert (
+            f"{sys.executable} -m pip install --force-reinstall "
+            '"code-indexer @ git+https://github.com/LightspeedDMS/code-indexer.git'
+            f'@v{__version__}"'
+        ) in message
+
+    @pytest.mark.slow
+    def test_missing_other_module_still_raises(self, tmp_path):
+        result = _run_entry_without_module("click", ["cidx", "--version"], tmp_path)
+
+        assert result.returncode == 1
+        assert "ModuleNotFoundError: No module named 'click'" in result.stderr
+        assert "pip install" not in result.stderr
+
+    @pytest.mark.slow
+    @pytest.mark.parametrize(
+        "argv, daemon",
+        [(["cidx", "--version"], False), (["cidx", "query", "anything"], True)],
+        ids=["slow-path", "daemon-fast-path"],
+    )
+    def test_failed_install_check_keeps_the_original_error(
+        self, tmp_path, argv, daemon
+    ):
+        checkout = _symlinked_checkout(tmp_path, "[tool.example]\nkey = 1\n")
+        work = tmp_path / "work"
+        (work / ".code-indexer").mkdir(parents=True)
+        if daemon:
+            (work / ".code-indexer" / "config.json").write_text(
+                json.dumps({"daemon": {"enabled": True}})
+            )
+
+        result = _run_entry_without_module(
+            "cidx_sdk", argv, work, pythonpath=checkout / "src"
+        )
+
+        assert result.returncode == 1
+        assert "ModuleNotFoundError: No module named 'cidx_sdk'" in result.stderr
+        assert (
+            result.stderr.count(
+                f"cidx: install check failed ({checkout / 'pyproject.toml'}): ValueError"
+            )
+            == 1
+        )
+        assert "pip install" not in result.stderr
+        assert ("Daemon unavailable" in result.stdout + result.stderr) is daemon
+
+    @pytest.mark.slow
+    def test_unknown_command_lists_uninstalled_in_repo_distributions(self, tmp_path):
+        checkout = _symlinked_checkout(
+            tmp_path,
+            "[project]\nname = 'example'\ndependencies = [\n"
+            '  "cidx-example-absent @ {root:uri}/packages/example-absent",\n]\n',
+        )
+        (checkout / "packages" / "example-absent").mkdir(parents=True)
+        work = tmp_path / "work"
+        work.mkdir()
+
+        result = _run_entry_without_module(
+            "cidx_example_absent",
+            ["cidx", "statu"],
+            work,
+            pythonpath=checkout / "src",
+        )
+
+        assert result.returncode == 2, result.stderr[-2000:]
+        assert "Error: No such command 'statu'." in result.stderr
+        assert (
+            "Note: these in-repo distributions are not installed for this "
+            "interpreter: cidx-example-absent. If the command comes from one of "
+            "them, reinstall:" in result.stderr
+        )
+        assert "-m pip install -e '.[dev]' packages/example-absent" in result.stderr
+
+    @pytest.mark.parametrize("in_checkout", [True, False])
+    def test_unknown_command_hint_is_none_when_nothing_is_missing_or_outside_a_checkout(
+        self, tmp_path, in_checkout
+    ):
+        from code_indexer.cli_install_guard import unknown_command_hint
+
+        package_dir = (
+            _symlinked_checkout(
+                tmp_path,
+                "[project]\nname = 'example'\ndependencies = [\n"
+                '  "cidx-sdk @ {root:uri}/packages/cidx-sdk",\n]\n',
+            )
+            / "src"
+            / "code_indexer"
+            if in_checkout
+            else tmp_path / "site-packages" / "code_indexer"
+        )
+
+        assert unknown_command_hint(package_dir) is None
+
+    def test_symlinked_checkout_root_keeps_the_reinstall_command(
+        self, tmp_path, capsys
+    ):
+        from code_indexer.cli_install_guard import (
+            checked_unknown_command_hint,
+            missing_in_repo_distribution_message,
+        )
+
+        checkout = _symlinked_checkout(
+            tmp_path,
+            "[project]\nname = 'example'\ndependencies = [\n"
+            '  "cidx-example-absent @ {root:uri}/packages/example-absent",\n]\n',
+        )
+        (checkout / "packages" / "example-absent").mkdir(parents=True)
+        link = tmp_path / "link"
+        link.symlink_to(checkout)
+        package_dir = link / "src" / "code_indexer"
+        expected = f"cd {checkout.resolve()} && "
+
+        hint = checked_unknown_command_hint(package_dir)
+        message = missing_in_repo_distribution_message(
+            ModuleNotFoundError(name="cidx_example_absent"), package_dir
+        )
+
+        assert "install check failed" not in capsys.readouterr().err
+        for text in (hint, message):
+            assert text is not None
+            assert expected in text
+            assert text.endswith("'.[dev]' packages/example-absent")
+
+
+def _symlinked_checkout(tmp_path, pyproject):
+    checkout = tmp_path / "checkout"
+    (checkout / "src").mkdir(parents=True)
+    (checkout / "src" / "code_indexer").symlink_to(_REPO_ROOT / "src" / "code_indexer")
+    (checkout / "pyproject.toml").write_text(pyproject)
+    return checkout
+
+
+_ENTRY_WITHOUT_MODULE = """
+import sys
+from importlib.abc import MetaPathFinder
+
+blocked = sys.argv[1]
+
+
+class Blocked(MetaPathFinder):
+    def find_spec(self, name, path=None, target=None):
+        if name == blocked or name.startswith(blocked + "."):
+            raise ModuleNotFoundError(f"No module named {name!r}", name=name)
+        return None
+
+
+sys.meta_path.insert(0, Blocked())
+sys.argv = sys.argv[2:]
+from code_indexer.cli_fast_entry import main
+
+sys.exit(main())
+"""
+
+
+def _run_entry_without_module(blocked, argv, cwd, pythonpath=None):
+    import os
+    import subprocess
+
+    env = dict(os.environ)
+    if pythonpath is not None:
+        env["PYTHONPATH"] = str(pythonpath)
+    return subprocess.run(
+        [sys.executable, "-c", _ENTRY_WITHOUT_MODULE, blocked, *argv],
+        cwd=cwd,
+        capture_output=True,
+        text=True,
+        timeout=60,
+        env=env,
+    )

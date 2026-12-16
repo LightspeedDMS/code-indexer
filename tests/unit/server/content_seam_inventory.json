@@ -575,6 +575,8 @@
 {"module": "cli_git.py", "function": "git_group", "op": ".group", "count": 1, "class": "not-repo", "baseline": true, "note": "click @group decorator"},
 {"module": "cli_help.py", "function": "help_group", "op": ".group", "count": 1, "class": "not-repo", "baseline": true, "note": "click @group decorator"},
 {"module": "cli_index.py", "function": "index_remote_group", "op": ".group", "count": 1, "class": "not-repo", "baseline": true, "note": "click @group decorator"},
+{"module": "cli_install_guard.py", "function": "_checkout_root", "op": ".is_file", "count": 1, "class": "not-repo", "baseline": false, "note": "cidx install/source checkout of __file__ (pyproject.toml probe for the reinstall command)"},
+{"module": "cli_install_guard.py", "function": "_checkout_root", "op": ".resolve", "count": 1, "class": "not-repo", "baseline": false, "note": "resolves the cidx install/source checkout root of __file__ (reinstall command)"},
 {"module": "cli_keys.py", "function": "keys_group", "op": ".group", "count": 1, "class": "not-repo", "baseline": true, "note": "click @group decorator"},
 {"module": "cli_temporal_watch_handler.py", "function": "TemporalWatchHandler.__init__", "op": ".exists", "count": 1, "class": "local-only", "baseline": true, "note": "built only by `cidx watch` (cli.py, cli_watch_helpers); the server's DaemonWatchManager builds GitAwareWatchHandler only"},
 {"module": "cli_temporal_watch_handler.py", "function": "TemporalWatchHandler._catch_up_temporal_index", "op": "git rev-list", "count": 1, "class": "local-only", "baseline": false, "note": "cidx watch temporal handler; watch is never run on the pod"},

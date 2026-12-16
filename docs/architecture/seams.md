@@ -119,7 +119,12 @@ from `tests/conftest.py`), so it resolves seams exactly as `pip install .`
 would. A child process gets the same through
 `cidx_testkit.registry.child_pythonpath`, which writes `*.dist-info` metadata
 for them. An editable install made before a distribution was added must be
-reinstalled (`pip install -e .`) for the CLI to resolve the new providers.
+reinstalled with the development install command in
+[CONTRIBUTING.md](../../CONTRIBUTING.md#setup) for the CLI to resolve the new
+providers. Until then, `cidx` prints that command when a distribution it
+imports at start is missing, and adds it as a note to click's "No such
+command" error when in-repo distributions are not installed. Other gaps are
+not detected: an installed but outdated package keeps running its old code.
 
 ## Conformance and guards
 

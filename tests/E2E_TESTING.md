@@ -180,9 +180,10 @@ jobs:
         python-version: '3.10'
     
     - name: Install dependencies
+      # Root plus every in-repo package; see CONTRIBUTING.md#setup
       run: |
-        pip install -e .
-        pip install pytest pytest-asyncio
+        python -m pip install -e ".[dev]" \
+          $(python src/code_indexer/server/auto_update/release_install.py pip-args --repo . | grep '^packages/')
     
     - name: Run E2E tests (without real API)
       run: |
@@ -245,7 +246,7 @@ python tests/e2e_test_setup.py
    ModuleNotFoundError: No module named 'code_indexer'
    ```
    - Run tests from the project root directory
-   - Ensure the package is installed: `pip install -e .`
+   - Ensure the package is installed with the setup command in [CONTRIBUTING.md](../CONTRIBUTING.md#setup)
 
 ### Debug Mode
 

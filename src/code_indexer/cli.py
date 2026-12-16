@@ -1715,6 +1715,23 @@ class ModeAwareGroup(click.Group):
 
         return feature_command(cmd_name)
 
+    # ^ why resolve_command, not get_command; get_command = None for a removed feature; test:test_uninstalled_server_and_cli_start_without_xray
+    def resolve_command(self, ctx, args):
+        try:
+            return super().resolve_command(ctx, args)
+        except click.UsageError as error:
+            if self is cli and args and not args[0].startswith("-"):
+                from code_indexer.cli_install_guard import (
+                    checked_unknown_command_hint,
+                )
+
+                hint = checked_unknown_command_hint()
+                if hint is not None:
+                    raise click.UsageError(
+                        f"{error.format_message()}\n{hint}", ctx=error.ctx
+                    ) from error
+            raise
+
     def list_commands(self, ctx):
         builtin = super().list_commands(ctx)
         if self is not cli:

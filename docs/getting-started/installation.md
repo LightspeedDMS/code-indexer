@@ -7,7 +7,7 @@ Installing the multi-user server is a separate procedure: see [Server deployment
 
 | Requirement | Detail |
 |-------------|--------|
-| Python | 3.9, 3.10, 3.11 or 3.12 (`requires-python = ">=3.9,<3.13"` in `pyproject.toml`). 3.13 is not supported. |
+| Python | 3.10, 3.11 or 3.12 (`requires-python = ">=3.10,<3.13"` in `pyproject.toml`). 3.9 and 3.13 are not supported. |
 | C/C++ compiler | Needed at install time: the `hnswlib` dependency is built from source from a fork (see below). Debian/Ubuntu: `sudo apt install build-essential python3-dev`. RHEL/Fedora: `sudo dnf install gcc gcc-c++ python3-devel`. macOS: `xcode-select --install`. |
 | git | Needed to install from the GitHub repository and for git-aware indexing. |
 | Embedding provider key | A VoyageAI key (`VOYAGE_API_KEY`) or a Cohere key (`CO_API_KEY`). Semantic indexing and semantic queries call the provider's HTTP API. See [Configuration](configuration.md#embedding-provider-keys). |
@@ -60,6 +60,8 @@ pipx install "code-indexer[cluster] @ git+https://github.com/LightspeedDMS/code-
   and orphan-repair methods CIDX uses. This is why a compiler is required. Background:
   [hnswlib custom build](../server/hnswlib-custom-build.md).
 - `tree-sitter` and `tree-sitter-languages` are core dependencies (used by X-Ray AST search).
+- `tokenizers` is held below 1.0 (`tokenizers>=0.13.0,<1`): VoyageAI token counting calls
+  `Tokenizer.no_truncation()`, which 1.0 removed.
 
 ## Verify the installation
 
@@ -106,7 +108,10 @@ pipx uninstall code-indexer
 |---------|---------------|
 | `cidx: command not found` after a pipx install | pipx's bin directory is not on `PATH`. Run `pipx ensurepath` and open a new shell. |
 | `Failed building wheel for hnswlib` | No C/C++ compiler or Python headers. Install the packages listed under Requirements and retry. |
-| pip refuses the package with a `Requires-Python` error | The interpreter is outside 3.9-3.12. Install with a supported interpreter, for example `pipx install --python python3.12 ...`. |
+| pip refuses the package with a `Requires-Python` error | The interpreter is outside 3.10-3.12. Install with a supported interpreter, for example `pipx install --python python3.12 ...`. |
+| `cidx: Python X.Y.Z is not supported; code-indexer requires Python >=3.10,<3.13.` | `cidx` was started with an interpreter older than 3.10 (the message names it on its `Interpreter:` line). Only the lower bound is checked: 3.13 and later are not supported either, but `cidx` does not refuse them. Reinstall with a supported interpreter, as in the previous row. |
+| `cidx: the in-repo distribution '<name>' is missing or out of date for this interpreter.` | The install predates a distribution that code-indexer now ships from `packages/` (for example `cidx-sdk`). From a development checkout, run the command the message prints (see [CONTRIBUTING.md](../../CONTRIBUTING.md#setup)). Otherwise the message prints a `pip install --force-reinstall` command for the running release (the `@vX.Y.Z` form from [Upgrade](#upgrade)), using the interpreter on the `Interpreter:` line. |
+| `Error: No such command '<name>'.` followed by `Note: these in-repo distributions are not installed for this interpreter: ...` | In a development checkout, some packages from `packages/` are not installed; the command may come from one of them (for example `cidx xray` needs `cidx-xray`). Run the command the note prints (see [CONTRIBUTING.md](../../CONTRIBUTING.md#setup)). |
 | `VOYAGE_API_KEY environment variable is required for VoyageAI.` | The key is not exported in the shell that runs `cidx`. CIDX does not read `.env` files. See [Configuration](configuration.md#embedding-provider-keys). |
 | `cidx teach-ai` fails with `Failed to load awareness template` | Known limitation: the templates under `prompts/ai_instructions/` are not included in an installed package, so `teach-ai` only works from a source checkout. See [teach-ai](teach-ai.md#known-limitation-source-checkout-required). |
 

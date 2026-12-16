@@ -10,11 +10,16 @@ Performance targets:
 - Standalone mode: ~1,200ms (no regression)
 """
 
+from __future__ import annotations
+
 import json
 import logging
 import sys
 from pathlib import Path
-from typing import Tuple, Optional
+from typing import TYPE_CHECKING, Tuple, Optional
+
+if TYPE_CHECKING:
+    import click
 
 logger = logging.getLogger(__name__)
 
@@ -154,6 +159,18 @@ def is_delegatable_command(command: str, args: list) -> bool:
     return command in delegatable
 
 
+def _import_full_cli(checked: Optional[str] = None) -> Optional[click.Group]:
+    try:
+        from .cli import cli
+    except ModuleNotFoundError as error:
+        from .cli_install_guard import report_missing_in_repo_distribution
+
+        if error.name == checked or not report_missing_in_repo_distribution(error):
+            raise
+        return None
+    return cli
+
+
 def main() -> int:
     """Optimized entry point with daemon fast path.
 
@@ -173,10 +190,19 @@ def main() -> int:
     Returns:
         Exit code (0 for success, non-zero for error)
     """
+    from .cli_install_guard import unsupported_python_message
+
+    unsupported = unsupported_python_message()
+    if unsupported is not None:
+        print(unsupported, file=sys.stderr)
+        return 1
+
     # Check for help flags FIRST (before daemon delegation)
     if "--help" in sys.argv or "-h" in sys.argv:
         # Always use full CLI for help (has all Click help text)
-        from .cli import cli
+        cli = _import_full_cli()
+        if cli is None:
+            return 1
 
         try:
             cli(obj={})
@@ -194,6 +220,7 @@ def main() -> int:
     command = sys.argv[1] if len(sys.argv) > 1 else None
     is_delegatable = command and is_delegatable_command(command, sys.argv)
 
+    checked_module: Optional[str] = None
     if is_daemon_mode and is_delegatable:
         # FAST PATH: Daemon delegation (~100ms startup)
         # Import ONLY what's needed for delegation
@@ -208,6 +235,12 @@ def main() -> int:
             # Fall through to slow path silently (no warning messages)
             pass
         except Exception as e:
+            if isinstance(e, ModuleNotFoundError):
+                from .cli_install_guard import report_missing_in_repo_distribution
+
+                if report_missing_in_repo_distribution(e):
+                    return 1
+                checked_module = e.name
             # Unexpected error - show warning and fall through
             from rich.console import Console
             from rich.markup import escape
@@ -218,7 +251,9 @@ def main() -> int:
             # Fall through to slow path
 
     # SLOW PATH: Full CLI (~1200ms startup, existing behavior)
-    from .cli import cli
+    cli = _import_full_cli(checked_module)
+    if cli is None:
+        return 1
 
     try:
         cli(obj={})
