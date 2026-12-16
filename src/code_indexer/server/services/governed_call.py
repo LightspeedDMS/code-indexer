@@ -20,6 +20,7 @@ wired by lifespan) to short-circuit provider calls on cache HITs (on-mode) or
 collect shadow measurements without altering the live path (shadow-mode).
 """
 
+import dataclasses
 import logging
 import random
 import struct
@@ -30,8 +31,12 @@ from typing import Any, Callable, Dict, List, Optional, Tuple, cast
 from code_indexer.server.services.coalescer_registry import (
     _digest_for_provider,
     get_coalescer_registry,
+    is_fallback_digest,
 )
 from code_indexer.server.services.config_service import get_config_service
+from code_indexer.server.services.request_embedding_memo import (
+    current_request_embedding_memo,
+)
 from code_indexer.server.services.embed_event_decision_table import (
     decide_role_and_outcome,
 )
@@ -88,6 +93,8 @@ class EmbeddingCacheMetadata:
     # normalized-length cap). Only the search event log reads it; the
     # embed-event emitter keeps reporting cache_mode/key_found as resolved.
     cache_not_consulted: bool = False
+    # ^ invariant memo reuse => no provider call and no cache read; no cache read => never a cache hit; #2386
+    request_memo_reuse: bool = False
 
     @property
     def cache_consulted(self) -> bool:
@@ -533,7 +540,51 @@ def _serve_with_cache(
         )
 
 
+def _request_memo_key(
+    provider: Any, text: str, embedding_purpose: Optional[str]
+) -> Optional[Tuple[str, str, str, Any]]:
+    if embedding_purpose != "query":
+        return None
+    digest = _digest_for_provider(provider)
+    if is_fallback_digest(digest):
+        return None
+    dimension = getattr(getattr(provider, "config", None), "default_dimension", None)
+    return (text, embedding_purpose, digest, dimension)
+
+
 def coalesced_query_embedding(
+    provider: Any,
+    text: str,
+    *,
+    embedding_purpose: Optional[str] = "query",
+    acquire_timeout: float = _GOVERNOR_ACQUIRE_TIMEOUT_SECS,
+    no_embedding_cache_shortcut: bool = False,
+    audit_ctx: Optional[Dict[str, Any]] = None,
+) -> Tuple[List[float], EmbeddingCacheMetadata]:
+    # ^ perf one send per provider config per request; see request_embedding_memo.py; #2386
+    def _embed() -> Tuple[List[float], EmbeddingCacheMetadata]:
+        return _coalesced_query_embedding_unmemoized(
+            provider,
+            text,
+            embedding_purpose=embedding_purpose,
+            acquire_timeout=acquire_timeout,
+            no_embedding_cache_shortcut=no_embedding_cache_shortcut,
+            audit_ctx=audit_ctx,
+        )
+
+    memo = current_request_embedding_memo()
+    key = None if memo is None else _request_memo_key(provider, text, embedding_purpose)
+    if memo is None or key is None:
+        return _embed()
+    (vector, meta), reused = memo.get_or_compute(key, _embed)
+    if not reused:
+        return vector, meta
+    return vector, dataclasses.replace(
+        meta, cache_not_consulted=True, request_memo_reuse=True
+    )
+
+
+def _coalesced_query_embedding_unmemoized(
     provider: Any,
     text: str,
     *,
@@ -679,8 +730,6 @@ def coalesced_query_embedding(
             # query with no cache key; mark "not consulted" on a copy so the
             # search event log records neither a hit nor a miss (embed-event
             # fields unchanged).
-            import dataclasses
-
             meta = dataclasses.replace(meta, cache_not_consulted=True)
         return cast(List[float], vec), meta
 

@@ -13,20 +13,15 @@ preserved intentionally to avoid behavioral changes during extraction.
 Refactoring is tracked separately.
 """
 
-from cidx_sdk import SearchAugmentRequest
 from cidx_sdk.tool_args import coerce_float, coerce_int
 
-from code_indexer.server.features.search_augmenters import (
-    active_search_augmenters,
-    run_search_augmenters,
-    wants_query_vector,
-)
+from code_indexer.server.features.search_augmenters import active_search_augmenters
 
 from code_indexer.server.services.served_index_cache import reads_served_indexes
 import logging
 import time
 from pathlib import Path
-from typing import Any, Dict, List, Optional
+from typing import Any, Dict, Optional
 
 from code_indexer.server.auth.user_manager import User
 from code_indexer.server.services.deactivation_query_drain import (
@@ -53,12 +48,12 @@ from ._shared import (
     _DEFAULT_SEARCH_LIMIT,
     _DEFAULT_SNIPPET_LINES,
     _apply_rerank_and_filter,
+    _augmenter_sections,
     _compute_effective_limit,
     _compute_rerank_limit,
     _enrich_results_with_category,
     _load_category_map,
 )
-from .query_vector import _compute_shared_query_vector
 
 logger = logging.getLogger("code_indexer.server.mcp.handlers.search")
 
@@ -361,6 +356,7 @@ def _search_global_repo(
     requested_limit = coerce_int(params.get("limit"), _DEFAULT_SEARCH_LIMIT)
     effective_limit = _compute_effective_limit(requested_limit, user)
     effective_limit = _compute_rerank_limit(params, requested_limit, effective_limit)
+    augmenters = active_search_augmenters(str(params.get("search_mode", "semantic")))
 
     # Bug #1804: out-param populated (before raise) only when every
     # dispatched embedding provider is unavailable -- lets this path
@@ -395,6 +391,17 @@ def _search_global_repo(
     response_results, rerank_meta = _apply_rerank_and_filter(
         response_results, params, requested_limit, repository_alias, user
     )
+    sections = (
+        _augmenter_sections(
+            augmenters,
+            params,
+            user,
+            requested_limit,
+            str(rerank_meta["reranker_status"]["status"]),
+        )
+        if augmenters
+        else {}
+    )
 
     return _mcp_response(
         {
@@ -403,6 +410,7 @@ def _search_global_repo(
                 "results": response_results,
                 "total_results": len(response_results),
                 "query_metadata": {
+                    **sections,
                     "query_text": params.get("query_text", ""),
                     "execution_time_ms": execution_time_ms,
                     "repositories_searched": 1,
@@ -440,48 +448,17 @@ def _search_activated_repo(params: Dict[str, Any], user: User) -> Dict[str, Any]
     """Handle search against an activated (non-global) repository.
 
     Extracted from search_code activated-repo branch (_legacy.py lines 636-791).
-
-    Story #883 Phase C: when a contributed search augmenter applies to the
-    search's mode (the memory feature's ``relevant_memories`` for
-    semantic/hybrid, while enabled), the Voyage embedding vector is computed
-    ONCE here via _compute_shared_query_vector and reused by both code search
-    (via precomputed_query_vector kwarg to query_user_repositories) and every
-    augmenter (``features/search_augmenters.py``). This guarantees exactly one
-    Voyage API call per semantic request regardless of whether a section is
-    added.
     """
     requested_limit = coerce_int(params.get("limit"), _DEFAULT_SEARCH_LIMIT)
     effective_limit = _compute_effective_limit(requested_limit, user)
     effective_limit = _compute_rerank_limit(params, requested_limit, effective_limit)
 
-    # Story #883 Phase C: compute the shared Voyage vector once when an active
-    # augmenter wants it. The same vector is threaded through to both code
-    # search and the augmenters so only one Voyage API call is made per request.
-    search_mode = params.get("search_mode", "semantic")
-    augmenters = active_search_augmenters(str(search_mode))
-    shared_query_vector: Optional[List[float]] = None
-    if augmenters:
-        if wants_query_vector(augmenters):
-            query_text = params.get("query_text", "") or ""
-            # Story #1108 (S4): thread per-request cache bypass into the
-            # shared embedding call so both code search and the augmenters
-            # honour the bypass flag without a second Voyage API call.
-            # Defect #1148 fix: _compute_shared_query_vector now returns (vector, digest).
-            # The activated-repo path is single-repo (no mixed-config fan-out), so the
-            # digest is not needed here — only the vector is extracted.
-            _shared_vec, _ = _compute_shared_query_vector(
-                str(query_text),
-                no_embedding_cache_shortcut=params.get(
-                    "no_embedding_cache_shortcut", False
-                ),
-            )
-            shared_query_vector = _shared_vec if _shared_vec else None
+    augmenters = active_search_augmenters(str(params.get("search_mode", "semantic")))
 
     kwargs = _build_search_kwargs(params, user, [], effective_limit)
     # query_user_repositories uses repository_alias, not user_repos
     del kwargs["user_repos"]
     kwargs["repository_alias"] = params.get("repository_alias")
-    kwargs["precomputed_query_vector"] = shared_query_vector
     # Bug #1804: out-param populated (before raise) only when every
     # dispatched embedding provider is unavailable -- lets this path
     # degrade gracefully instead of propagating the failure (epic #485).
@@ -551,21 +528,14 @@ def _search_activated_repo(params: Dict[str, Any], user: User) -> Dict[str, Any]
         for _ac4_key in ("preview_size_chars", "rows_capped"):
             if _ac4_key in rerank_meta:
                 qm[_ac4_key] = rerank_meta[_ac4_key]
-        # Story #883: the augmenters' sections (the memory feature's
-        # relevant_memories), each given the shared vector so no second
-        # Voyage API call is made.
         if augmenters:
             qm.update(
-                run_search_augmenters(
+                _augmenter_sections(
                     augmenters,
-                    SearchAugmentRequest(
-                        username=user.username,
-                        query_text=str(params.get("query_text") or ""),
-                        search_mode=str(search_mode),
-                        limit=requested_limit,
-                        query_vector=shared_query_vector or (),
-                        reranker_status=str(rerank_meta["reranker_status"]["status"]),
-                    ),
+                    params,
+                    user,
+                    requested_limit,
+                    str(rerank_meta["reranker_status"]["status"]),
                 )
             )
         # AC7 (Bug #1202): effective_search_mode and effective_query_strategy are

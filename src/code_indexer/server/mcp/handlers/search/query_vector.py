@@ -1,11 +1,5 @@
 """The shared query-vector helper for search handlers.
 
-The query embedding is computed once per request and shared by the code
-search fan-out (omni) and every contributed search augmenter
-(``features/search_augmenters.py``; the memory feature's
-``relevant_memories``). The memory retrieval itself moved into the
-cidx-memory feature (modular phase 4f).
-
 Domain module for search handlers. Part of the handlers package
 modularization (Story #496).
 
@@ -57,23 +51,8 @@ def _compute_shared_query_vector(
     query_text: str,
     no_embedding_cache_shortcut: bool = False,
 ) -> tuple:
-    """Compute the shared pre-fan-out query vector for omni semantic searches.
-
-    Defect #1148 fix: this function returns a 2-tuple
-    (vector: List[float], digest: str) so that the omni handler can propagate
-    the provider-config digest alongside the vector.  Per-repo searches in
-    _search_semantic_sync compare the digest against their own embedding-service
-    digest and only reuse the precomputed vector when they match — repos on a
-    different provider config embed via their own chokepoint (config-correct).
-
-    On failure: logs WARNING (Messi #13 anti-silent-failure) and returns
-    ([], "") so the caller can detect failure and fall back EXPLICITLY to
-    per-repo embedding (the fallback is observable in logs, not silent).
-
-    Returns:
-        (vector, digest) where vector is a non-empty List[float] and digest is
-        a non-empty str on success; ([], "") on any error.
-    """
+    # ^ invariant only caller = _shared._augmenter_sections for augmenters that wants_query_vector; omni no longer pre-embeds; #2386
+    # ^ invariant failure => one WARNING naming the exception type; result = ([], "")
     try:
         from code_indexer.config import VoyageAIConfig
         from code_indexer.services.voyage_ai import VoyageAIClient
@@ -124,10 +103,7 @@ def _compute_shared_query_vector(
         return (cast(List[float], vec), digest)
     except Exception as exc:
         logger.warning(
-            "Omni search: could not compute shared query vector — %s. "
-            "Falling back to per-repo embedding (each repo will embed via its "
-            "own provider chokepoint). This is an explicit fallback, not a "
-            "silent failure.",
-            exc,
+            "could not compute the query vector for search augmenters (%s)",
+            type(exc).__name__,
         )
         return ([], "")

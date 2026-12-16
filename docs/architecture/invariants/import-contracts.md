@@ -64,9 +64,11 @@ capability (`server/features/access_projection.py`) binds for the wiki feature. 
 must call its guard; a door that stops calling it keeps working, so tests of its normal behaviour do not notice.
 The wiki's doors are in the cidx-wiki distribution (`packages/features/cidx-wiki/.../server/routes.py`, `catalog_view.py`,
 `mcp/analytics.py`); their requirements are named from the repository root. Memory files (`memories/<id>.md`)
-are decided by the access-filtering service's memory scope rule (`filter_visible_memory_ids`), which the same
-capability binds as `visible_memory_ids`; the memory feature's search section
-(`packages/features/cidx-memory/.../server/retrieval.py`) asks it before any memory body is read. The dependency
+are decided by the access-filtering service's memory scope rule (`memory_frontmatter_visible`), which the same
+capability binds as `visible_memory_ids`, and, for search, as `rank_visible_memories` (through
+`server/services/memory_index_lookup.py`, before ranking) and `memory_admissible` (live re-check); the memory
+feature's search section (`packages/features/cidx-memory/.../server/retrieval.py`) asks them before any memory body
+is returned. The dependency
 map's MCP tools and web views (`packages/features/cidx-depmap/.../server/mcp/handlers.py`, `web/caller_view.py`)
 ask its `dependency_map_access`, which binds `resolve_meta_visibility` + `source_for_visibility`.
 

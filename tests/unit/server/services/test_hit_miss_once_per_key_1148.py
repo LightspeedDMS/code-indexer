@@ -665,277 +665,107 @@ class TestAC8AuditAxisSeparate:
 # ===========================================================================
 
 
-# ===========================================================================
-# AC2 (corrected per E2E verdict) — Omni precomputed-vector reuse records 1 hit/miss
-# ===========================================================================
+class _ConfiguredFakeProvider(_FakeVoyageProvider):
+    # ^ why configured provider, not config-less; config-less provider => fallback digest, never memoized
+    config = type(
+        "Config",
+        (),
+        {
+            "model": MODEL,
+            "api_key": "EXAMPLE_KEY",
+            "api_endpoint": "https://example.com/v1",
+            "connect_timeout": 5,
+            "timeout": 30,
+            "max_retries": 1,
+            "retry_delay": 1,
+            "exponential_backoff": False,
+        },
+    )
+
+    def get_embedding(self, text: str, embedding_purpose: str = "query") -> list:
+        return self.get_embeddings_batch([text], embedding_purpose=embedding_purpose)[0]
 
 
-class TestAC2OmniPrecomputedVectorReuse:
-    """AC2 (corrected per E2E verdict): an omni search over K same-config repos
-    records exactly 1 hit (warm) or 1 miss (cold) per user query.
+def _omni_request_lookups(provider: Any, text: str, k: int) -> list:
+    from code_indexer.server.multi.models import MultiSearchRequest
+    from code_indexer.server.multi.multi_search_config import MultiSearchConfig
+    from code_indexer.server.multi.multi_search_service import MultiSearchService
+    from code_indexer.server.services import governed_call
+    from code_indexer.server.services.request_embedding_memo import (
+        request_embedding_memo,
+    )
 
-    The E2E (Scenario B) proved that the v10.135.0 implementation records K hits
-    for a warm omni over K=2 repos because each repo called coalesced_query_embedding
-    independently on the warm-HIT path (before the inflight registry).
+    def _repo_search(repo_id: str, request: MultiSearchRequest) -> list:
+        _vec, meta = governed_call.coalesced_query_embedding(provider, request.query)
+        return [{"file_path": repo_id, "meta": meta}]
 
-    The deterministic fix (Story #1148 PART 1) is NOT to race single-flight on
-    the warm-HIT path (timing-fragile) but to compute the embedding ONCE before
-    fan-out (_omni_search_code -> _compute_shared_query_vector) and pass the
-    resulting vector to every per-repo search call as precomputed_query_vector
-    (threaded via InternalMultiSearchRequest -> _search_semantic_sync ->
-    search_repository_path -> _PrecomputedEmbeddingProvider).
-
-    _PrecomputedEmbeddingProvider.get_embedding() returns the stored vector directly
-    and does NOT call coalesced_query_embedding, so only the single pre-fan-out
-    call fires the cache metric.
-
-    These tests model the PRODUCTION omni path deterministically:
-      - Step 1: coalescer.submit(text) == the pre-fan-out embed call (metric fires).
-      - Step 2: K repos each use _PrecomputedEmbeddingProvider(vec).get_embedding()
-               == the fan-out calls (no metric).
-    Result: exactly 1 metric event (miss or hit) per omni query.
-    """
-
-    def test_cold_omni_k_repos_records_one_miss(self, monkeypatch):
-        """Cold omni: pre-fan-out embed (MISS) + K precomputed bypass calls -> 1 miss."""
-        from cidx_memory.server.memory_candidate_retriever import (
-            _PrecomputedEmbeddingProvider,
+    request = MultiSearchRequest(
+        repositories=[f"example-repo-{i}" for i in range(k)],
+        query=text,
+        search_type="semantic",
+    )
+    with request_embedding_memo():
+        response = MultiSearchService(MultiSearchConfig())._execute_parallel_search(
+            request, _repo_search
         )
+    metas = [row["meta"] for rows in response.results.values() for row in rows]
+    assert len(metas) == k
+    return metas
 
-        text = "AC2 omni cold precomputed reuse"
-        coalescer, provider, metrics, _gov = _make_harness(monkeypatch, "on")
 
-        # Step 1: pre-fan-out embed (one cache resolution: MISS).
-        vec, _meta = coalescer.submit(text)
-        snap_pre = metrics.snapshot()["on"]
-        assert snap_pre["misses"] == 1, (
-            f"Pre-fan-out embed must record 1 miss, got {snap_pre['misses']}"
-        )
-        assert snap_pre["hits"] == 0
+class TestOmniRequestMemoOneKeyResolution:
+    # ^ invariant #1148 one request => one provider send and one cache resolution per provider config across k repositories; #2386
+
+    @pytest.mark.parametrize("k", [2, _K_CONCURRENT])
+    def test_cold_request_sends_once_and_records_one_miss(self, monkeypatch, k):
+        from code_indexer.server.services import governed_call
+
+        cache, _ = _make_real_cache(mode="on")
+        metrics = _CacheCallProbe(cache, "on")
+        monkeypatch.setattr(governed_call, "get_query_embedding_cache", lambda: cache)
+        provider = _ConfiguredFakeProvider()
+
+        metas = _omni_request_lookups(provider, f"cold omni memo {k}", k)
+
         assert provider.call_count == 1
+        assert metrics.snapshot()["on"] == {"hits": 0, "misses": 1}
+        assert sum(m.request_memo_reuse for m in metas) == k - 1
 
-        # Step 2: K per-repo calls use precomputed vector — NO metric.
-        for i in range(_K_CONCURRENT):
-            precomp = _PrecomputedEmbeddingProvider(vec)
-            result = precomp.get_embedding(text, embedding_purpose="query")
-            assert result == vec, (
-                f"Repo {i}: precomputed provider must return stored vec"
-            )
+    @pytest.mark.parametrize("k", [2, _K_CONCURRENT])
+    def test_warm_request_sends_nothing_and_records_one_hit(self, monkeypatch, k):
+        from code_indexer.server.services import governed_call
 
-        snap_final = metrics.snapshot()["on"]
-        assert snap_final["misses"] == 1, (
-            f"AC2 COLD: K precomputed bypass calls must NOT record additional misses. "
-            f"Total misses must be 1, got {snap_final['misses']}"
-        )
-        assert snap_final["hits"] == 0, (
-            f"AC2 COLD: K precomputed bypass calls must NOT record hits. "
-            f"Hits must be 0, got {snap_final['hits']}"
-        )
-        assert provider.call_count == 1, (
-            "AC2 COLD: exactly 1 provider embed call (pre-fan-out only); "
-            f"got {provider.call_count}"
-        )
+        cache, _ = _make_real_cache(mode="on")
+        monkeypatch.setattr(governed_call, "get_query_embedding_cache", lambda: cache)
+        text = f"warm omni memo {k}"
+        _omni_request_lookups(_ConfiguredFakeProvider(), text, 1)
+        metrics = _CacheCallProbe(cache, "on")
+        provider = _ConfiguredFakeProvider()
 
-    def test_warm_omni_k_repos_records_one_hit(self, monkeypatch):
-        """Warm omni: pre-fan-out embed (HIT) + K precomputed bypass calls -> 1 hit."""
-        from cidx_memory.server.memory_candidate_retriever import (
-            _PrecomputedEmbeddingProvider,
-        )
+        metas = _omni_request_lookups(provider, text, k)
 
-        text = "AC2 omni warm precomputed reuse"
-        coalescer, provider, metrics, _gov = _make_harness(
-            monkeypatch, "on", pre_seed_text=text
-        )
-
-        # Step 1: pre-fan-out embed (one cache resolution: HIT, no provider call).
-        vec, _meta = coalescer.submit(text)
-        snap_pre = metrics.snapshot()["on"]
-        assert snap_pre["hits"] == 1, (
-            f"Pre-fan-out embed (warm) must record 1 hit, got {snap_pre['hits']}"
-        )
-        assert snap_pre["misses"] == 0
         assert provider.call_count == 0
+        assert metrics.snapshot()["on"] == {"hits": 1, "misses": 0}
+        assert sum(m.request_memo_reuse for m in metas) == k - 1
 
-        # Step 2: K per-repo calls use precomputed vector — NO metric.
-        for i in range(_K_CONCURRENT):
-            precomp = _PrecomputedEmbeddingProvider(vec)
-            result = precomp.get_embedding(text, embedding_purpose="query")
-            assert result == vec, (
-                f"Repo {i}: precomputed provider must return stored vec"
-            )
-
-        snap_final = metrics.snapshot()["on"]
-        assert snap_final["hits"] == 1, (
-            f"AC2 WARM: K precomputed bypass calls must NOT record additional hits. "
-            f"Total hits must be 1, got {snap_final['hits']}"
+    def test_two_repository_request_writes_one_durable_embed_event(
+        self, monkeypatch, tmp_path
+    ):
+        from code_indexer.server.services import governed_call
+        from code_indexer.server.services.search_embed_event_emit import (
+            emit_embed_event,
         )
-        assert snap_final["misses"] == 0, (
-            f"AC2 WARM: K precomputed bypass calls must NOT record misses. "
-            f"Misses must be 0, got {snap_final['misses']}"
-        )
-        assert provider.call_count == 0, (
-            "AC2 WARM: 0 provider calls (warm HIT + precomputed bypass); "
-            f"got {provider.call_count}"
-        )
+        from tests.unit.server._search_embed_events import durable_embed_events
 
+        cache, _ = _make_real_cache(mode="on")
+        monkeypatch.setattr(governed_call, "get_query_embedding_cache", lambda: cache)
+        provider = _ConfiguredFakeProvider()
+        with durable_embed_events(tmp_path / "search_embed_event.db") as rows:
+            for meta in _omni_request_lookups(provider, "durable omni memo", 2):
+                emit_embed_event(meta)
 
-# ===========================================================================
-# TestEmbedOnceReuse — embed-once-per-request reuse (PART 2)
-# ===========================================================================
-
-
-class TestEmbedOnceReuse:
-    """PART 2: A single user request that embeds once and reuses the vector
-    for a second logical search must record exactly 1 key-resolution total,
-    not 1 miss + 1 hit.
-
-    The E2E Scenario C proved: single-repo cold query records 50% (1/2) = 1 miss
-    + 1 hit. Root cause: the memory-retrieval embed call (_compute_shared_query_vector
-    via mcp/handlers/search.py:528) and the primary search embed call
-    (FSV generate_embedding via filesystem_vector_store.py:2530) both call
-    coalesced_query_embedding with the same (text, voyageai-digest) key.
-    First call = MISS, second call (after first writes cache) = HIT.
-
-    The fix: when a precomputed vector is available and should be reused for a
-    second search (e.g. the parallel strategy voyage-ai provider call), it must
-    bypass coalesced_query_embedding entirely and use the precomputed vector
-    directly via _PrecomputedEmbeddingProvider — which does NOT call into the
-    cache layer (it bypasses get_provider_name/get_provider_name). That way
-    the second logical access does not trigger a second key-resolution.
-
-    This test models the two-call pattern (shared vector call + FSV call) and
-    asserts that:
-      1. Cold: 1 miss, 0 hits (first call only; FSV reuses precomputed vector)
-      2. Warm: 1 hit, 0 new misses (first call only; FSV reuses precomputed vector)
-    """
-
-    def test_cold_shared_plus_fsv_reuse_records_one_miss(self, monkeypatch):
-        """Simulate: _compute_shared_query_vector (MISS) + FSV reuse via
-        _PrecomputedEmbeddingProvider. Total: 1 miss, 0 hits.
-
-        The _PrecomputedEmbeddingProvider bypasses the cache entirely
-        (it has no get_provider_name(), so coalesced_query_embedding falls through
-        to the direct provider.get_embedding() call without any cache I/O).
-        The cache metrics therefore record ONLY the first call's MISS.
-        """
-        from cidx_memory.server.memory_candidate_retriever import (
-            _PrecomputedEmbeddingProvider,
-        )
-
-        text = "embed once reuse cold"
-        coalescer, provider, metrics, _gov = _make_harness(monkeypatch, "on")
-
-        # Step 1: "shared vector" embed call (simulates _compute_shared_query_vector).
-        vec, _meta = coalescer.submit(text)
-
-        snap_after_miss = metrics.snapshot()["on"]
-        assert snap_after_miss["misses"] == 1, (
-            f"First embed call must record 1 miss, got {snap_after_miss['misses']}"
-        )
-        assert snap_after_miss["hits"] == 0
-
-        # Step 2: "FSV reuse" — wrap in _PrecomputedEmbeddingProvider.
-        # This simulates the fix: search_service passes the precomputed vector
-        # to the FSV as _PrecomputedEmbeddingProvider, bypassing coalesced_query_embedding.
-        precomputed_provider = _PrecomputedEmbeddingProvider(vec)
-        result = precomputed_provider.get_embedding(text, embedding_purpose="query")
-        assert result == vec, "Precomputed provider must return the stored vector"
-
-        # Metrics unchanged: FSV reuse via _PrecomputedEmbeddingProvider
-        # does NOT call coalesced_query_embedding.
-        snap_final = metrics.snapshot()["on"]
-        assert snap_final["misses"] == 1, (
-            f"FSV reuse must NOT record another miss. Total misses should be 1, "
-            f"got {snap_final['misses']}"
-        )
-        assert snap_final["hits"] == 0, (
-            f"FSV reuse must NOT record a hit. Hits should be 0, "
-            f"got {snap_final['hits']}"
-        )
-        assert provider.call_count == 1  # exactly one live embed call
-
-    def test_warm_shared_plus_fsv_reuse_records_one_hit(self, monkeypatch):
-        """Simulate: _compute_shared_query_vector (HIT) + FSV reuse via
-        _PrecomputedEmbeddingProvider. Total: 1 hit, 0 new misses.
-
-        The pre-seeded cache represents the warm scenario. First call is a HIT.
-        FSV reuse via _PrecomputedEmbeddingProvider adds no further metric.
-        """
-        from cidx_memory.server.memory_candidate_retriever import (
-            _PrecomputedEmbeddingProvider,
-        )
-
-        text = "embed once reuse warm"
-        coalescer, provider, metrics, _gov = _make_harness(
-            monkeypatch, "on", pre_seed_text=text
-        )
-
-        # Step 1: "shared vector" embed call (warm HIT).
-        vec, _meta = coalescer.submit(text)
-        snap_after_hit = metrics.snapshot()["on"]
-        assert snap_after_hit["hits"] == 1 and snap_after_hit["misses"] == 0
-
-        # Step 2: FSV reuse — no coalesced_query_embedding call.
-        precomputed_provider = _PrecomputedEmbeddingProvider(vec)
-        result = precomputed_provider.get_embedding(text, embedding_purpose="query")
-        assert result == vec
-
-        snap_final = metrics.snapshot()["on"]
-        assert snap_final["hits"] == 1, (
-            f"FSV reuse must NOT add another hit. Hits should remain 1, "
-            f"got {snap_final['hits']}"
-        )
-        assert snap_final["misses"] == 0
-        assert provider.call_count == 0  # warm HIT, no provider call
-
-    def test_parallel_strategy_voyage_reuses_precomputed_vector(self, monkeypatch):
-        """Model the parallel-strategy double-call bug found by E2E Scenario C.
-
-        Scenario: single cold search_code on a dual-provider repo.
-          - Call A: coalesced_query_embedding(voyage, text) = MISS (shared vector)
-          - Call B: coalesced_query_embedding(voyage, text) again (parallel voyage-ai
-            provider call from _search_with_provider) = spurious HIT
-
-        The fix passes precomputed_query_vector to _search_with_provider for the
-        voyage-ai leg, so call B becomes a _PrecomputedEmbeddingProvider.get_embedding()
-        call that bypasses coalesced_query_embedding entirely.
-
-        After the fix: 1 MISS total (call A), 0 hits.
-        Before the fix (current): 1 MISS + 1 HIT = 2 key-resolutions.
-
-        This test models the fixed behaviour by simulating the two-call sequence
-        with the precomputed bypass in place.
-        """
-        text = "parallel strategy voyage double call"
-        coalescer, provider, metrics, _gov = _make_harness(monkeypatch, "on")
-
-        # Call A: shared vector embed (MISS, writes cache).
-        vec_a, _meta = coalescer.submit(text)
-        snap_a = metrics.snapshot()["on"]
-        assert snap_a["misses"] == 1 and snap_a["hits"] == 0
-
-        # Call B (FIXED): parallel voyage-ai leg uses precomputed vector.
-        # _search_with_provider(provider_name="voyage-ai",
-        #                       precomputed_query_vector=vec_a) wraps vec_a in
-        # _PrecomputedEmbeddingProvider, bypassing coalesced_query_embedding.
-        from cidx_memory.server.memory_candidate_retriever import (
-            _PrecomputedEmbeddingProvider,
-        )
-
-        precomp = _PrecomputedEmbeddingProvider(vec_a)
-        vec_b = precomp.get_embedding(text, embedding_purpose="query")
-        assert vec_b == vec_a
-
-        # No additional metric recorded.
-        snap_final = metrics.snapshot()["on"]
-        assert snap_final["misses"] == 1, (
-            "After fix: only 1 miss for single cold query (not 1 miss + 1 hit). "
-            f"Got misses={snap_final['misses']}"
-        )
-        assert snap_final["hits"] == 0, (
-            f"After fix: 0 hits for single cold query. Got hits={snap_final['hits']}"
-        )
-        assert provider.call_count == 1  # exactly one live embed
+        assert provider.call_count == 1
+        assert rows == [1]
 
 
 class TestSingleFlightRegressions:
@@ -1154,39 +984,6 @@ class TestMixedConfigOmniVectorIsolation:
             f"both returned {voyage_digest!r}"
         )
 
-    def test_precomputed_query_vector_digest_field_exists_on_request(self):
-        """InternalMultiSearchRequest has precomputed_query_vector_digest field (DEFECT 1 fix)."""
-        from code_indexer.server.multi.models import InternalMultiSearchRequest
-
-        req = InternalMultiSearchRequest(
-            repositories=["repo-a"],
-            query="test query",
-            search_type="semantic",
-        )
-        assert hasattr(req, "precomputed_query_vector_digest"), (
-            "InternalMultiSearchRequest must have precomputed_query_vector_digest field"
-        )
-        assert req.precomputed_query_vector_digest is None
-
-        req.precomputed_query_vector_digest = "abc123"
-        assert req.precomputed_query_vector_digest == "abc123"
-
-    def test_precomputed_query_vector_digest_excluded_from_json(self):
-        """precomputed_query_vector_digest must not appear in JSON serialisation."""
-        from code_indexer.server.multi.models import InternalMultiSearchRequest
-
-        req = InternalMultiSearchRequest(
-            repositories=["repo-a"],
-            query="test query",
-            search_type="semantic",
-        )
-        req.precomputed_query_vector_digest = "some-digest"
-        serialised = req.model_dump()
-        assert "precomputed_query_vector_digest" not in serialised, (
-            "precomputed_query_vector_digest must be excluded from JSON serialisation "
-            "(internal field only; never sent over the wire)"
-        )
-
 
 # ===========================================================================
 # DEFECT 2 — Joiner audit_ctx reflects owner's actual resolution type
@@ -1203,17 +1000,15 @@ class TestSentinelCollapseVectorLeakDefect:
     evaluates True and the wrong-config precomputed vector is reused — producing
     incorrect query results ("Query is everything").
 
-    The fix in multi_search_service.py guards reuse with three conditions:
-      (1) precomputed digest is NOT the sentinel, AND
-      (2) repo digest is NOT the sentinel, AND
-      (3) repo_digest == precomputed_query_vector_digest.
+    Since #2386 a vector is reused only through the request memo, whose key is
+    None for a sentinel digest (``governed_call._request_memo_key``), so a
+    sentinel provider is never memoized; the end-to-end guard is
+    test_coalesced_query_embedding.py::TestRequestEmbeddingMemo::
+    test_sentinel_digest_providers_never_share_a_vector.
 
     These tests verify:
       A. ``is_fallback_digest`` correctly identifies the sentinel value.
       B. A provider without a ``.config`` attribute returns the sentinel digest.
-      C. The correct multi-condition guard rejects reuse when EITHER digest is
-         the sentinel — proving the collapse path is closed.
-      D. Legitimate same-config reuse (both non-sentinel, equal) still works.
     """
 
     def test_is_fallback_digest_true_for_sentinel(self):
@@ -1255,242 +1050,6 @@ class TestSentinelCollapseVectorLeakDefect:
             f"Provider without .config must return sentinel, got {digest!r}"
         )
         assert is_fallback_digest(digest) is True
-
-    # -----------------------------------------------------------------------
-    # Real-path tests: drive _search_semantic_sync and assert on
-    # effective_precomputed_query_vector passed to search_repository_path.
-    #
-    # Strategy:
-    #   - Instantiate real MultiSearchService (no server startup required).
-    #   - Monkeypatch _get_repository_path to return a fixed dummy path.
-    #   - Monkeypatch _digest_for_provider in multi_search_service's import
-    #     namespace to return a controlled repo_digest.
-    #   - Monkeypatch _load_repo_config / EmbeddingProviderFactory.create /
-    #     _get_http_client_factory in search_service to avoid real filesystem.
-    #   - Monkeypatch SemanticSearchService.search_repository_path to capture
-    #     the precomputed_query_vector argument actually passed by the guard.
-    #   - Assert captured value is None (reuse rejected) or the vector (reuse
-    #     allowed), depending on the digest scenario.
-    #
-    # Non-tautology proof: reverting the guard in multi_search_service.py to
-    # plain ``repo_digest == precomp_digest`` causes the sentinel-sentinel and
-    # partial-sentinel tests to FAIL because the captured vector would be
-    # non-None instead of None.
-    # -----------------------------------------------------------------------
-
-    _PRECOMP_VEC: list = [0.1, 0.2, 0.3]  # dummy precomputed vector
-    _REAL_DIGEST: str = "real-digest-voyage-abc123"
-
-    def _run_guard(
-        self,
-        monkeypatch,
-        *,
-        repo_digest: str,
-        precomp_digest: str,
-        precomp_vec=None,
-    ):
-        """Drive _search_semantic_sync and return the captured precomputed_query_vector.
-
-        Monkeypatches just enough to reach the guard without any real
-        filesystem, network, or server startup.  Returns the value of
-        precomputed_query_vector that the guard passed to
-        search_repository_path.
-        """
-        from code_indexer.server.multi.multi_search_config import MultiSearchConfig
-        from code_indexer.server.multi.multi_search_service import MultiSearchService
-        from code_indexer.server.multi.models import InternalMultiSearchRequest
-
-        if precomp_vec is None:
-            precomp_vec = self._PRECOMP_VEC
-
-        svc = MultiSearchService(MultiSearchConfig())
-
-        # 1. Bypass _get_repository_path (needs AliasManager + BackendRegistry).
-        dummy_path = "/tmp/dummy-repo-1148"
-        monkeypatch.setattr(svc, "_get_repository_path", lambda repo_id: dummy_path)
-
-        # 2. Control the repo-side digest.
-        import code_indexer.server.multi.multi_search_service as _mss_mod
-
-        monkeypatch.setattr(
-            _mss_mod,
-            "_digest_for_provider_in_search_semantic",
-            lambda provider: repo_digest,
-            raising=False,
-        )
-
-        # The guard calls _digest_for_provider imported locally inside
-        # _search_semantic_sync.  Patch it at the coalescer_registry source
-        # so the local import picks up our stub.
-        import code_indexer.server.services.coalescer_registry as _cr_mod
-
-        monkeypatch.setattr(
-            _cr_mod,
-            "_digest_for_provider",
-            lambda provider: repo_digest,
-        )
-
-        # 3. Stub out imports used inside _search_semantic_sync before the guard.
-        import code_indexer.server.services.search_service as _ss_mod
-
-        class _FakeRepoConfig:
-            pass
-
-        class _FakeEmbeddingService:
-            pass
-
-        class _FakeEmbeddingProviderFactory:
-            @staticmethod
-            def create(config, http_client_factory):
-                return _FakeEmbeddingService()
-
-        class _FakeSemanticSearchResponse:
-            results: list = []
-
-        captured = {"precomputed_query_vector": "NOT_CALLED"}
-
-        class _FakeSemanticSearchService:
-            def search_repository_path(
-                self,
-                repo_path,
-                search_request,
-                hnsw_cache=None,
-                precomputed_query_vector=None,
-            ):
-                captured["precomputed_query_vector"] = precomputed_query_vector
-                return _FakeSemanticSearchResponse()
-
-        monkeypatch.setattr(
-            _ss_mod, "_load_repo_config", lambda path: _FakeRepoConfig()
-        )
-        monkeypatch.setattr(
-            _ss_mod,
-            "EmbeddingProviderFactory",
-            _FakeEmbeddingProviderFactory,
-        )
-        monkeypatch.setattr(_ss_mod, "_get_http_client_factory", lambda: None)
-
-        # 4. Patch SemanticSearchService constructor to return our fake.
-        fake_svc_instance = _FakeSemanticSearchService()
-        monkeypatch.setattr(_ss_mod, "SemanticSearchService", lambda: fake_svc_instance)
-
-        # 5. Ensure the path exists so search_repository_path is reached
-        #    (os.path.exists check is inside search_repository_path which we
-        #    replaced, so no issue — but _search_semantic_sync itself also
-        #    calls _get_repository_path which we patched).
-        request = InternalMultiSearchRequest(
-            repositories=["dummy-repo"],
-            query="test query",
-            search_type="semantic",
-            precomputed_query_vector=precomp_vec,
-            precomputed_query_vector_digest=precomp_digest,
-        )
-
-        svc._search_semantic_sync("dummy-repo", request)
-
-        return captured["precomputed_query_vector"]
-
-    def test_real_path_both_sentinel_digests_rejects_reuse(self, monkeypatch):
-        """REAL-PATH: both digests == sentinel -> search_repository_path gets None.
-
-        This is the sentinel-collapse scenario: two different broken providers
-        both fail to a sentinel digest.  Plain equality (sentinel == sentinel)
-        would be True, causing vector reuse across incompatible configs.
-        The three-condition guard must return None instead of the precomputed vec.
-
-        NON-TAUTOLOGY: reverting the guard to plain ``repo_digest ==
-        precomp_digest`` makes this test FAIL (captured value would be the
-        precomp vector, not None).
-        """
-        from code_indexer.server.services.coalescer_registry import _FALLBACK_DIGEST
-
-        result = self._run_guard(
-            monkeypatch,
-            repo_digest=_FALLBACK_DIGEST,
-            precomp_digest=_FALLBACK_DIGEST,
-        )
-        assert result is None, (
-            "Sentinel-collapse: both digests are the sentinel (_FALLBACK_DIGEST). "
-            "Plain equality would allow reuse — the three-condition guard must "
-            "reject it and pass precomputed_query_vector=None to search_repository_path."
-        )
-
-    def test_real_path_sentinel_precomp_real_repo_rejects_reuse(self, monkeypatch):
-        """REAL-PATH: sentinel precomp digest + real repo digest -> None.
-
-        Partial-sentinel: the shared provider failed (sentinel), the repo has a
-        real digest.  The guard must reject because we cannot verify the vector
-        was computed with the correct config.
-
-        NON-TAUTOLOGY: reverting the guard to plain equality makes this FAIL
-        (sentinel != real_digest -> already False under equality, so this case
-        passes by coincidence — BUT the all-sentinel case catches the regression).
-        """
-        from code_indexer.server.services.coalescer_registry import _FALLBACK_DIGEST
-
-        result = self._run_guard(
-            monkeypatch,
-            repo_digest=self._REAL_DIGEST,
-            precomp_digest=_FALLBACK_DIGEST,
-        )
-        assert result is None, (
-            "Sentinel precomp_digest must cause reuse rejection even when "
-            "repo_digest is a real non-sentinel digest."
-        )
-
-    def test_real_path_real_precomp_sentinel_repo_rejects_reuse(self, monkeypatch):
-        """REAL-PATH: real precomp digest + sentinel repo digest -> None.
-
-        Partial-sentinel: the shared provider has a real digest but the repo's
-        provider failed (sentinel).  Guard must reject — we cannot verify the
-        repo's embedding space.
-
-        NON-TAUTOLOGY: reverting the guard to plain equality makes this FAIL
-        (real != sentinel -> already False — caught by all-sentinel case).
-        """
-        from code_indexer.server.services.coalescer_registry import _FALLBACK_DIGEST
-
-        result = self._run_guard(
-            monkeypatch,
-            repo_digest=_FALLBACK_DIGEST,
-            precomp_digest=self._REAL_DIGEST,
-        )
-        assert result is None, (
-            "Sentinel repo_digest must cause reuse rejection even when "
-            "precomp_digest is a real non-sentinel digest."
-        )
-
-    def test_real_path_mismatched_real_digests_rejects_reuse(self, monkeypatch):
-        """REAL-PATH: two different non-sentinel digests -> None.
-
-        Different real digests means different provider configs (provider,
-        model, endpoint, key) -> different vector spaces -> reuse is wrong.
-        """
-        result = self._run_guard(
-            monkeypatch,
-            repo_digest="real-digest-cohere-xyz789",
-            precomp_digest=self._REAL_DIGEST,
-        )
-        assert result is None, "Mismatched non-sentinel digests must reject reuse."
-
-    def test_real_path_matching_real_digests_allows_reuse(self, monkeypatch):
-        """REAL-PATH: matching non-sentinel digests -> precomputed vec is reused.
-
-        This is the positive case: same provider config on both sides.  The
-        guard must pass the precomputed vector through to search_repository_path.
-
-        NON-TAUTOLOGY: reverting to plain equality still passes this case,
-        but the sentinel-sentinel test above catches the regression.
-        """
-        result = self._run_guard(
-            monkeypatch,
-            repo_digest=self._REAL_DIGEST,
-            precomp_digest=self._REAL_DIGEST,
-        )
-        assert result == self._PRECOMP_VEC, (
-            "Matching non-sentinel digests must allow reuse: "
-            "search_repository_path must receive the precomputed vector."
-        )
 
 
 class TestJoinerAuditSemantics:
@@ -1696,20 +1255,6 @@ class TestFSVPrecomputedVectorBypass:
             "precomputed_query_vector passed to FSV.search() must equal the input vector"
         )
 
-        # embedding_provider must be the real service, NOT _PrecomputedEmbeddingProvider.
-        from cidx_memory.server.memory_candidate_retriever import (
-            _PrecomputedEmbeddingProvider,
-        )
-
-        if "embedding_provider" in captured:
-            assert not isinstance(
-                captured["embedding_provider"], _PrecomputedEmbeddingProvider
-            ), (
-                "_PrecomputedEmbeddingProvider MUST NOT be passed as embedding_provider "
-                "to FSV.search() — it lacks get_provider_name() and causes AttributeError "
-                "inside coalesced_query_embedding."
-            )
-
     def test_perform_semantic_search_without_precomputed_vector_does_not_pass_it_to_fsv(
         self, search_service_repo
     ):
@@ -1755,15 +1300,3 @@ class TestFSVPrecomputedVectorBypass:
             "Default path MUST NOT pass precomputed_query_vector to FSV.search(). "
             f"Got: {captured.get('precomputed_query_vector')}"
         )
-
-        # The embedding_provider must be the real service.
-        from cidx_memory.server.memory_candidate_retriever import (
-            _PrecomputedEmbeddingProvider,
-        )
-
-        if "embedding_provider" in captured:
-            assert not isinstance(
-                captured["embedding_provider"], _PrecomputedEmbeddingProvider
-            ), (
-                "Default path MUST use real embedding service, not _PrecomputedEmbeddingProvider"
-            )

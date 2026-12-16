@@ -206,6 +206,14 @@ def test_search_augmenter_contribution() -> None:
         query_vector=[0.1, 0.2],
     )
     assert request.query_vector == (0.1, 0.2)
+    assert request.repositories == ()
+    assert SearchAugmentRequest(
+        username="u",
+        query_text="q",
+        search_mode="semantic",
+        limit=5,
+        repositories=["example-repo-global", "other-repo"],
+    ).repositories == ("example-repo-global", "other-repo")
     assert augmenter.augment(request) == [{"memory_id": "u", "dims": 2}]
     with pytest.raises(InvalidManifestError):
         SearchAugmenterContribution(
@@ -236,7 +244,9 @@ def test_seam_helper_fails_loud_naming_the_seam() -> None:
     assert seam_entry_point_group("clone") == "code_indexer.clone_backend"
     with pytest.raises(SeamUnavailableError):
         seam_entry_point_group("no-such-seam")
-    assert require_seam_provider("git", "delegated", ["delegated-git"]) == "delegated-git"
+    assert (
+        require_seam_provider("git", "delegated", ["delegated-git"]) == "delegated-git"
+    )
 
 
 def test_known_capabilities_are_the_documented_set() -> None:

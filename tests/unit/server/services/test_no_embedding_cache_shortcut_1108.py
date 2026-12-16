@@ -582,36 +582,45 @@ class TestValueFlowQueryUserRepositories:
         )
 
 
-class TestValueFlowComputeSharedQueryVector:
-    """_search_activated_repo must pass no_embedding_cache_shortcut from params
-    into coalesced_query_embedding via _compute_shared_query_vector when the
-    memory-retrieval shared-vector path is active.
+class TestValueFlowMemoryLeg:
+    # ^ external VoyageAIClient, code search and the http client factory are the replaced boundaries; #2386 memory leg
 
-    Stubbed external deps (not system-under-test):
-    - VoyageAIClient: external network call
-    - _get_http_client_factory: reads app.state (not available in unit test)
-    - get_config_service: reads DB / runtime config
-    - app_module.semantic_query_manager: full backend search infrastructure
-    - app_module.activated_repo_manager: database access
-
-    _compute_shared_query_vector runs unmodified; the memory feature's search
-    section (which wants the shared vector) is installed and enabled.
-    """
-
-    def test_flag_reaches_coalesced_query_embedding_via_shared_vector(
-        self, monkeypatch
+    def test_flag_reaches_the_memory_legs_coalesced_query_embedding_via_the_request_memo(
+        self, monkeypatch, tmp_path
     ):
-        """When params has no_embedding_cache_shortcut=True and memory retrieval is
-        enabled, _search_activated_repo must call coalesced_query_embedding with
-        no_embedding_cache_shortcut=True (via _compute_shared_query_vector)."""
+        import json as _json
+
+        from code_indexer.global_repos.alias_manager import AliasManager
         from code_indexer.server.mcp.handlers import search as search_handler
         from code_indexer.server.services import governed_call as gc
+        from code_indexer.server.services.constants import CIDX_META_REPO_GLOBAL
+        from tests.unit.server._memory_catalog import publish_memory_catalog
 
+        golden = tmp_path / "golden-repos"
+        memory_path = "memories/" + "a" * 32 + ".md"
+
+        def write_files(root: Path) -> None:
+            (root / "memories").mkdir(parents=True)
+            (root / memory_path).write_text(
+                "---\nid: " + "a" * 32 + "\nscope: global\n---\nbody", encoding="utf-8"
+            )
+            config = {"codebase_dir": str(root), "embedding_provider": "voyage-ai"}
+            (root / ".code-indexer").mkdir()
+            (root / ".code-indexer" / "config.json").write_text(_json.dumps(config))
+
+        point = {"id": "p1", "vector": LIVE_VEC, "payload": {"path": memory_path}}
+        snapshot = publish_memory_catalog(
+            golden, "v_1", write_files, [point], "voyage-code-3"
+        )
+        (golden / "aliases").mkdir()
+        AliasManager(str(golden / "aliases")).create_alias(
+            CIDX_META_REPO_GLOBAL, str(snapshot)
+        )
         coalesce_calls: list = []
 
         def spy_coalesce(provider, text, *, no_embedding_cache_shortcut=False, **kw):
             coalesce_calls.append(no_embedding_cache_shortcut)
-            return LIVE_VEC
+            return LIVE_VEC, None
 
         monkeypatch.setattr(gc, "coalesced_query_embedding", spy_coalesce)
 
@@ -655,9 +664,22 @@ class TestValueFlowComputeSharedQueryVector:
             def query_user_repositories(self_, **kw):
                 return {"results": [], "total_results": 0, "query_metadata": {}}
 
+        class _AdminAccess:
+            def is_admin_user(self, username):
+                return True
+
+            def get_accessible_repos(self, username):
+                return set()
+
+            def filter_query_results(self, results, username):
+                return results
+
         class _FakeAppState:
             payload_cache = None
             http_client_factory = None
+            query_tracker = None
+            golden_repos_dir = str(golden)
+            access_filtering_service = _AdminAccess()
 
         class _FakeApp:
             state = _FakeAppState()
@@ -676,28 +698,26 @@ class TestValueFlowComputeSharedQueryVector:
             "repository_alias": "myrepo",
             "limit": 5,
         }
+        from datetime import datetime, timezone
 
-        class _FakeUser:
-            username = "alice"
+        from code_indexer.server.auth.user_manager import User, UserRole
 
-        # The memory section fails on the unset golden_repos_dir AFTER
-        # coalesced_query_embedding was called; the core logs it and answers
-        # without the section.
+        user = User(
+            username="alice",
+            password_hash="unused",
+            role=UserRole.NORMAL_USER,
+            created_at=datetime.now(timezone.utc),
+        )
         with (
             memory_search_section_installed(),
-            memory_context_installed(settings={"memory_retrieval_enabled": True}),
+            memory_context_installed(
+                _FakeApp(), settings={"memory_retrieval_enabled": True}
+            ),
         ):
-            search_handler._search_activated_repo(params, _FakeUser())
+            search_handler.search_code(params, user)
 
-        assert coalesce_calls, (
-            "coalesced_query_embedding was never called. "
-            "Check that search_mode=semantic + memory_retrieval_enabled=True "
-            "enters the shared-vector path in _search_activated_repo."
-        )
-        assert coalesce_calls[0] is True, (
-            f"no_embedding_cache_shortcut=True must be forwarded to coalesced_query_embedding "
-            f"via _compute_shared_query_vector, but captured: {coalesce_calls}"
-        )
+        # ^ invariant #1108 the caller's cache bypass reaches the #2386 memory leg's embedding
+        assert coalesce_calls == [True]
 
 
 # ---------------------------------------------------------------------------

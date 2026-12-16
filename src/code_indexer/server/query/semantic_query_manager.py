@@ -882,13 +882,6 @@ class SemanticQueryManager:
         _provider_completeness_out: Optional[Dict[str, Any]] = None,
         # #2047: a caller-supplied request-wide over-fetch time budget.
         extension_deadline: Optional[float] = None,
-        # Story #883 Phase C: reuse a pre-computed Voyage vector so the handler
-        # makes exactly ONE embedding API call per request (shared with memory retrieval).
-        # MUST remain the LAST parameter any existing caller passes
-        # positionally, to preserve positional-arg compatibility -- no
-        # caller in this codebase passes anything positionally beyond it
-        # today, so a new default-None param appended after it is safe.
-        precomputed_query_vector: Optional[List[float]] = None,
     ) -> Dict[str, Any]:
         """
         Perform semantic query on user's activated repositories.
@@ -915,9 +908,6 @@ class SemanticQueryManager:
             edit_distance: Fuzzy match tolerance level 0-3 (FTS-only)
             snippet_lines: Context lines around FTS matches 0-50 (FTS-only)
             regex: Interpret query as regex pattern (FTS-only, incompatible with fuzzy)
-            precomputed_query_vector: Optional Voyage embedding vector computed by the caller.
-                When supplied (Story #883 Phase C), the vector is reused by the semantic
-                search path so no duplicate Voyage API call is made.
 
         Returns:
             Dictionary with results, total_results, and query_metadata
@@ -1088,8 +1078,6 @@ class SemanticQueryManager:
                 score_fusion=score_fusion,
                 # Multi-provider routing (Story #593)
                 preferred_provider=preferred_provider,
-                # Story #883 Phase C: reuse pre-computed vector (no duplicate Voyage call)
-                precomputed_query_vector=precomputed_query_vector,
                 # Story #1108 (S4): per-request cache bypass
                 no_embedding_cache_shortcut=no_embedding_cache_shortcut,
                 # Story #1291 AC7/AC8: forward explicit embedder override
@@ -1381,8 +1369,6 @@ class SemanticQueryManager:
         score_fusion: Optional[str] = None,
         # Multi-provider routing (Story #593)
         preferred_provider: Optional[str] = None,
-        # Story #883 Phase C: reuse pre-computed Voyage vector (no duplicate API call)
-        precomputed_query_vector: Optional[List[float]] = None,
         # Story #1108 (S4): per-request bypass of the query-embedding cache read
         no_embedding_cache_shortcut: bool = False,
         # Story #1291 AC7/AC8: explicit embedder override for recall selection.
@@ -1643,8 +1629,17 @@ class SemanticQueryManager:
                     _tracking_alias,
                 )
 
+                from code_indexer.server.services.searched_scope import (
+                    note_searched_if_ran,
+                    searching_target,
+                )
+
                 # Catalog hits are projected for the caller here, before sort and limit.
-                with searching_resolved_repository(str(repo_alias)), _tracking:
+                with (
+                    searching_resolved_repository(str(repo_alias)),
+                    _tracking,
+                    searching_target() as _target_outcome,
+                ):
                     results = search_for_caller(
                         lambda k, mode, vector, text: self._search_single_repository(
                             repo_path,
@@ -1667,7 +1662,6 @@ class SemanticQueryManager:
                         rematch=_rematch,
                         merge=self._merge_hybrid_results,
                         budget_spent=lambda: extension_budget_spent(extension_deadline),
-                        query_vector=precomputed_query_vector,
                         no_embedding_cache_shortcut=no_embedding_cache_shortcut,
                         locations=_locations,
                     )
@@ -1688,6 +1682,11 @@ class SemanticQueryManager:
                         if isinstance(_row, QueryResult):
                             _row.activation_source_repos = [str(s) for s in _sources]
                 all_results.extend(results)
+                from code_indexer.server.services.cidx_meta_access.visibility import (
+                    meta_identity,
+                )
+
+                note_searched_if_ran(_target_outcome, *meta_identity(repo_info))
 
             except (TimeoutError, Exception) as e:
                 # #2109: a search timeout keeps its type end to end.

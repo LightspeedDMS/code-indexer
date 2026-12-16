@@ -280,6 +280,14 @@ class TTLCache(Generic[K, V]):
             if was_cached or in_flight:
                 self._counters["invalidate"] += 1
 
+    def invalidate_if_current(self, key: K, value: V) -> None:
+        # ^ invariant removes only while `value` is the cached object; no epoch bump => an in-flight reload stays fresh
+        with self._lock:
+            entry = self._store.get(key)
+            if entry is not None and entry[0] is value:
+                del self._store[key]
+                self._counters["invalidate"] += 1
+
     def clear(self) -> None:
         """Remove all entries. Counters are preserved for telemetry.
 

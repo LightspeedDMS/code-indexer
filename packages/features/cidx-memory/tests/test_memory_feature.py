@@ -5,7 +5,7 @@ from __future__ import annotations
 import re
 from pathlib import Path
 from types import SimpleNamespace
-from typing import Any, Dict, Iterator, List, Sequence, cast
+from typing import Any, Dict, Iterator, Sequence, cast
 from unittest.mock import patch
 
 import pytest
@@ -26,7 +26,6 @@ from cidx_memory.feature import (
     make_feature,
 )
 from cidx_memory.server import lifecycle, retrieval, routes, runtime
-from cidx_memory.server.memory_candidate_retriever import MemoryCandidate
 from cidx_sdk import (
     FeatureContext,
     ROUTER_AUTH_API,
@@ -78,18 +77,6 @@ class _Section:
 
     def subscribe(self, callback: Any) -> Any:
         return lambda: None
-
-
-class _Projection:
-    """An access projection that lets *visible* through and records calls."""
-
-    def __init__(self, visible: Sequence[str]) -> None:
-        self._visible = set(visible)
-        self.calls: List[Any] = []
-
-    def visible_memory_ids(self, viewer: str, memory_ids: Sequence[str]) -> List[str]:
-        self.calls.append((viewer, list(memory_ids)))
-        return [m for m in memory_ids if m in self._visible]
 
 
 def test_factory_returns_a_feature_named_memory() -> None:
@@ -156,7 +143,7 @@ def test_the_search_section_is_relevant_memories_for_semantic_modes() -> None:
     (augmenter,) = make_feature().search_augmenters()
     assert augmenter.key == "relevant_memories"
     assert augmenter.search_modes == ("semantic", "hybrid")
-    assert augmenter.wants_query_vector is True
+    assert augmenter.wants_query_vector is False
 
 
 def test_config_section_is_the_former_memory_retrieval_config() -> None:
@@ -187,30 +174,39 @@ def test_settings_are_read_from_the_config_capability(no_context_left: None) -> 
     assert retrieval.is_active() is False
 
 
-def test_visibility_is_the_access_projection(no_context_left: None) -> None:
-    candidates = [
-        MemoryCandidate(memory_id="a" * 32, hnsw_score=0.9),
-        MemoryCandidate(memory_id="b" * 32, hnsw_score=0.8),
-    ]
-    assert retrieval.visible_candidates(candidates, "example") == []
-    projection = _Projection(["b" * 32])
-    runtime.CONTEXT.install(_Context({ACCESS_PROJECTION: projection}))
-    visible = retrieval.visible_candidates(candidates, "example")
-    assert [c.memory_id for c in visible] == ["b" * 32]
-    assert projection.calls == [("example", ["a" * 32, "b" * 32])]
+class _EligibleProjection:
+    def __init__(self, eligible: Any) -> None:
+        self._eligible = eligible
+
+    def rank_visible_memories(
+        self, viewer: str, query_text: str, repositories: Sequence[str]
+    ) -> Any:
+        return self._eligible
 
 
-def test_no_section_outside_semantic_modes_or_without_a_vector(
+def test_section_omitted_when_lookup_unavailable_and_nudge_when_none_eligible(
     no_context_left: None,
 ) -> None:
+    request = SearchAugmentRequest(
+        username="example",
+        query_text="q",
+        search_mode="semantic",
+        limit=5,
+        repositories=("example-repo",),
+    )
+    assert retrieval.relevant_memories(request) is None
+    runtime.CONTEXT.install(_Context({ACCESS_PROJECTION: _EligibleProjection(None)}))
+    assert retrieval.relevant_memories(request) is None
+    runtime.CONTEXT.install(_Context({ACCESS_PROJECTION: _EligibleProjection([])}))
+    (nudge,) = cast(Sequence[Dict[str, Any]], retrieval.relevant_memories(request))
+    assert nudge["memory_id"] == "__empty_nudge__"
+
+
+def test_no_section_outside_semantic_modes(no_context_left: None) -> None:
     fts = SearchAugmentRequest(
         username="u", query_text="q", search_mode="fts", limit=5, query_vector=[0.1]
     )
-    no_vector = SearchAugmentRequest(
-        username="u", query_text="q", search_mode="semantic", limit=5
-    )
     assert retrieval.relevant_memories(fts) is None
-    assert retrieval.relevant_memories(no_vector) is None
 
 
 def test_startup_without_catalog_wiring_runs_no_store(no_context_left: None) -> None:

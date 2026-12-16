@@ -20,9 +20,11 @@ import re
 from pathlib import Path
 from typing import (
     TYPE_CHECKING,
+    AbstractSet,
     Any,
     Dict,
     List,
+    Mapping,
     NamedTuple,
     Optional,
     Protocol,
@@ -40,6 +42,7 @@ from .memory_io import (
     MemoryFileNotFoundError,
     read_memory_frontmatter,
 )
+from .repo_access_guard import normalize_repo_alias
 from ..models.api_models import MAX_CANDIDATE_LIMIT
 
 if TYPE_CHECKING:
@@ -47,6 +50,24 @@ if TYPE_CHECKING:
 
 # Memory files are named {uuid4().hex}.md — exactly 32 lowercase hex chars stem.
 _MEMORY_FILE_RE = re.compile(r"^[0-9a-f]{32}\.md$")
+
+
+def memory_frontmatter_visible(
+    frontmatter: Mapping[str, Any], accessible: Optional[AbstractSet[str]]
+) -> bool:
+    # ^ invariant accessible None = caller sees every repository; same rule as _read_memory_frontmatter_fresh
+    scope = frontmatter.get("scope")
+    referenced_repo = frontmatter.get("referenced_repo")
+    if scope not in ("global", "repo", "file"):
+        return False
+    if referenced_repo is not None and not isinstance(referenced_repo, str):
+        return False
+    if accessible is None or scope == "global":
+        return True
+    if not referenced_repo:
+        return False
+    return normalize_repo_alias(referenced_repo) in accessible
+
 
 logger = logging.getLogger(__name__)
 
@@ -546,34 +567,7 @@ class AccessFilteringService:
             )
             return False
 
-        scope = metadata.get("scope")
-        if scope == "global":
-            return True
-
-        # Fail closed for any unrecognised or missing scope value
-        if scope not in {"repo", "file"}:
-            logger.debug(
-                "filter_cidx_meta_files: memory %r has unrecognised scope %r — excluding",
-                memory_id,
-                scope,
-            )
-            return False
-
-        # scope in ("repo", "file"): check referenced_repo
-        referenced_repo = metadata.get("referenced_repo")
-        if not referenced_repo:
-            logger.debug(
-                "filter_cidx_meta_files: memory %r scope=%r missing referenced_repo — excluding",
-                memory_id,
-                scope,
-            )
-            return False
-
-        # Strip -global suffix to match stored repo names in access control
-        if referenced_repo.endswith("-global"):
-            referenced_repo = referenced_repo[: -len("-global")]
-
-        return referenced_repo in accessible
+        return memory_frontmatter_visible(metadata, accessible)
 
     def calculate_over_fetch_limit(self, requested_limit: int) -> int:
         """

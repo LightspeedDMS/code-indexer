@@ -760,3 +760,114 @@ class TestCQEThinShim3c:
         assert result == pytest.approx(CACHED_VEC_3C, abs=1e-4), (
             f"Direct fallback HIT must return cached vec, got {result}"
         )
+
+
+class _ConfiguredProvider:
+    def __init__(self, model: str) -> None:
+        from code_indexer.config import VoyageAIConfig
+
+        self.config = VoyageAIConfig(model=model)
+
+    def get_provider_name(self) -> str:
+        return "voyage-ai"
+
+
+class TestRequestEmbeddingMemo:
+    def _count_governed(self, monkeypatch) -> List[str]:
+        sent: List[str] = []
+
+        def _spy(provider, text, *, embedding_purpose="query", acquire_timeout=30.0):
+            sent.append(provider.config.model)
+            return SENTINEL_VEC
+
+        monkeypatch.setattr(governed_call, "governed_query_embedding", _spy)
+        return sent
+
+    def test_one_send_per_config_within_a_request(self, monkeypatch):
+        import contextvars
+        from concurrent.futures import ThreadPoolExecutor
+
+        from code_indexer.server.services.request_embedding_memo import (
+            request_embedding_memo,
+        )
+
+        sent = self._count_governed(monkeypatch)
+        code, other = _ConfiguredProvider("voyage-code-3"), _ConfiguredProvider("m2")
+        with request_embedding_memo():
+            first, _ = governed_call.coalesced_query_embedding(code, "q")
+            with ThreadPoolExecutor(max_workers=1) as pool:
+                again, meta = pool.submit(
+                    contextvars.copy_context().run,
+                    governed_call.coalesced_query_embedding,
+                    _ConfiguredProvider("voyage-code-3"),
+                    "q",
+                ).result()
+            governed_call.coalesced_query_embedding(other, "q")
+        assert sent == ["voyage-code-3", "m2"]
+        assert again == first and meta.request_memo_reuse is True
+
+    def test_sentinel_digest_providers_never_share_a_vector(self, monkeypatch):
+        from code_indexer.server.services.request_embedding_memo import (
+            request_embedding_memo,
+        )
+
+        sent: List[str] = []
+
+        def _spy(provider, text, *, embedding_purpose="query", acquire_timeout=30.0):
+            sent.append(provider.get_current_model())
+            return SENTINEL_VEC
+
+        monkeypatch.setattr(governed_call, "governed_query_embedding", _spy)
+
+        class _ConfigLess:
+            def __init__(self, model: str) -> None:
+                self._model = model
+
+            def get_provider_name(self) -> str:
+                return "voyage-ai"
+
+            def get_current_model(self) -> str:
+                return self._model
+
+        with request_embedding_memo():
+            for model in ("model-a", "model-b"):
+                _vec, meta = governed_call.coalesced_query_embedding(
+                    _ConfigLess(model), "q"
+                )
+                assert not meta.request_memo_reuse
+        assert sent == ["model-a", "model-b"]
+
+    def test_failed_send_is_not_retried_within_the_request(self, monkeypatch):
+        from code_indexer.server.services.request_embedding_memo import (
+            request_embedding_memo,
+        )
+
+        attempts: List[str] = []
+
+        def _failing(
+            provider, text, *, embedding_purpose="query", acquire_timeout=30.0
+        ):
+            attempts.append(text)
+            raise RuntimeError("provider down")
+
+        monkeypatch.setattr(governed_call, "governed_query_embedding", _failing)
+        with request_embedding_memo():
+            for _ in range(2):
+                with pytest.raises(RuntimeError):
+                    governed_call.coalesced_query_embedding(
+                        _ConfiguredProvider("voyage-code-3"), "q"
+                    )
+        assert len(attempts) == 1
+
+    def test_no_reuse_across_requests(self, monkeypatch):
+        from code_indexer.server.services.request_embedding_memo import (
+            request_embedding_memo,
+        )
+
+        sent = self._count_governed(monkeypatch)
+        for _ in range(2):
+            with request_embedding_memo():
+                governed_call.coalesced_query_embedding(
+                    _ConfiguredProvider("voyage-code-3"), "q"
+                )
+        assert len(sent) == 2

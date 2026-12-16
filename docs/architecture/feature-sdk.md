@@ -1,6 +1,6 @@
 # Feature SDK and Loader
 
-Status: phases 3 and 4a of the modular packaging plan (SDK 0.7 since phase 4f) (the modular end-state
+Status: phases 3 and 4a of the modular packaging plan (SDK 0.8 since the search augmenters gained the searched repositories) (the modular end-state
 and packaging designs under `plans/designs/`). This page describes what exists
 in the code today, and marks what is still only proposed.
 
@@ -8,7 +8,7 @@ in the code today, and marks what is still only proposed.
 
 | Piece | Where | State |
 |---|---|---|
-| `cidx-sdk` distribution (import name `cidx_sdk`) | `packages/cidx-sdk/` | Built, version 0.7.0, zero runtime dependencies |
+| `cidx-sdk` distribution (import name `cidx_sdk`) | `packages/cidx-sdk/` | Built, version 0.8.0, zero runtime dependencies |
 | Feature contract (`Feature`, `FeatureManifest`, contribution DTOs) | `cidx_sdk/feature.py` | Defined and validated |
 | Capability names, `FeatureContext` | `cidx_sdk/capabilities.py` | Every name provided by the core |
 | Capability Protocols | `cidx_sdk/capability_types.py` | One per name (`CAPABILITY_PROTOCOLS`) |
@@ -45,7 +45,7 @@ framework object (a FastAPI router, a Click command) the field is typed
 | `Feature` (Protocol), `BaseFeature` | The hooks; `BaseFeature` returns empty defaults |
 | `ToolContribution`, `RouterContribution`, `UiPageContribution`, `CliCommandContribution`, `ConfigSection`/`ConfigKey`, `Migration`, `BackgroundJob`, `HealthReport` | Hook return types |
 | `JobTypeContribution`, `IndexBuilderContribution` (`IndexBuildRequest`, `IndexBuildOutcome`), `WebQueryModeContribution` (`WebQueryRequest`, `WebQueryOutcome`) | Hook return types (0.5) |
-| `SearchAugmenterContribution` (`SearchAugmentRequest`) | Hook return type (0.7) |
+| `SearchAugmenterContribution` (`SearchAugmentRequest`) | Hook return type (0.7; `SearchAugmentRequest.repositories` 0.8) |
 | `FeatureContext` (Protocol), `KNOWN_CAPABILITIES` | What a feature receives at startup; capability names |
 | `CAPABILITY_PROTOCOLS` and the `*Capability` Protocols | The type of each capability (0.2) |
 | `CapabilitySlot` | Process-wide install slot (the kernel's interfaces use it) (0.2) |
@@ -101,8 +101,20 @@ shell navigation, for a page that keeps its own auth and URL), and
 argument reading the core's and the features' handlers share), and the config
 screen's presentation of a section: `ConfigKey.label` / `restart_required`
 and `ConfigSection.title` / `description`. An
-add-on built for `>=0.6,<0.7` is refused; cidx-xray, cidx-scip, cidx-wiki,
-cidx-memory and cidx-depmap pin `>=0.7,<0.8`.
+add-on built for `>=0.6,<0.7` is refused.
+
+0.8 is a MINOR bump (additions only): `SearchAugmentRequest.repositories`,
+the golden repositories this search answered from (an activated repository
+counts as its golden source, never its activation alias; a skipped or failed
+repository is not listed; empty when none answered), so a search augmenter can scope its
+section to the searched repositories; and
+`AccessProjectionCapability.rank_visible_memories` / `memory_admissible` (the
+catalog's published memories a caller may see in a search's scope, ranked
+against the query, and the live re-check of one memory file). The core
+now runs the augmenters on every semantic and hybrid `search_code`
+(`-global`, activated, and omni / list / wildcard searches, once per request).
+An add-on built for `>=0.7,<0.8` is refused; cidx-xray, cidx-scip, cidx-wiki,
+cidx-memory and cidx-depmap pin `>=0.8,<0.9`.
 
 Hooks are synchronous. The core calls them from a worker thread (or while the
 app is being built, before it serves requests), never on the event loop.
@@ -112,7 +124,7 @@ app is being built, before it serves requests), never on the event loop.
 ```toml
 [project]
 name = "cidx-example"
-dependencies = ["cidx-sdk>=0.7,<0.8"]
+dependencies = ["cidx-sdk>=0.8,<0.9"]
 
 [project.entry-points."code_indexer.features"]
 example = "cidx_example:make_feature"
@@ -208,7 +220,7 @@ naming it).
 | `search_events` | `record_search_event` on the app's search-event writer |
 | `health` | reports kept by the registry (per node, like all health input) |
 | `content_seam`, `regex_target`, `read_scope` | `kernel_wiring` server hosts |
-| `access_projection` | `features/access_projection.py`: the catalog access projection (cidx-meta), applied to a caller's view; one place, above the seam. `visible_memory_ids` is the access-filtering service's memory scope rule, `dependency_map_access` the dependency-map projection (0.7) |
+| `access_projection` | `features/access_projection.py`: the catalog access projection (cidx-meta), applied to a caller's view; one place, above the seam. `visible_memory_ids` is the access-filtering service's memory scope rule, `rank_visible_memories` / `memory_admissible` the memory lookup over the published catalog and its live re-check (0.8), `dependency_map_access` the dependency-map projection (0.7) |
 | `repository_events` | `features/repository_events.py`: listeners per process, told by the file and git write tools, write-mode exit, golden repository removal and rename; a listener's failure never fails the operation |
 | `snapshot_predicate` | `code_indexer.utils.snapshot_paths` |
 

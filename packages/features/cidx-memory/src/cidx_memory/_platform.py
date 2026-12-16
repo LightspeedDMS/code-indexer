@@ -23,8 +23,6 @@ Name                           Used for                                      Rep
 ``cidx_meta_content``          writes to a shared (delegated) catalog        the content writer seam
 ``capabilities``               ``content_seam_delegated`` and the            ``content_seam`` capability
                                ``SERVER_PLATFORM_HOST`` slot                 and SDK capabilities
-``FilesystemVectorStore``      the catalog's ``memories`` collection         an index-store/search
-                               (lazy)                                        capability
 ``request_cidx_meta_refresh``  the catalog refresh after a write (lazy)      a catalog-writes capability
 ``server_platform()``          the app state (golden repositories            SDK capabilities as each
                                directory, refresh scheduler, debouncer),     is added (see
@@ -53,14 +51,9 @@ if TYPE_CHECKING:
     from code_indexer.global_repos.meta_description_hook import (
         request_cidx_meta_refresh as request_cidx_meta_refresh,
     )
-    from code_indexer.storage.filesystem_vector_store import (
-        FilesystemVectorStore as FilesystemVectorStore,
-    )
 
-#: Names resolved on first use, so importing a light module of the feature
-#: never loads the vector store or the description hook.
+# ^ perf names resolved on first use => importing a light module never loads meta_description_hook
 _LAZY_NAMES: Dict[str, str] = {
-    "FilesystemVectorStore": "code_indexer.storage.filesystem_vector_store",
     "request_cidx_meta_refresh": "code_indexer.global_repos.meta_description_hook",
 }
 

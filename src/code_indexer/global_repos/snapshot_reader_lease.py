@@ -2,19 +2,23 @@
 
 from __future__ import annotations
 
+import contextlib
 import hashlib
 import json
+import logging
 import os
 import socket
 import threading
 import time
 import uuid
 from pathlib import Path
-from typing import Optional, Tuple
+from typing import Iterator, Optional, Set, Tuple
 
 from code_indexer.utils.never_indexed_paths import LEGACY_LEASE_DIRECTORY_NAME
 
 SNAPSHOT_READER_LEASE_TTL_SECONDS = 120.0
+
+logger = logging.getLogger(__name__)
 
 
 class LeaseDirectoryAmbiguousError(RuntimeError):
@@ -217,6 +221,74 @@ class SnapshotReaderLease:
                 self._path.unlink()
             except FileNotFoundError:
                 pass
+
+
+_RENEW_INTERVAL_SECONDS = SNAPSHOT_READER_LEASE_TTL_SECONDS / 3.0
+
+
+class _LeaseRenewer:
+    def __init__(self) -> None:
+        self._leases: Set[SnapshotReaderLease] = set()
+        self._lock = threading.Lock()
+        self._stop = threading.Event()
+        self._thread: Optional[threading.Thread] = None
+
+    def hold(self, lease: SnapshotReaderLease) -> None:
+        with self._lock:
+            self._leases.add(lease)
+            if self._thread is None:
+                thread = threading.Thread(
+                    target=self._run, name="SnapshotReaderLeaseRenewal", daemon=True
+                )
+                # ^ invariant _thread set only after start succeeds; a failed start => next hold() retries
+                thread.start()
+                self._thread = thread
+
+    def drop(self, lease: SnapshotReaderLease) -> None:
+        with self._lock:
+            self._leases.discard(lease)
+
+    def _run(self) -> None:
+        while not self._stop.wait(_RENEW_INTERVAL_SECONDS):
+            if not self._renew_held():
+                return
+
+    def _renew_held(self) -> bool:
+        # ^ invariant a tick with no lease held ends the thread; hold() starts a new one
+        with self._lock:
+            held = list(self._leases)
+            if not held:
+                self._thread = None
+                return False
+        for lease in held:
+            try:
+                lease.renew()
+            except Exception as exc:
+                # ^ hazard an escaping error => the thread dies while _thread stays set; leases then lapse
+                logger.warning(
+                    "Could not renew a snapshot reader lease (%s)",
+                    type(exc).__name__,
+                )
+        return True
+
+
+_RENEWER = _LeaseRenewer()
+
+
+@contextlib.contextmanager
+def held_snapshot_reader_lease(
+    snapshot_path: str, *, lease_root: Path
+) -> Iterator[SnapshotReaderLease]:
+    lease = SnapshotReaderLease(
+        snapshot_path, SNAPSHOT_READER_LEASE_TTL_SECONDS, lease_root=lease_root
+    )
+    lease.acquire()
+    try:
+        _RENEWER.hold(lease)
+        yield lease
+    finally:
+        _RENEWER.drop(lease)
+        lease.release()
 
 
 def snapshot_has_live_reader(snapshot_path: str, *, lease_root: Path) -> bool:

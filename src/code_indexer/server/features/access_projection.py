@@ -19,10 +19,34 @@ visibility resolver treats an unknown caller as restricted).
 
 from __future__ import annotations
 
+import logging
+import threading
 from pathlib import Path
-from typing import Any, Dict, FrozenSet, List, Mapping, Optional, Sequence
+from typing import (
+    Any,
+    Callable,
+    Dict,
+    FrozenSet,
+    List,
+    Mapping,
+    Optional,
+    Sequence,
+    Set,
+    Tuple,
+)
 
 from cidx_sdk.capability_types import CatalogArticleView, DependencyMapView
+
+from code_indexer.server.services.access_filtering_service import (
+    memory_frontmatter_visible,
+)
+from code_indexer.server.services.memory_index_lookup import (
+    MemoryLookupUnavailable,
+    NoPublishedCatalogSnapshot,
+    caller_accessible,
+    memory_in_scope,
+    ranked_visible_memories,
+)
 
 from code_indexer.server.services.cidx_meta_access import (
     is_catalog_request,
@@ -53,6 +77,30 @@ from code_indexer.server.services.cidx_meta_access.catalog_wiki import (
     served_seam_path,
 )
 from code_indexer.server.services.constants import is_internal_meta_repo
+
+logger = logging.getLogger(__name__)
+
+
+class _UnavailableReporter:
+    # ^ why per projection, not module state; INFO once per projection per reason; registry.py:CoreFeatureContext.capability caches one per feature per process
+    def __init__(self) -> None:
+        self._lock = threading.Lock()
+        self._quiet_reasons_logged: Set[str] = set()
+
+    def report(self, exc: Exception) -> None:
+        # ^ security reason = MemoryLookupUnavailable neutral text (fixed strings, no paths), else exception type; other text => may name a path
+        reason = (
+            str(exc) if isinstance(exc, MemoryLookupUnavailable) else type(exc).__name__
+        )
+        level = logging.WARNING
+        if isinstance(exc, NoPublishedCatalogSnapshot):
+            # ^ why INFO once per reason, not WARNING per search; fresh server until the first catalog swap; tests/e2e/log_audit_gate.py fails on WARNING
+            with self._lock:
+                if reason in self._quiet_reasons_logged:
+                    return
+                self._quiet_reasons_logged.add(reason)
+            level = logging.INFO
+        logger.log(level, "Memory lookup unavailable (%s); section omitted.", reason)
 
 
 class CoreCatalogArticleView:
@@ -124,6 +172,7 @@ class CoreAccessProjectionCapability:
 
     def __init__(self, app: Any) -> None:
         self._app = app
+        self._unavailable = _UnavailableReporter()
 
     def _is_catalog(self, alias: str, owner: Optional[str]) -> bool:
         if owner is None:
@@ -167,6 +216,32 @@ class CoreAccessProjectionCapability:
             access_service.filter_visible_memory_ids(list(memory_ids), viewer)
         )
         return [memory_id for memory_id in memory_ids if memory_id in visible]
+
+    def rank_visible_memories(
+        self, viewer: str, query_text: str, repositories: Sequence[str]
+    ) -> Optional[Sequence[Tuple[str, float]]]:
+        try:
+            return ranked_visible_memories(
+                self._app.state, viewer, query_text, repositories
+            )
+        except Exception as exc:
+            self._unavailable.report(exc)
+            return None
+
+    def memory_admissible(
+        self, viewer: str, repositories: Sequence[str]
+    ) -> Callable[[Mapping[str, Any]], bool]:
+        # ^ perf grant resolutions per call = 1; judge per memory => frontmatter and scope rule only
+        if getattr(self._app.state, "access_filtering_service", None) is None:
+            return lambda frontmatter: False
+        accessible = caller_accessible(self._app.state, viewer)
+
+        def judge(frontmatter: Mapping[str, Any]) -> bool:
+            return memory_frontmatter_visible(
+                frontmatter, accessible
+            ) and memory_in_scope(frontmatter, repositories)
+
+        return judge
 
     def dependency_map_access(
         self, viewer: str, map_dir: str

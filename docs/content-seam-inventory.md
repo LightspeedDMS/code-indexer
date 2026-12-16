@@ -23,10 +23,10 @@ uses the running server's backend selections, state paths, and mount information
 | repo-read | 0 |
 | repo-write | 0 |
 | cidx-state-in-repo | 989 |
-| migrated | 517 |
+| migrated | 518 |
 | refused | 8 |
 | local-only | 522 |
-| cidx-state | 974 |
+| cidx-state | 978 |
 | not-repo | 540 |
 
 ## Modules with open rows
@@ -35,7 +35,7 @@ uses the running server's backend selections, state paths, and mount information
 |---|---|---|---|---|
 | `backends/filesystem_backend.py` | 0 | 0 | 0 | 7 |
 | `cidx_depmap/server/lifecycle.py` | 0 | 0 | 0 | 5 |
-| `cidx_memory/server/memory_retrieval_pipeline.py` | 0 | 0 | 0 | 2 |
+| `cidx_memory/server/memory_retrieval_pipeline.py` | 0 | 0 | 0 | 1 |
 | `cidx_scip/cli.py` | 0 | 0 | 0 | 2 |
 | `cidx_scip/database/builder.py` | 0 | 0 | 0 | 3 |
 | `cidx_scip/database/migration.py` | 0 | 0 | 0 | 5 |
@@ -110,6 +110,7 @@ uses the running server's backend selections, state paths, and mount information
 | `server/services/hnsw_orphan_sweep/repair_executor.py` | 0 | 0 | 0 | 5 |
 | `server/services/index_freshness.py` | 0 | 0 | 0 | 3 |
 | `server/services/langfuse_trace_sync_service.py` | 0 | 0 | 0 | 1 |
+| `server/services/memory_index_lookup.py` | 0 | 0 | 0 | 1 |
 | `server/services/metadata_outbox/sinks.py` | 0 | 0 | 0 | 2 |
 | `server/services/metadata_reader.py` | 0 | 0 | 0 | 6 |
 | `server/services/provider_index_service.py` | 0 | 0 | 0 | 6 |

@@ -66,7 +66,7 @@ imports no feature code).
 
 | Hook | Contribution | Core consumer |
 |---|---|---|
-| `manifest` | `requires_sdk` `>=0.7,<0.8`, optional seam `scip`, capabilities config, storage, permissions, background_jobs | loader |
+| `manifest` | `requires_sdk` `>=0.8,<0.9`, optional seam `scip`, capabilities config, storage, permissions, background_jobs | loader |
 | `tools()` | the eleven `scip_*` tools, docs read from the wheel | `features/tools.py` |
 | `routers()` | `/scip/*`, `/api/scip/multi/*` (any authenticated caller), `/api/admin/scip-cleanup-*` (`manage_users`) | `features/web.py` |
 | `web_query_modes()` | the query page's `scip` mode | `features/query_modes.py`, `web/pages/query.py` |

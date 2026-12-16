@@ -170,6 +170,55 @@ class TestBug1767PartialFailureDegradation:
         assert metadata["degraded_repos"] == ["broken-repo"]
 
 
+@pytest.mark.parametrize(
+    "outcome, expected",
+    [
+        ("failed", ("healthy-golden",)),
+        ("zero-hits", ("healthy-golden", "broken-golden")),
+        ("skipped", ("healthy-golden",)),
+    ],
+)
+def test_searched_scope_holds_only_answered_targets(
+    manager, activated_repos_dir, outcome, expected
+):
+    from code_indexer.server.services.search_service import SemanticSearchService
+    from code_indexer.server.services.searched_scope import (
+        recording_searched_scope,
+    )
+
+    (Path(activated_repos_dir) / "alice" / "broken-repo").mkdir(parents=True)
+    real = SemanticSearchService.search_repository_path
+    healthy = _fake_search_repository_path(
+        "broken-repo" if outcome == "failed" else None
+    )
+
+    def _search(self, *, repo_path, **kwargs):
+        if Path(repo_path).name != "broken-repo" or outcome == "failed":
+            return healthy(self, repo_path=repo_path, **kwargs)
+        if outcome == "skipped":
+            # ^ invariant no `.code-indexer/` => real service skips the repository and returns no rows
+            return real(self, repo_path=repo_path, **kwargs)
+        response = healthy(self, repo_path=repo_path, **kwargs)
+        return response.model_copy(update={"results": [], "total": 0})
+
+    with (
+        recording_searched_scope() as scope,
+        patch(
+            "code_indexer.server.services.search_service.SemanticSearchService.search_repository_path",
+            _search,
+        ),
+    ):
+        manager.query_user_repositories(
+            username="alice",
+            query_text=_QUERY_TEXT,
+            limit=_QUERY_LIMIT,
+            query_strategy="primary_only",
+        )
+
+    # ^ invariant failed target => memory scope unchanged; zero-hit success => in memory scope; #2386
+    assert scope.names() == expected
+
+
 class TestBug1767PartialFailureLoggingAndBackwardCompat:
     """Logging behavior and the healthy-case backward-compatibility guard."""
 

@@ -294,6 +294,46 @@ def _configured_provider(monkeypatch: pytest.MonkeyPatch) -> Tuple[str, List[flo
     return _digest_for_provider(provider), provider._vector_for("rank29")
 
 
+@pytest.mark.parametrize("warm", [False, True])
+def test_mcp_omni_embeds_the_query_once_per_request_1148(
+    omni_env, monkeypatch, warm
+) -> None:
+    from code_indexer.server.services import governed_call
+    from tests.unit.server.query.extension_filter_env_2047 import (
+        RankedEmbeddingProvider,
+    )
+    from tests.unit.server.services.test_coalescer_cache_1147 import (
+        _make_real_cache,
+    )
+    from tests.unit.server.services.test_hit_miss_once_per_key_1148 import (
+        _CacheCallProbe,
+    )
+
+    _, repos = omni_env
+    _configured_provider(monkeypatch)
+    cache, _ = _make_real_cache(mode="on")
+    monkeypatch.setattr(governed_call, "get_query_embedding_cache", lambda: cache)
+    if warm:
+        _omni(repos, "semantic", VALUES)
+    sends: List[str] = []
+    real_vector = RankedEmbeddingProvider._vector_for
+
+    def sending(self: Any, text: str) -> List[float]:
+        sends.append(text)
+        return real_vector(self, text)
+
+    monkeypatch.setattr(RankedEmbeddingProvider, "_vector_for", sending)
+    probe = _CacheCallProbe(cache, "on")
+
+    body = _omni(repos, "semantic", VALUES)
+
+    assert body["success"] is True, body
+    # ^ invariant #1148 one omni request over k repositories = one send (cold) or one hit (warm)
+    assert sends == ([] if warm else [QUERY])
+    expected = {"hits": 1, "misses": 0} if warm else {"hits": 0, "misses": 1}
+    assert probe.snapshot()["on"] == expected
+
+
 def test_rest_multi_query_vector_is_computed_by_the_server(
     multi_client, monkeypatch
 ) -> None:

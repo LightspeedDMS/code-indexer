@@ -1,13 +1,5 @@
 """Consume ``search_augmenters()``: sections features add to code search.
 
-The MCP ``search_code`` handler (single-repository path,
-``mcp/handlers/search/repo_search.py``) asks :func:`active_search_augmenters`
-which contributed sections apply to the search's mode before it searches (so
-the query embedding is computed once, shared by the search and every
-augmenter), then hands each one the finished search through
-:func:`run_search_augmenters` and answers its section under
-``query_metadata[key]``. With no contributor the response has no such key.
-
 Process wiring, identical on every node (it follows ``enabled_features``),
 replaced as a whole whenever an app is built.
 """

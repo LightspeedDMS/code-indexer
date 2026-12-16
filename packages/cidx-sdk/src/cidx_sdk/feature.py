@@ -689,10 +689,16 @@ class SearchAugmentRequest:
         search_mode: the search's mode (one of the augmenter's
             ``search_modes``).
         limit: the result limit the caller asked for.
-        query_vector: the query's embedding, computed once by the core for the
-            search and every augmenter; empty when it could not be computed.
+        query_vector: the query's embedding, computed by the core only for an
+            augmenter that sets ``wants_query_vector``; empty otherwise or
+            when it could not be computed.
         reranker_status: the core reranker's status for this search
             (``"success"``, ``"disabled"``, ``"failed"``, ...).
+        repositories: the golden repositories this search answered from (a
+            ``-global`` alias without its suffix; an activated repository as
+            the golden repository it was activated from, never its activation
+            alias; a skipped or failed repository is not listed); empty when
+            none answered. Added in SDK 0.8.
     """
 
     username: str
@@ -701,9 +707,11 @@ class SearchAugmentRequest:
     limit: int
     query_vector: Sequence[float] = ()
     reranker_status: str = ""
+    repositories: Sequence[str] = ()
 
     def __post_init__(self) -> None:
         object.__setattr__(self, "query_vector", tuple(self.query_vector))
+        object.__setattr__(self, "repositories", tuple(self.repositories))
 
 
 @dataclass(frozen=True)

@@ -106,8 +106,9 @@ WHEN TO CALL THIS TOOL (trigger-driven - act on these):
 - You discover an architectural fact that a future agent would need to know
 
 Before calling, search existing memories on the topic (search_code with
-path_filter="cidx-meta/memories/*.md"). If a matching memory exists, call
-edit_memory instead of creating a duplicate.
+repository_alias="cidx-meta-global" and path_filter="memories/*.md"; the
+filter narrows the bounded semantic candidate window, so raise limit when a
+matching memory may rank lower). If a matching memory exists, call edit_memory instead of creating a duplicate.
 
 WHEN NOT TO CALL THIS TOOL:
 - You have a hunch but have not verified it against code or commits

@@ -221,7 +221,6 @@
   "cidx_memory._platform -> code_indexer.kernel.capabilities": 1,
   "cidx_memory._platform -> code_indexer.server.services.cidx_meta_content": 1,
   "cidx_memory._platform -> code_indexer.server.services.memory_io": 1,
-  "cidx_memory._platform -> code_indexer.storage.filesystem_vector_store": 1,
   "cidx_memory.server.memory_store_service -> code_indexer.global_repos.catalog_lock_holder": 1
  },
  "memory-feature-no-other-feature": {},

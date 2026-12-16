@@ -270,11 +270,90 @@ class TestMultiSearchServiceFunctionalityPreserved:
                 raise Exception("Repo not found")
             return [{"file_path": "test.py", "score": 0.9}]
 
-        with patch.object(service, "_search_single_repo_sync", side_effect=mock_search):
+        from code_indexer.server.services.searched_scope import (
+            recording_searched_scope,
+        )
+
+        with (
+            recording_searched_scope() as scope,
+            patch.object(service, "_search_single_repo_sync", side_effect=mock_search),
+        ):
             response = service.search(request)
 
+            # ^ invariant #2386 memory scope = repositories that answered; the failed one never counts
+            assert scope.names() == ("good_repo",)
             # Good repo should have results
             assert "good_repo" in response.results
             # Bad repo should have error
             assert response.errors is not None
             assert "bad_repo" in response.errors
+
+
+def _semantic_request(*repositories: str) -> MultiSearchRequest:
+    return MultiSearchRequest(
+        repositories=list(repositories),
+        query="test",
+        search_type="semantic",
+        limit=10,
+    )
+
+
+@pytest.mark.parametrize(
+    "outcome, expected",
+    [
+        ("skipped", ("good_repo",)),
+        ("timed-out", ("good_repo",)),
+        ("budget-stopped", ()),
+        ("zero-hits", ("good_repo", "other_repo")),
+    ],
+)
+def test_searched_scope_counts_only_targets_whose_search_ran(outcome, expected):
+    import code_indexer.server.multi.multi_search_service as mss
+    from code_indexer.server.services.searched_scope import (
+        note_target_skipped,
+        recording_searched_scope,
+    )
+
+    service = mss.MultiSearchService(
+        MultiSearchConfig(max_workers=5, query_timeout_seconds=30)
+    )
+
+    def search(repo_id, request):
+        if repo_id == "other_repo" and outcome == "skipped":
+            note_target_skipped()
+            return []
+        if repo_id == "other_repo" and outcome == "timed-out":
+            raise TimeoutError("search timed out")
+        if repo_id == "other_repo":
+            return []
+        return [{"file_path": "test.py", "score": 0.9}]
+
+    with (
+        recording_searched_scope() as scope,
+        patch.object(service, "_search_single_repo_sync", side_effect=search),
+        patch.object(
+            mss, "extension_budget_spent", lambda _: outcome == "budget-stopped"
+        ),
+    ):
+        service.search(_semantic_request("good_repo", "other_repo"))
+
+    # ^ invariant #2386 memory scope = targets whose search ran and was accepted
+    assert sorted(scope.names()) == sorted(expected)
+
+
+def test_a_worker_completing_on_its_own_records_no_scope():
+    from code_indexer.server.multi.multi_search_service import MultiSearchService
+    from code_indexer.server.services.searched_scope import recording_searched_scope
+
+    service = MultiSearchService(
+        MultiSearchConfig(max_workers=5, query_timeout_seconds=30)
+    )
+    with recording_searched_scope() as scope:
+        service._start_unless_budget_spent(
+            lambda repo_id, request: [{"file_path": "late.py", "score": 0.9}],
+            "late_repo",
+            _semantic_request("late_repo"),
+        )
+
+    # ^ invariant #2386 only the collector that accepts a result records it => a late completion never widens scope
+    assert scope.names() == ()

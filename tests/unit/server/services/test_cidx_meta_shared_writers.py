@@ -558,9 +558,7 @@ def test_memory_readers_read_the_shared_content(meta_world: MetaWorld) -> None:
     """Frontmatter reads (access filtering) and body hydration (retrieval)
     read through read_memory_file, so they see the shared memory -- the pod
     holds none."""
-    from cidx_memory.server.memory_retrieval_pipeline import (
-        _hydrate_memory_bodies,
-    )
+    from cidx_memory.server.retrieval import _read_live
     from code_indexer.server.services.memory_io import (
         read_memory_file,
         serialize_memory,
@@ -575,10 +573,8 @@ def test_memory_readers_read_the_shared_content(meta_world: MetaWorld) -> None:
         meta_world.pod_meta / "memories" / f"{memory_id}.md"
     )
     assert frontmatter == {"scope": "global"}
-    hydrated = _hydrate_memory_bodies(
-        [{"memory_id": memory_id}], str(meta_world.pod_meta)
-    )
-    assert hydrated == [{"memory_id": memory_id, "body": "the body"}]
+    hydrated = _read_live(memory_id, meta_world.pod_meta / "memories")
+    assert hydrated is not None and hydrated[1] == "the body"
 
 
 def test_memory_io_refuses_bytes_other_than_the_callers(

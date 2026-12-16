@@ -11,6 +11,7 @@ import pytest
 
 from code_indexer.storage.hnsw_index_manager import HNSWIndexManager
 from code_indexer.storage.shared.id_mapping_cache import (
+    read_id_mapping,
     reset_global_id_mapping_cache,
 )
 
@@ -111,6 +112,22 @@ def test_missing_metadata_falls_back_to_label_ids(tmp_path: Path) -> None:
     ids, _ = manager.query(index, vectors[0], tmp_path, k=1)
 
     assert ids == ["vec_0"]
+
+
+@pytest.mark.parametrize(
+    "content",
+    [
+        "[]",
+        '{"hnsw_index": []}',
+        '{"hnsw_index": {"id_mapping": []}}',
+        '{"hnsw_index": {"id_mapping": {"0": ["a"]}}}',
+    ],
+)
+def test_list_valued_metadata_reads_as_no_mapping(tmp_path: Path, content: str) -> None:
+    meta_file = tmp_path / "collection_meta.json"
+    meta_file.write_text(content)
+
+    assert read_id_mapping(meta_file) == {}
 
 
 @pytest.mark.skipif(os.geteuid() == 0, reason="root bypasses directory permissions")

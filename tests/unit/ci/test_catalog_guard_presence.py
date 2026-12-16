@@ -39,6 +39,7 @@ _KNOWN_GAPS = Path(__file__).with_name("catalog_guard_known_gaps.json")
 _FILE_DOORS = "server/services/cidx_meta_access/file_doors.py"
 _CATALOG_WIKI = "server/services/cidx_meta_access/catalog_wiki.py"
 _ACCESS_PROJECTION = "server/features/access_projection.py"
+_MEMORY_LOOKUP = "server/services/memory_index_lookup.py"
 _FILE_SERVICE = "server/services/file_service.py"
 #: Feature modules are named from the repository root ("packages/...").
 _WIKI_FEATURE = "packages/features/cidx-wiki/src/cidx_wiki/server"
@@ -188,16 +189,31 @@ REQUIRED: List[Requirement] = [
     # Wiki article analytics over the catalog (MCP wiki_article_analytics).
     *_calls(_WIKI_ANALYTICS, "_visible_views", "visible_article_views"),
     *_calls(_WIKI_ANALYTICS, "handle_wiki_article_analytics", "_visible_views"),
-    # Memory files (catalog memories/): the core capability binds the memory
-    # scope rule, and the memory feature's search section asks it before any
-    # body is read.
+    # ^ invariant memory scope rule = CoreAccessProjectionCapability.visible_memory_ids; returned memory file => re-checked; #2386
     *_calls(
         _ACCESS_PROJECTION,
         "CoreAccessProjectionCapability.visible_memory_ids",
         "filter_visible_memory_ids",
     ),
-    *_calls(_MEMORY_RETRIEVAL, "visible_candidates", "visible_memory_ids"),
-    *_calls(_MEMORY_RETRIEVAL, "relevant_memories", "visible_candidates"),
+    *[
+        Requirement(module, site, guard)
+        for module, site, guard in (
+            (
+                _ACCESS_PROJECTION,
+                "CoreAccessProjectionCapability.rank_visible_memories",
+                "ranked_visible_memories",
+            ),
+            (
+                _ACCESS_PROJECTION,
+                "CoreAccessProjectionCapability.memory_admissible",
+                "memory_frontmatter_visible",
+            ),
+            (_MEMORY_LOOKUP, "ranked_visible_memories", "eligible_paths"),
+            (_MEMORY_LOOKUP, "eligible_paths", "memory_frontmatter_visible"),
+        )
+    ],
+    *_calls(_MEMORY_RETRIEVAL, "relevant_memories", "rank_visible_memories"),
+    *_calls(_MEMORY_RETRIEVAL, "_hydrate", "memory_admissible"),
     # The dependency map (catalog dependency-map/): the core capability
     # binds the description/dependency-map projection, and every MCP tool
     # and web view of the dependency-map feature asks it for the caller.

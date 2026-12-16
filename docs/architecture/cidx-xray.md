@@ -74,7 +74,7 @@ composite cache (`services/governed_cache_composite.py`).
 
 | Hook | Contribution | Core consumer |
 |---|---|---|
-| `manifest` | `requires_sdk` `>=0.7,<0.8`, optional seam `xray`, required capabilities `CAPABILITIES_FOR_HANDLERS` (config, access_filter, permissions, background_jobs, payload_cache, search_events, telemetry, storage) | loader |
+| `manifest` | `requires_sdk` `>=0.8,<0.9`, optional seam `xray`, required capabilities `CAPABILITIES_FOR_HANDLERS` (config, access_filter, permissions, background_jobs, payload_cache, search_events, telemetry, storage) | loader |
 | `tools()` | the six tools above, docs read from the wheel; `xray_search`, `xray_explore` and `analyze_graph` declare `manages_own_timeout` (SDK 0.5) | `features/tools.py` (TOOL_REGISTRY, HANDLER_REGISTRY, doc loader); `features/dispatch_policy.py` (no generic MCP dispatch timeout) |
 | `job_types()` | `xray_search`, `xray_explore`, `xray_search_batch` hidden from the dashboard; batches carry no `repo_alias` (SDK 0.5) | `features/dispatch_policy.py` (dashboard, job manager) |
 | `routers()` | `POST /api/xray/search`, `POST /api/xray/search/batch`, prefix `/api/xray`, required permission `query_repos` | `features/web.py` (core authentication; a caller without `query_repos` gets the core's 403) |

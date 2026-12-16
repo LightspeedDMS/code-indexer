@@ -114,6 +114,26 @@ def test_the_vector_is_wanted_only_when_an_augmenter_wants_it() -> None:
     assert wants_query_vector([_augmenter("x"), _augmenter("y", wants_vector=False)])
 
 
+def test_query_vector_failure_logs_type_only(monkeypatch, caplog) -> None:
+    from code_indexer.server.mcp.handlers.search import query_vector
+    from code_indexer.server.services import search_service
+
+    def _raise() -> None:
+        raise RuntimeError("EXAMPLE_DETAIL")
+
+    monkeypatch.setattr(search_service, "_get_http_client_factory", _raise)
+    with caplog.at_level("WARNING", logger=query_vector.logger.name):
+        assert query_vector._compute_shared_query_vector("example") == ([], "")
+
+    messages = [
+        r.getMessage() for r in caplog.records if r.name == query_vector.logger.name
+    ]
+    assert messages == [
+        "could not compute the query vector for search augmenters (RuntimeError)"
+    ]
+    assert "EXAMPLE_DETAIL" not in caplog.text
+
+
 def test_two_features_answering_under_one_key_are_refused() -> None:
     with pytest.raises(FeatureLoadError, match="'same'"):
         install_feature_search_augmenters(

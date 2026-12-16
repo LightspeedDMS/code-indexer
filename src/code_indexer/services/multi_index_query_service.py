@@ -23,6 +23,8 @@ CRITICAL: Query vectorization must use the SAME model as indexing.
 Using mismatched models produces incorrect similarity scores.
 """
 
+import contextvars
+import functools
 import logging
 import time
 from pathlib import Path
@@ -502,26 +504,33 @@ class MultiIndexQueryService:
         with ThreadPoolExecutor(max_workers=2) as executor:
             futures = {}
 
+            # ^ invariant each leg runs in a copy of the caller's context => request embedding memo shared; #2386
             # Submit code_index query (always)
             code_future = executor.submit(
-                self._query_code_index,
-                query_text,
-                limit,
-                collection_name,
-                filter_conditions,
-                **code_kwargs,
+                contextvars.copy_context().run,
+                functools.partial(
+                    self._query_code_index,
+                    query_text,
+                    limit,
+                    collection_name,
+                    filter_conditions,
+                    **code_kwargs,
+                ),
             )
             futures[code_future] = "code"
 
             # Submit multimodal_index query (if exists)
             if has_multimodal:
                 multimodal_future = executor.submit(
-                    self._query_multimodal_index,
-                    query_text,
-                    limit,
-                    collection_name,
-                    filter_conditions,
-                    **multimodal_kwargs,
+                    contextvars.copy_context().run,
+                    functools.partial(
+                        self._query_multimodal_index,
+                        query_text,
+                        limit,
+                        collection_name,
+                        filter_conditions,
+                        **multimodal_kwargs,
+                    ),
                 )
                 futures[multimodal_future] = "multimodal"
 

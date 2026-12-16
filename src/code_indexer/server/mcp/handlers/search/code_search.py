@@ -23,6 +23,9 @@ from code_indexer.server.cache.handle_binding import reset_handle_binding
 from code_indexer.server.services.cidx_meta_access.cached_handles import (
     bind_catalog_handles,
 )
+from code_indexer.server.services.request_embedding_memo import (
+    request_embedding_memo,
+)
 from code_indexer.server.services.search_event_outcomes import failure_error_class
 from code_indexer.server.services.search_event_recording import (
     SearchOrigin,
@@ -279,12 +282,24 @@ def search_code(
             repository_alias = [repository_alias]
             params["repository_alias"] = repository_alias
 
-        if isinstance(repository_alias, list):
-            _result = _omni_search_code(params, user)
-        elif repository_alias and repository_alias.endswith("-global"):
-            _result = _search_global_repo(params, user, repository_alias)
-        else:
-            _result = _search_activated_repo(params, user)
+        from code_indexer.server.services.searched_scope import (
+            recording_searched_scope,
+        )
+
+        with (
+            request_embedding_memo(
+                no_embedding_cache_shortcut=bool(
+                    params.get("no_embedding_cache_shortcut", False)
+                )
+            ),
+            recording_searched_scope(),
+        ):
+            if isinstance(repository_alias, list):
+                _result = _omni_search_code(params, user)
+            elif repository_alias and repository_alias.endswith("-global"):
+                _result = _search_global_repo(params, user, repository_alias)
+            else:
+                _result = _search_activated_repo(params, user)
 
         # Bug #881 Phase 1 exit log: elapsed_ms and result_count for every call.
         # py-spy logging-lock fix (follow-up to Bug #1078): demoted INFO -> DEBUG

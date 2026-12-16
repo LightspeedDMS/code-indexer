@@ -22,7 +22,7 @@ import threading
 import time
 from concurrent.futures import TimeoutError, as_completed
 from pathlib import Path
-from typing import Callable, Dict, List, Any, Optional
+from typing import TYPE_CHECKING, Callable, Dict, List, Any, Optional, Tuple
 
 from .fair_lane_executor import FairLaneExecutor
 from .multi_search_config import MultiSearchConfig
@@ -46,6 +46,9 @@ from code_indexer.server.startup.search_backend_wiring import (
     active_search_backend,
 )
 from code_indexer.utils.subprocess_diagnostics import redact_url_credentials
+
+if TYPE_CHECKING:
+    from ..services.searched_scope import TargetOutcome
 
 logger = logging.getLogger(__name__)
 
@@ -218,12 +221,8 @@ class MultiSearchService:
         """
         start_time = time.time()
 
-        # #2047: ONE time budget for the whole request, computed HERE by the
-        # server (the public request has no such field, so a client value can
-        # never be used) and shared by every repository searched below. The
-        # validated request is copied field by field from its own type: a
-        # public request carries no internal fields; the server's own
-        # InternalMultiSearchRequest (MCP omni) keeps its query vector.
+        # ^ security time budget computed by the server once per request => shared by every repository; client value => never used; #2047
+        # ^ invariant validated request copied field by field from its own type; public request => no internal fields; models.py:InternalMultiSearchRequest
         from ..query.filtered_search import extension_overfetch_deadline
 
         fields = {name: getattr(request, name) for name in type(request).model_fields}
@@ -324,6 +323,7 @@ class MultiSearchService:
 
         from ..services.search_event_context import note_current_repositories
         from ..services.search_event_outcomes import repository_resolved
+        from ..services.searched_scope import note_searched_if_ran
 
         # Story #2117: repositories that resolved and then failed (an alias
         # that never resolved is a rejection and is not counted).
@@ -334,7 +334,10 @@ class MultiSearchService:
             repo_id = future_to_repo[future]
 
             try:
-                result = future.result(timeout=self.config.query_timeout_seconds)
+                result, outcome = future.result(
+                    timeout=self.config.query_timeout_seconds
+                )
+                note_searched_if_ran(outcome, repo_id)
                 if result:
                     repo_results[repo_id] = result
                 else:
@@ -405,7 +408,7 @@ class MultiSearchService:
         search_func: Callable[[str, MultiSearchRequest], List[Dict[str, Any]]],
         repo_id: str,
         request: MultiSearchRequest,
-    ) -> List[Dict[str, Any]]:
+    ) -> "Tuple[List[Dict[str, Any]], TargetOutcome]":
         """#2047: run one queued repository's search unless the request's
         shared time budget ran out before this task started (the pool runs
         at most max_workers searches at once, so later repositories start
@@ -419,8 +422,11 @@ class MultiSearchService:
 
         # Bug #2111: this worker runs in its own copied context; the cache
         # lookups its search makes are kept for repo_id's row.
-        with searching_repository(repo_id):
-            return search_func(repo_id, request)
+        from ..services.searched_scope import searching_target
+
+        with searching_repository(repo_id), searching_target() as outcome:
+            rows = search_func(repo_id, request)
+        return rows, outcome
 
     def _search_single_repo_sync(
         self, repo_id: str, request: MultiSearchRequest
@@ -534,69 +540,7 @@ class MultiSearchService:
             # Bug #881 Phase 3: pass hnsw_cache=None to prevent fan-out searches
             # from populating the global HNSW index cache and causing unbounded
             # memory growth when many repositories are searched concurrently.
-            # Story #1148 PART 1: pass precomputed_query_vector so the omni
-            # fan-out reuses ONE embedding computed before fan-out, avoiding
-            # K separate coalesced_query_embedding calls (K cache key-resolutions).
-            # Defect #1148 fix (mixed-config isolation): only reuse the precomputed
-            # vector when this repo's embedding service has the SAME provider-config
-            # digest as the one used to produce the vector.  A different digest
-            # (different provider, model, endpoint, or key) means different vector
-            # space / dimension — using the wrong vector would produce incorrect
-            # search results ("Query is everything").  Repos with a different digest
-            # receive None and embed via their own chokepoint with the correct config.
-            effective_precomputed: Optional[List[float]] = None
-            # Query vectors are computed by the server: only the server-built
-            # InternalMultiSearchRequest carries one.
-            server_vector: Optional[List[float]] = None
-            server_digest: Optional[str] = None
-            if isinstance(request, InternalMultiSearchRequest):
-                server_vector = request.precomputed_query_vector
-                server_digest = request.precomputed_query_vector_digest
-            if server_vector is not None and server_digest:
-                try:
-                    from code_indexer.server.services.search_service import (
-                        EmbeddingProviderFactory,
-                        _load_repo_config,
-                        _get_http_client_factory,
-                    )
-                    from code_indexer.server.services.coalescer_registry import (
-                        _digest_for_provider,
-                        is_fallback_digest,
-                    )
-
-                    repo_config = _load_repo_config(repo_path)
-                    repo_embedding_service = EmbeddingProviderFactory.create(
-                        config=repo_config,
-                        http_client_factory=_get_http_client_factory(),
-                    )
-                    repo_digest = _digest_for_provider(repo_embedding_service)
-                    precomp_digest = server_digest
-                    allow_reuse = (
-                        not is_fallback_digest(precomp_digest)
-                        and not is_fallback_digest(repo_digest)
-                        and repo_digest == precomp_digest
-                    )
-                    if allow_reuse:
-                        effective_precomputed = server_vector
-                    else:
-                        logger.debug(
-                            "multi_search: repo %s digest %s differs/sentinel — "
-                            "embedding via own provider (precomp digest %s)",
-                            repo_id,
-                            repo_digest[:12] if repo_digest else "",
-                            precomp_digest[:12] if precomp_digest else "",
-                        )
-                except Exception as _dex:  # noqa: BLE001
-                    # Digest comparison failed (config missing, factory unavailable,
-                    # etc.) — do NOT reuse the precomputed vector; let the repo embed
-                    # independently.  Logged at DEBUG; never breaks query path.
-                    logger.debug(
-                        "multi_search: digest comparison failed for repo %s (%s); "
-                        "embedding via own provider",
-                        repo_id,
-                        _dex,
-                    )
-
+            # ^ perf each repo embeds via its own provider; request memo => one send per config; #1148 #2386
             # #2047: the one shared semantic search (filters; file_extensions
             # pushed into ONE store query, so one index load per repository).
             # The per-repo limit may include access-filter over-fetch above
@@ -613,7 +557,6 @@ class MultiSearchService:
                 accuracy=request.accuracy,
                 no_embedding_cache_shortcut=request.no_embedding_cache_shortcut,
                 file_extensions=request.file_extensions,
-                precomputed_query_vector=effective_precomputed,
                 repo_path=repo_path,
                 # Bug #881: fan-out bypasses the cache by default; under cluster
                 # sharding an OWNED repo warms this pod's (shard-bounded) cache.

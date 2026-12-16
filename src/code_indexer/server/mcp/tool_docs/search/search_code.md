@@ -326,6 +326,11 @@ outputSchema:
             rows_capped:
               type: integer
               description: "AC4 (Bug #1202): Number of result rows where at least one field (code_snippet or match_text) exceeded preview_size_chars and was truncated. 0 means all fields fit within the threshold. Only present for fts/hybrid search modes when payload cache is active."
+            relevant_memories:
+              type: array
+              description: "Shared memories relevant to the query (semantic and hybrid modes only): memories you may see that are scope 'global' or name a repository this search answered, highest similarity first, each with memory_id, hnsw_score and its body (capped). When none qualifies, one entry with memory_id '__empty_nudge__' and is_nudge true invites you to create one. Omitted when memory retrieval is disabled or the memory lookup is unavailable (no published catalog index); FTS, regex and temporal searches never carry it."
+              items:
+                type: object
     error:
       type: string
       description: Error message (present when success=False)

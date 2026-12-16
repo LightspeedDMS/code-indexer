@@ -741,6 +741,12 @@ class PathIndex:
         return list(self._path_index.keys())
 
 
+# ^ why Any, not EmbeddingProvider; storage stays import-light (#1467), same as resolve_collection_name
+def collection_name_for_provider(embedding_provider: Any) -> str:
+    model_name: str = embedding_provider.get_current_model()
+    return model_name.replace("/", "_").replace(":", "_")
+
+
 class FilesystemVectorStore:
     """Filesystem-based vector storage with git-aware optimization.
 
@@ -7431,7 +7437,10 @@ class FilesystemVectorStore:
             audit_ctx: Dict[str, Any] = {}
         elif parallel_executor is not None:
             index_future = parallel_executor.submit(load_index)
-            embedding_future = parallel_executor.submit(generate_embedding)
+            # ^ hazard plain submit => worker loses request ContextVars; lost ContextVars => request embedding memo misses; #2386
+            embedding_future = parallel_executor.submit(
+                contextvars.copy_context().run, generate_embedding
+            )
             # .result() re-raises any sub-task exception in the caller's thread —
             # identical exception propagation to the `with` form below.
             hnsw_index, id_index, hnsw_load_ms, id_load_ms = index_future.result()
@@ -7455,7 +7464,10 @@ class FilesystemVectorStore:
             with ThreadPoolExecutor(max_workers=2) as executor:
                 # Submit both tasks
                 index_future = executor.submit(load_index)
-                embedding_future = executor.submit(generate_embedding)
+                # ^ hazard plain submit => worker loses request ContextVars; lost ContextVars => request embedding memo misses; #2386
+                embedding_future = executor.submit(
+                    contextvars.copy_context().run, generate_embedding
+                )
 
                 # Wait for both to complete and gather results
                 hnsw_index, id_index, hnsw_load_ms, id_load_ms = index_future.result()
@@ -8346,10 +8358,7 @@ class FilesystemVectorStore:
 
         Uses model name as collection name.
         """
-        model_name: str = embedding_provider.get_current_model()
-        # Replace special characters to make it filesystem-safe
-        safe_name: str = model_name.replace("/", "_").replace(":", "_")
-        return safe_name
+        return collection_name_for_provider(embedding_provider)
 
     def ensure_provider_aware_collection(
         self,

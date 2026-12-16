@@ -579,6 +579,23 @@ class AccessProjectionCapability(Protocol):
         cannot be decided. Each file's scope is read fresh. Added in 0.7."""
         ...
 
+    def rank_visible_memories(
+        self, viewer: str, query_text: str, repositories: Sequence[str]
+    ) -> Optional[Sequence[Tuple[str, float]]]:
+        """``(path, similarity)`` of the published memories *viewer* may see
+        that are ``global`` or name one of *repositories*, best chunk first;
+        ``[]`` when none is eligible, None when the lookup cannot run.
+        Added in 0.8."""
+        ...
+
+    def memory_admissible(
+        self, viewer: str, repositories: Sequence[str]
+    ) -> Callable[[Mapping[str, Any]], bool]:
+        """A judge of freshly read memory frontmatter for *viewer* and a
+        search of *repositories*; grants are resolved once, when this is
+        called. Added in 0.8."""
+        ...
+
     def dependency_map_access(self, viewer: str, map_dir: str) -> DependencyMapAccess:
         """*viewer*'s access to the dependency map in *map_dir* (a catalog
         ``dependency-map`` directory): the projected view for a restricted

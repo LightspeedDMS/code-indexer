@@ -477,6 +477,19 @@ def test_visible_memory_ids_hide_non_string_referenced_repo(
     assert service.filter_visible_memory_ids([MEMORY_ID_REPO], poweruser) == []
 
 
+@pytest.mark.parametrize("scope", ["global", "repo", "file"])
+@pytest.mark.parametrize("accessible", [None, frozenset({"my-repo"})])
+def test_shared_rule_rejects_non_string_referenced_repo_for_every_scope(
+    scope: str, accessible: Any
+) -> None:
+    from code_indexer.server.services.access_filtering_service import (
+        memory_frontmatter_visible,
+    )
+
+    frontmatter = {"scope": scope, "referenced_repo": 12345}
+    assert memory_frontmatter_visible(frontmatter, accessible) is False
+
+
 def test_visible_memory_ids_hide_everything_without_memories_dir(
     group_manager: GroupAccessManager,
     memories_dir: Path,

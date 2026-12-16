@@ -161,13 +161,20 @@ def build_corpus_repo(root: Path) -> Path:
 
 
 @contextmanager
-def ranked_store_search() -> Iterator[RankedEmbeddingProvider]:
+def ranked_store_search(
+    by_provider: Optional[Dict[str, RankedEmbeddingProvider]] = None,
+) -> Iterator[RankedEmbeddingProvider]:
     """Serve server-side semantic search from the real on-disk index; only
     the embedding-provider factory (external service) is replaced."""
     from code_indexer.server.fault_injection.null_factory import NullFaultFactory
     import code_indexer.server.app as app_module
 
     provider = RankedEmbeddingProvider()
+    routed = by_provider or {}
+
+    def create(*args: Any, **kwargs: Any) -> RankedEmbeddingProvider:
+        return routed.get(kwargs.get("provider_name") or "voyage-ai", provider)
+
     had_factory = hasattr(app_module.app.state, "http_client_factory")
     original_factory = getattr(app_module.app.state, "http_client_factory", None)
     app_module.app.state.http_client_factory = NullFaultFactory()
@@ -176,7 +183,7 @@ def ranked_store_search() -> Iterator[RankedEmbeddingProvider]:
             patch(
                 "code_indexer.server.services.search_service."
                 "EmbeddingProviderFactory.create",
-                return_value=provider,
+                side_effect=create,
             ),
             patch("code_indexer.server.app._server_hnsw_cache", None),
         ):

@@ -516,9 +516,6 @@ class TestMcpOmniConfiguredPerRepoCap:
                 patch.object(
                     access_svc, "filter_query_results", side_effect=lambda r, u: r
                 ),
-                patch(
-                    f"{omni}._compute_shared_query_vector", return_value=(None, None)
-                ),
                 patch(f"{omni}._get_wiki_enabled_repos", return_value=set()),
                 patch(f"{omni}._load_category_map", return_value={}),
                 patch.object(

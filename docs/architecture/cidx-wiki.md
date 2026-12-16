@@ -69,7 +69,7 @@ results (`mcp/handlers/_utils.py`, off while the feature is not loaded).
 
 | Hook | Contribution | Core consumer |
 |---|---|---|
-| `manifest` | `requires_sdk` `>=0.7,<0.8` (SDK 0.6 adds `access_projection`, `repository_events` and the router `auth`/`login_redirect`/`static_dir` fields); capabilities `config`, `permissions`, `access_projection`, `repository_events` | loader |
+| `manifest` | `requires_sdk` `>=0.8,<0.9` (SDK 0.6 adds `access_projection`, `repository_events` and the router `auth`/`login_redirect`/`static_dir` fields); capabilities `config`, `permissions`, `access_projection`, `repository_events` | loader |
 | `tools()` | `wiki_article_analytics`, doc from the wheel | `features/tools.py` |
 | `routers()` | 1. `/wiki` search routes (`auth="hybrid"`, 401); 2. `/wiki` pages and assets (`auth="hybrid"`, `login_redirect`, `static_dir` served at `/wiki/_static/`); 3. `/admin` wiki actions (`auth="hybrid"`, `manage_users`; each action also requires elevation, the admin session and its CSRF token) | `features/web.py` |
 | `config_section()` | runtime `enable_header_block_parsing`, `enable_article_number`, `enable_publication_status`, `enable_views_seeding` (all `true`), `metadata_display_order` (`""`) | `features/config.py`; shown and edited only in the generic Feature Settings block ("Wiki Configuration") |

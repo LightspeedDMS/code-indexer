@@ -132,6 +132,10 @@ def unrestricted_caller(username: str, access_service: Optional[_AdminLookup]) -
     )
 
 
+def memory_accessible(vis: MetaVisibility) -> set[str]:
+    return set(vis.visible) | {CIDX_META_REPO}
+
+
 def memory_visibility_fn(
     access_service: Optional["AccessFilteringService"], vis: MetaVisibility
 ) -> Callable[[str], bool]:
@@ -144,7 +148,7 @@ def memory_visibility_fn(
     if access_service is None:
         return lambda _memory_id: False
     service = access_service
-    accessible = set(vis.visible) | {CIDX_META_REPO}
+    accessible = memory_accessible(vis)
     return lambda memory_id: service.memory_visible_within(memory_id, accessible)
 
 

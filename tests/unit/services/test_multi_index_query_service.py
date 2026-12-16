@@ -469,6 +469,35 @@ class TestMultiIndexQueryService:
 
     # ========== NEW TESTS FOR PARALLEL EXECUTION (Story #65) ==========
 
+    def test_both_index_legs_run_in_the_callers_request_context(
+        self, project_root, mock_vector_store, mock_embedding_provider
+    ):
+        from code_indexer.server.services.request_embedding_memo import (
+            current_request_embedding_memo,
+            request_embedding_memo,
+        )
+
+        (project_root / ".code-indexer" / "index" / "voyage-multimodal-3").mkdir(
+            parents=True
+        )
+        seen = {}
+
+        def search(*args, **kwargs):
+            seen[kwargs.get("collection_name")] = current_request_embedding_memo()
+            return ([], {})
+
+        mock_vector_store.search.side_effect = search
+        service = MultiIndexQueryService(
+            project_root=project_root,
+            vector_store=mock_vector_store,
+            embedding_provider=mock_embedding_provider,
+        )
+        with request_embedding_memo() as memo:
+            service.query(query_text="q", limit=5, collection_name="code_index")
+
+        # ^ invariant #2386 both legs share the request memo => one provider send per request
+        assert seen == {"code_index": memo, "voyage-multimodal-3": memo}
+
     def test_parallel_query_execution_both_indexes_called_concurrently(
         self, project_root, mock_vector_store, mock_embedding_provider
     ):

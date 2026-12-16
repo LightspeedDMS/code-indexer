@@ -11,4 +11,6 @@ Seam Protocols, DTOs, errors and the seam resolver are in `cidx_sdk.seams`
 
 An add-on depends on `cidx-sdk` only, never on `code-indexer`. See
 `docs/architecture/feature-sdk.md` in the code-indexer repository for how the
-core loads features and what it does with each hook.
+core loads features and what it does with each hook, including the 0.8
+search augmenter contract (`SearchAugmentRequest.repositories`,
+`AccessProjectionCapability.rank_visible_memories` and `memory_admissible`).

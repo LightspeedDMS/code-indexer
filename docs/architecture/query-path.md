@@ -148,8 +148,12 @@ Every server query embedding goes through `coalesced_query_embedding(provider, t
 (`server/services/governed_call.py`). Its callers are `FilesystemVectorStore.search()`,
 `server/services/search_service.py`, `services/temporal/temporal_search_service.py`,
 `services/temporal/temporal_fusion_dispatch.py`, `server/mcp/handlers/search/query_vector.py` (the per-request vector
-shared with the memory feature's section) and `server/services/cidx_meta_access/catalog_search.py`. All use
-`embedding_purpose="query"` (the default). Cohere maps it to `input_type="search_query"`. For standard VoyageAI models no
+for search sections that ask for one), `server/services/memory_index_lookup.py` (the memory lookup) and
+`server/services/cidx_meta_access/catalog_search.py`. All use `embedding_purpose="query"` (the default). Inside
+`search_code` a request memo (`server/services/request_embedding_memo.py`) answers a repeated query-purpose lookup
+for the same provider configuration without a cache or provider call, so one request pays at most one send per
+configuration (omni repositories and the memory lookup included); the send writes its one `search_embed_event`
+row (the memory lookup's send included), and a memo reuse records neither a cache hit nor a miss. Cohere maps it to `input_type="search_query"`. For standard VoyageAI models no
 `input_type` is sent; for `voyage-context-4` a query-purpose batch is sent to the contextualized embeddings endpoint
 with `input_type="query"` (`_CONTEXTUAL_QUERY_MODELS`, `services/voyage_ai.py`).
 

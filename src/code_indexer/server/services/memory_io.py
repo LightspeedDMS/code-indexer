@@ -29,6 +29,10 @@ class MemoryFileNotFoundError(FileNotFoundError):
     """Raised when a memory file is requested but does not exist."""
 
 
+class MemoryFileTooLargeError(ValueError):
+    pass
+
+
 class MemoryFileCorruptError(ValueError):
     """Raised when a memory file cannot be parsed (bad YAML, missing ---, etc.)."""
 
@@ -121,7 +125,9 @@ def deserialize_memory(raw: str) -> Tuple[Dict[str, Any], str]:
     return fm, body
 
 
-def read_memory_file(path: Path) -> Tuple[Dict[str, Any], str, str]:
+def read_memory_file(
+    path: Path, *, max_bytes: Optional[int] = None
+) -> Tuple[Dict[str, Any], str, str]:
     """Read a memory file from disk.
 
     Returns (frontmatter_dict, body, content_hash).
@@ -139,14 +145,21 @@ def read_memory_file(path: Path) -> Tuple[Dict[str, Any], str, str]:
 
     shared = cidx_meta_content.shared_cidx_meta_for(path)
     if shared is not None:
+        # ^ hazard delegated content seam has no size or ranged read => whole fetch, max_bytes checked before parsing; cidx_meta_content.py:SharedCidxMeta
         try:
             raw_bytes = shared.read_bytes(path)
         except FileNotFoundError:
             raise MemoryFileNotFoundError(f"Memory file not found: {path}") from None
     elif not path.exists():
         raise MemoryFileNotFoundError(f"Memory file not found: {path}")
-    else:
+    elif max_bytes is None:
         raw_bytes = path.read_bytes()
+    else:
+        with open(path, "rb") as handle:
+            raw_bytes = handle.read(max_bytes + 1)
+    # ^ invariant the bound is the whole file's bytes, checked before decoding or parsing; #2386
+    if max_bytes is not None and len(raw_bytes) > max_bytes:
+        raise MemoryFileTooLargeError(f"Memory file over {max_bytes} bytes: {path}")
     content_hash = compute_content_hash(raw_bytes)
 
     try:

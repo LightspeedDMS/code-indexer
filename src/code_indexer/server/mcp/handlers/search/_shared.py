@@ -14,15 +14,22 @@ Refactoring is tracked separately.
 """
 
 import logging
-from typing import TYPE_CHECKING, Any, Dict, Optional, Tuple
+from typing import TYPE_CHECKING, Any, Dict, List, Optional, Sequence, Tuple
 
+from cidx_sdk import SearchAugmenterContribution, SearchAugmentRequest
 from code_indexer.server.auth.user_manager import User
+from code_indexer.server.features.search_augmenters import (
+    run_search_augmenters,
+    wants_query_vector,
+)
 from code_indexer.server.logging_utils import format_error_log
+from code_indexer.server.services.searched_scope import searched_identities
 from code_indexer.server.mcp import reranking as _mcp_reranking
 from code_indexer.server.services.api_metrics_service import api_metrics_service
 from code_indexer.server.services.config_service import get_config_service
 
 from .. import _utils
+from .query_vector import _compute_shared_query_vector
 from .._utils import (
     _apply_fts_payload_truncation,
     _apply_payload_truncation,
@@ -299,3 +306,37 @@ def _apply_rerank_and_filter(
         rerank_meta.update(fts_truncation_meta)
 
     return results[:requested_limit], rerank_meta
+
+
+def _augmenter_sections(
+    augmenters: Sequence[SearchAugmenterContribution],
+    params: Dict[str, Any],
+    user: User,
+    requested_limit: int,
+    reranker_status: str,
+) -> Dict[str, object]:
+    if not augmenters:
+        return {}
+    query_vector: Optional[List[float]] = None
+    if wants_query_vector(augmenters):
+        # ^ order after code search, never injected into it; request memo => no second send for the same config
+        query_vector, _ = _compute_shared_query_vector(
+            str(params.get("query_text") or ""),
+            no_embedding_cache_shortcut=params.get(
+                "no_embedding_cache_shortcut", False
+            ),
+        )
+    return run_search_augmenters(
+        augmenters,
+        SearchAugmentRequest(
+            username=user.username,
+            query_text=str(params.get("query_text") or ""),
+            search_mode=str(params.get("search_mode") or "semantic"),
+            limit=requested_limit,
+            # ^ invariant SearchAugmentRequest stores query_vector as a tuple
+            query_vector=query_vector or (),
+            reranker_status=reranker_status,
+            # ^ security scope = targets this execution answered; services/searched_scope.py
+            repositories=searched_identities(),
+        ),
+    )

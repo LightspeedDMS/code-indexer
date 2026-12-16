@@ -94,6 +94,9 @@ def emit_embed_event(
             meta.outcome,
         )
         return
+    if meta.request_memo_reuse:
+        # ^ invariant request_memo_reuse => decision already recorded by the memo owner; #2386
+        return
 
     writer = get_search_embed_event_writer()
     if writer is None:

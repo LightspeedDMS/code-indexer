@@ -140,19 +140,21 @@ Neo maintains a persistent memory store at `cidx-meta/memories/*.md`. Memories a
 
 ```
 # Semantic: concept-based discovery
-search_code query_text="known gotcha authentication token expiry" path_filter="cidx-meta/memories/*.md"
+search_code query_text="known gotcha authentication token expiry" repository_alias="cidx-meta-global" path_filter="memories/*.md"
 
 # Browse all memories (list)
-list_files path="cidx-meta/memories"
+list_files repository_alias="cidx-meta-global" path="memories"
 
 # Regex: find memories by type
-regex_search pattern="^type: gotcha" path_filter="cidx-meta/memories/*.md"
+regex_search pattern="^type: gotcha" repository_alias="cidx-meta-global" include_patterns=["memories/*.md"]
 
 # Regex: find memories scoped to a specific repo alias
-regex_search pattern="scope_target: my-repo-alias" path_filter="cidx-meta/memories/*.md"
+regex_search pattern="scope_target: my-repo-alias" repository_alias="cidx-meta-global" include_patterns=["memories/*.md"]
 ```
 
-The `path_filter="cidx-meta/memories/*.md"` is required on every search - without it you will get code results mixed in and miss memories buried below the score threshold.
+Search the `cidx-meta-global` repository with `path_filter="memories/*.md"` (paths are relative to that repository) - without it you will get other catalog files mixed in. The filter applies to the bounded semantic candidate window, so a memory ranked outside that window is not returned even when it matches the filter; raise `limit` to widen it.
+
+A semantic or hybrid `search_code` of any repository also returns the memories that belong to it in `query_metadata.relevant_memories`: `global` memories, plus the memories scoped to the searched repositories. These automatic memories do not depend on `path_filter`.
 
 **Workflow when the user corrects you**:
 1. Search memories on the topic (use the patterns above).

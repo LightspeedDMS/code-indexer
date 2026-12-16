@@ -146,6 +146,13 @@ def _load_repo_config(repo_path: str) -> Any:
     return config
 
 
+def _report_target_skipped() -> None:
+    # ^ why lazy import, not module-level; searched_scope pulls in the cidx_meta_access package
+    from .searched_scope import note_target_skipped
+
+    note_target_skipped()
+
+
 def _get_golden_repos_dir() -> str:
     """Get golden repos directory from app.state configuration."""
     from typing import Optional, cast
@@ -529,6 +536,7 @@ class SemanticSearchService:
                         error=str(e),
                     )
                 )
+                _report_target_skipped()
                 return []
 
             # py-spy logging-lock fix: per-query "Using backend" INFO removed.
@@ -926,6 +934,7 @@ class SemanticSearchService:
                     error=str(e),
                 )
             )
+            _report_target_skipped()
             return []
         except Exception as e:
             logger.error(

@@ -82,7 +82,7 @@ to use the synced read mirror.
 
 | Hook | Contribution | Core consumer |
 |---|---|---|
-| `manifest` | `requires_sdk` `>=0.7,<0.8` (SDK 0.7 adds `DependencyMapView`, `DependencyMapAccess`, `AccessProjectionCapability.dependency_map_access`); capabilities `config`, `access_projection` | loader |
+| `manifest` | `requires_sdk` `>=0.8,<0.9` (SDK 0.7 adds `DependencyMapView`, `DependencyMapAccess`, `AccessProjectionCapability.dependency_map_access`; SDK 0.8 adds `AccessProjectionCapability.rank_visible_memories` and `memory_admissible`); capabilities `config`, `access_projection` | loader |
 | `tools()` | `depmap_find_consumers`, `depmap_get_cross_domain_graph`, `depmap_get_domain_summary`, `depmap_get_hub_domains`, `depmap_get_repo_domains`, `depmap_get_stale_domains`, `trigger_dependency_analysis` | `features/tools.py` |
 | `routers()` | 1. `/admin/dependency-map` (the page; `auth="hybrid"`, `login_redirect`, `static_dir`); 2. `/admin` (actions, data, partials; `auth="hybrid"`, 401). Each route still checks its own Web UI session and admin role as before | `features/web.py` |
 | `config_section()` | the 12 runtime keys | `features/config.py`; shown and edited only in the generic Feature Settings block ("Dependency Map"), the core's Claude CLI section holds core keys only |

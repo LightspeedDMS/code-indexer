@@ -37,17 +37,25 @@ _MIN_WORKER_BUDGET_BYTES = 64 * 1024 * 1024
 _EMPTY: Mapping[int, str] = MappingProxyType({})
 
 
+def read_id_mapping_strict(meta_file: Path) -> Dict[int, str]:
+    with open(meta_file) as f:
+        id_mapping_str = json.load(f)["hnsw_index"]["id_mapping"]
+    if not isinstance(id_mapping_str, dict):
+        raise TypeError("id_mapping is not an object")
+    mapping: Dict[int, str] = {}
+    for label, point_id in id_mapping_str.items():
+        if not isinstance(point_id, str):
+            raise TypeError("point id is not a string")
+        mapping[int(label)] = point_id
+    return mapping
+
+
 def read_id_mapping(meta_file: Path) -> Dict[int, str]:
     if not meta_file.exists():
         return {}
     try:
-        with open(meta_file) as f:
-            metadata = json.load(f)
-        if "hnsw_index" not in metadata:
-            return {}
-        id_mapping_str = metadata["hnsw_index"].get("id_mapping", {})
-        return {int(k): v for k, v in id_mapping_str.items()}
-    except (json.JSONDecodeError, KeyError, ValueError):
+        return read_id_mapping_strict(meta_file)
+    except (json.JSONDecodeError, KeyError, ValueError, TypeError):
         return {}
 
 

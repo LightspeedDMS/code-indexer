@@ -184,6 +184,9 @@ def _mcp_body(
     mode: str,
     values: List[str],
     language: Optional[str],
+    *,
+    state: Optional[SimpleNamespace] = None,
+    by_provider: Optional[Dict[str, Any]] = None,
     **extra: Any,
 ) -> Dict[str, Any]:
     from code_indexer.server.mcp.handlers import search_code
@@ -200,7 +203,7 @@ def _mcp_body(
         background_job_manager=MagicMock(),
     )
     app_stand_in = SimpleNamespace(
-        app=SimpleNamespace(state=SimpleNamespace()),
+        app=SimpleNamespace(state=state if state is not None else SimpleNamespace()),
         semantic_query_manager=manager,
         activated_repo_manager=repo_listing,
         golden_repo_manager=None,
@@ -217,7 +220,7 @@ def _mcp_body(
         params["language"] = language
     params.update(extra)
     with (
-        ranked_store_search(),
+        ranked_store_search(by_provider),
         patch("code_indexer.server.mcp.handlers._utils.app_module", app_stand_in),
     ):
         response = search_code(params, ADMIN)
@@ -322,6 +325,143 @@ def test_mcp_semantic_embeds_query_once_across_rounds(env, tmp_path, strategy) -
         got = _mcp_search(repo, tmp_path, "semantic", ["md"], None, **strategy)
     assert got == expected_semantic(["md"], None)
     assert _query_embeddings(spy) == 1
+
+
+def _example_config(model: str) -> SimpleNamespace:
+    return SimpleNamespace(
+        model=model,
+        api_key="example-key",
+        api_endpoint="https://example.com/v1",
+        connect_timeout=5,
+        timeout=30,
+        max_retries=1,
+        retry_delay=1,
+        exponential_backoff=False,
+    )
+
+
+@pytest.mark.parametrize("warm", [False, True], ids=["cold", "warm"])
+@pytest.mark.parametrize("dual", [False, True], ids=["primary", "parallel"])
+def test_mcp_activated_embeds_once_per_provider_config_1148(
+    env, tmp_path, monkeypatch, bind_server_app_attr, dual, warm
+) -> None:
+    from code_indexer.server.services import governed_call
+    from tests.unit.server.query.extension_filter_env_2047 import (
+        RankedEmbeddingProvider,
+    )
+    from tests.unit.server.services.test_coalescer_cache_1147 import (
+        _make_real_cache,
+    )
+    from tests.unit.server.services.test_hit_miss_once_per_key_1148 import (
+        _CacheCallProbe,
+    )
+
+    _, repo = env
+    names = ["voyage-ai", "cohere"] if dual else ["voyage-ai"]
+    by_provider: Dict[str, Any] = {}
+    for name in names:
+        provider = RankedEmbeddingProvider()
+        setattr(provider, "config", _example_config(f"example-model-{name}"))
+        by_provider[name] = provider
+    if dual:
+        monkeypatch.setenv("VOYAGE_API_KEY", "example-voyage-key")
+        monkeypatch.setenv("CO_API_KEY", "example-cohere-key")
+    cache, _ = _make_real_cache(mode="on")
+    monkeypatch.setattr(governed_call, "get_query_embedding_cache", lambda: cache)
+    # ^ invariant the memory leg (ranked_visible_memories) is the request's second consumer of the voyage config
+    from code_indexer.global_repos.alias_manager import AliasManager
+    from code_indexer.server.services import memory_index_lookup
+    from code_indexer.server.services.memory_index_lookup import (
+        CIDX_META_REPO,
+        CIDX_META_REPO_GLOBAL,
+    )
+    from tests.unit.server._memory_catalog import publish_memory_catalog
+    from tests.unit.server._memory_feature import (
+        memory_context_installed,
+        memory_search_section_installed,
+    )
+    from tests.unit.server.query.content_unavailable_env_1991 import COLLECTION
+
+    golden = tmp_path / "golden"
+    memory_path = "memories/" + "a" * 32 + ".md"
+
+    def write_files(root: Path) -> None:
+        (root / "memories").mkdir(parents=True, exist_ok=True)
+        (root / memory_path).write_text(
+            "---\nid: " + "a" * 32 + "\nscope: global\n---\nbody", encoding="utf-8"
+        )
+
+    point = {
+        "id": "p1",
+        "vector": RankedEmbeddingProvider()._vector_for("rank01"),
+        "payload": {"path": memory_path},
+    }
+    snapshot = publish_memory_catalog(golden, "v_1", write_files, [point], COLLECTION)
+    write_files(golden / CIDX_META_REPO)
+    (golden / "aliases").mkdir()
+    AliasManager(str(golden / "aliases")).create_alias(
+        CIDX_META_REPO_GLOBAL, str(snapshot)
+    )
+    monkeypatch.setattr(
+        memory_index_lookup,
+        "_catalog_provider",
+        lambda snapshot: by_provider["voyage-ai"],
+    )
+    admin_access = MagicMock()
+    admin_access.is_admin_user.return_value = True
+    admin_access.get_accessible_repos.return_value = set()
+    admin_access.filter_query_results.side_effect = lambda results, username: results
+    state = SimpleNamespace(
+        golden_repos_dir=str(golden),
+        access_filtering_service=admin_access,
+        query_tracker=None,
+        payload_cache=None,
+    )
+    bind_server_app_attr("app", SimpleNamespace(state=state))
+
+    def search() -> List[str]:
+        with (
+            memory_search_section_installed(),
+            memory_context_installed(
+                SimpleNamespace(state=state),
+                settings={"memory_retrieval_enabled": True},
+            ),
+        ):
+            body = _mcp_body(
+                repo,
+                tmp_path,
+                "semantic",
+                ["md"],
+                None,
+                state=state,
+                by_provider=by_provider,
+            )
+        assert body["success"] is True, body
+        memories = body["results"]["query_metadata"]["relevant_memories"]
+        assert [m["memory_id"] for m in memories] == ["a" * 32]
+        assert memories[0]["body"] == "body"
+        return paths(body["results"]["results"])
+
+    expected = expected_semantic(["md"], None)
+    if warm:
+        search()
+    sends: List[str] = []
+    real_vector = RankedEmbeddingProvider._vector_for
+
+    def sending(self: Any, text: str) -> List[float]:
+        sends.append(self.config.model)
+        return real_vector(self, text)
+
+    monkeypatch.setattr(RankedEmbeddingProvider, "_vector_for", sending)
+    probe = _CacheCallProbe(cache, "on")
+
+    assert search() == expected
+    # ^ invariant #1148 one activated request = one send per distinct provider config (cold) or one hit each (warm)
+    configs = sorted(f"example-model-{name}" for name in names)
+    assert sorted(sends) == ([] if warm else configs)
+    n = len(names)
+    expected_events = {"hits": n, "misses": 0} if warm else {"hits": 0, "misses": n}
+    assert probe.snapshot()["on"] == expected_events
 
 
 def test_rest_semantic_embeds_query_once_across_rounds(rest) -> None:

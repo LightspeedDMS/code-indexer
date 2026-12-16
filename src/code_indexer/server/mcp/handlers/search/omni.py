@@ -18,6 +18,7 @@ from typing import Any, Dict, Optional
 
 from cidx_sdk.tool_args import coerce_float, coerce_int
 from code_indexer.server.auth.user_manager import User
+from code_indexer.server.features.search_augmenters import active_search_augmenters
 from code_indexer.server.services.config_service import get_config_service
 from code_indexer.server.logging_utils import format_error_log
 from code_indexer.server.telemetry.correlation_bridge import (
@@ -42,12 +43,12 @@ from ._shared import (
     _DEFAULT_SEARCH_LIMIT,
     _OMNI_LOG_MAX_ALIASES_SHOWN,
     _apply_search_truncation,
+    _augmenter_sections,
     _compute_effective_limit,
     _filter_errors_for_user,
     _load_category_map,
     _resolve_search_type,
 )
-from .query_vector import _compute_shared_query_vector
 
 logger = logging.getLogger("code_indexer.server.mcp.handlers.search")
 
@@ -81,7 +82,7 @@ def _build_multi_search_request(
     """Build the server-side multi-search request from MCP params.
 
     Only the listed parameters are taken from the caller; the internal
-    fields (query vector, its digest, deadline) are set by the server.
+    field (the deadline) is set by the server.
 
     Args:
         limit: pre-validated via coerce_int(default=10) and _compute_effective_limit
@@ -267,28 +268,10 @@ def _omni_search_code(params: Dict[str, Any], user: User) -> Dict[str, Any]:
         repo_aliases, params, search_type, effective_limit
     )
 
-    # Story #1148 PART 1: For semantic omni searches, compute the query embedding
-    # ONCE here (via the same VoyageAI chokepoint used by _search_activated_repo)
-    # and thread it into every per-repo call as precomputed_query_vector.
-    # Defect #1148 fix: _compute_shared_query_vector now returns (vector, digest).
-    # The digest is set on the request so _search_semantic_sync can verify that
-    # each repo's own embedding-service config matches before reusing the vector.
-    # Repos on a different provider config (e.g. Cohere embed-v4.0 vs Voyage 1024)
-    # receive precomputed_query_vector=None and embed via their own chokepoint.
-    # On failure: WARNING is logged by _compute_shared_query_vector (Messi #13);
-    # no precomputed vector is set so each repo embeds independently (explicit fallback).
-    if search_type == "semantic" and repo_aliases:
-        query_text = params.get("query_text", "") or ""
-        if query_text:
-            _omni_vec, _omni_digest = _compute_shared_query_vector(
-                str(query_text),
-                no_embedding_cache_shortcut=params.get(
-                    "no_embedding_cache_shortcut", False
-                ),
-            )
-            if _omni_vec:
-                request.precomputed_query_vector = _omni_vec
-                request.precomputed_query_vector_digest = _omni_digest
+    # ^ why per-repository embedding, not one pre-embed; repositories may use other providers and the request memo (code_search) dedupes equal configs; #2386
+    augmenters = (
+        active_search_augmenters(str(search_mode)) if search_type == "semantic" else ()
+    )
 
     config = MultiSearchConfig.from_config(get_config_service())
     from ....app import _server_hnsw_cache as _hnsw_cache
@@ -374,6 +357,17 @@ def _omni_search_code(params: Dict[str, Any], user: User) -> Dict[str, Any]:
     if fts_truncation_meta:
         omni_qm = formatted.setdefault("query_metadata", {})
         omni_qm.update(fts_truncation_meta)
+
+    sections = _augmenter_sections(
+        augmenters,
+        params,
+        user,
+        requested_limit,
+        # ^ why reranker_status `"disabled"`, not the reranker status; omni => no reranker
+        "disabled",
+    )
+    if sections:
+        formatted.setdefault("query_metadata", {}).update(sections)
 
     if _is_temporal_query(params):
         temporal_status = _get_temporal_status(repo_aliases)

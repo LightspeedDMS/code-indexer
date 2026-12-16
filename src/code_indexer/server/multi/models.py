@@ -117,17 +117,9 @@ class InternalMultiSearchRequest(MultiSearchRequest):
 
     extension_deadline: the #2047 time budget (a time.monotonic() reading)
     the server computes once per request and shares with every repository.
-
-    precomputed_query_vector / precomputed_query_vector_digest: the query
-    embedding the server's omni step computes ONCE before the fan-out
-    (Story #1148), with the digest of the provider config that produced it;
-    each repository reuses the vector only when its own provider digest
-    matches. Excluded from serialisation.
     """
 
     extension_deadline: Optional[float] = None
-    precomputed_query_vector: Optional[List[float]] = Field(None, exclude=True)
-    precomputed_query_vector_digest: Optional[str] = Field(None, exclude=True)
 
 
 class MultiSearchMetadata(BaseModel):

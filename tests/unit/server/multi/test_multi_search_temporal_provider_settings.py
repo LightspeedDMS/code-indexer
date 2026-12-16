@@ -114,8 +114,6 @@ def test_temporal_search_resets_provider_endpoints_before_fusion() -> None:
         file_extensions=None,
         no_embedding_cache_shortcut=False,
         temporal_embedder=None,
-        precomputed_query_vector=None,
-        precomputed_query_vector_digest=None,
     )
 
     import code_indexer.services.temporal.temporal_fusion_dispatch as _tfd

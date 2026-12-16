@@ -54,7 +54,7 @@ from cidx_wiki.config import SECTION_NAME, WIKI_CONFIG_SECTION
 FEATURE_NAME = SECTION_NAME
 
 #: The SDK range this feature is built for (0.x: a MINOR bump may break).
-REQUIRES_SDK = ">=0.7,<0.8"
+REQUIRES_SDK = ">=0.8,<0.9"
 
 #: What the routes, the MCP tool and startup take from the context.
 REQUIRED_CAPABILITIES = (
