@@ -5,6 +5,19 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [12.110.0] - 2026-12-16
+
+### Upgrade notes
+
+- The in-repo `cidx-sdk` package moves to 0.8.0 and the five feature add-ons now require `cidx-sdk>=0.8,<0.9`. The auto-updater reinstalls the in-repo packages on deploy; a development checkout re-runs the setup command in `CONTRIBUTING.md`.
+- `tokenizers` is held below 1.0 (`tokenizers>=0.13.0,<1`): VoyageAI token counting uses `Tokenizer.no_truncation()`, which 1.0 removed.
+- No new settings. `memory_cohere_min_score` now applies only to memories that carry a rerank score; memories are not sent to the reranker, so a reranked search keeps its memories.
+
+### Fixed
+
+- Server: semantic and hybrid `search_code` now return `relevant_memories` on every path -- global repositories, activated repositories, omni / list / wildcard searches, with or without `rerank_query`. Memories are selected from the published catalog snapshot (global memories always; repository and file memories only for a repository the search answered; never one the caller cannot see) and scored with the catalog's own embedding provider, at most one provider call per provider configuration per request. An empty catalog returns only the nudge; an unreadable catalog omits the section instead of reporting no memories. FTS, regex, temporal searches and `regex_search` are unchanged.
+- CLI: `cidx` refuses to start on an unsupported Python with a message naming the interpreter and the supported range, and a missing or outdated in-repo distribution prints the exact reinstall command instead of a traceback. An unknown command whose provider package is not installed keeps click's error and adds a note naming the missing distributions.
+
 ## [12.109.0] - 2026-12-08
 
 ### Fixed
