@@ -60,3 +60,7 @@ Operator guide: [Memory Retrieval](../../server/memory-retrieval.md).
   skipped with a WARNING; hydration reads at most `2 x min(limit, 100)` files, judges them with grants resolved
   once per request, and never raises into the search. A composite repository embeds once per component
   `cidx query` subprocess (not shared by the request memo).
+- The returned `title` and `body` come from that one live read, after the grant re-check
+  (`memory_retrieval_pipeline.compose_title_and_body`): the memory store keeps `summary`, `body` and `evidence` in
+  the front matter and leaves the markdown section blank, so the markdown section alone is never the memory's text.
+  A missing or wrongly typed value is skipped, never raised. Both fields go through `truncate_body`.

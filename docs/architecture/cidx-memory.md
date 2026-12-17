@@ -102,9 +102,12 @@ search, and the core ranks only the published memories the caller may see
 and that belong to the searched repositories (memory rule
 `memory_frontmatter_visible`: admins see everything; `scope: global` is
 visible; `repo`/`file` only when `referenced_repo` is granted; anything else,
-and any caller when there is no access service, sees nothing). Before a body
-is returned, `access_projection.memory_admissible` re-checks the freshly read
-front matter. `tests/unit/ci/test_catalog_guard_presence.py` requires both
+and any caller when there is no access service, sees nothing). Before anything
+is taken from a memory file, `access_projection.memory_admissible` re-checks the
+freshly read front matter; only then does
+`memory_retrieval_pipeline.compose_title_and_body` build the returned title and
+body from that same read ([Memory Retrieval](../server/memory-retrieval.md#pipeline),
+step 5). `tests/unit/ci/test_catalog_guard_presence.py` requires both
 ends: the core capability reaches `memory_frontmatter_visible` through
 `ranked_visible_memories` / `eligible_paths`, and `retrieval.relevant_memories`
 / `_hydrate` call the capability. Known gaps stay `[]`.

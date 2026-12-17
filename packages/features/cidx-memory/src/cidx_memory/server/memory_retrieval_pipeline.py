@@ -4,7 +4,9 @@ import logging
 from dataclasses import dataclass
 from functools import lru_cache
 from pathlib import Path
-from typing import Any, Dict, List, Optional
+from typing import Any, Dict, List, Mapping, Optional, Tuple
+
+from cidx_memory.server.memory_schema import MAX_EVIDENCE_ENTRIES
 
 logger = logging.getLogger(__name__)
 
@@ -59,6 +61,42 @@ def _resolve_confined_memory_path(memory_id: str, memories_dir: Path) -> Optiona
         return None
 
 
+def _text(value: object) -> str:
+    if not isinstance(value, str) or not value.strip():
+        return ""
+    # ^ hazard lone surrogate (YAML escape) in the answer => strict JSON clients reject all of it
+    # ^ why utf-16, not utf-8 "replace"; an escaped surrogate pair stays its character
+    return value.encode("utf-16-le", "surrogatepass").decode("utf-16-le", "replace")
+
+
+def _evidence_line(entry: object) -> str:
+    if not isinstance(entry, dict):
+        return ""
+    commit, file, lines = (_text(entry.get(k)) for k in ("commit", "file", "lines"))
+    if commit:
+        return f"- commit {commit}"
+    if file and lines:
+        return f"- {file}:{lines}"
+    if file:
+        return f"- {file}"
+    return ""
+
+
+def compose_title_and_body(
+    frontmatter: Mapping[str, Any], markdown: str
+) -> Tuple[str, str]:
+    # ^ coupled `body` front matter key with memory_store_service.py:MemoryStoreService.create_memory; the store leaves the markdown section blank
+    text = _text(markdown) or _text(frontmatter.get("body"))
+    # ^ invariant memory files are hand-editable => values of any type; an invalid one is skipped, never raised
+    stored = frontmatter.get("evidence")
+    # ^ hazard formatting entries before the slice => YAML aliases expand a file under 1 MiB to gigabytes; test:TestHandEditedMemoryText
+    entries = stored[:MAX_EVIDENCE_ENTRIES] if isinstance(stored, list) else []
+    lines = [_evidence_line(entry) for entry in entries]
+    evidence = "\n".join(["Evidence:", *filter(None, lines)]) if any(lines) else ""
+    body = "\n\n".join(filter(None, (text, evidence)))
+    return _text(frontmatter.get("summary")), body
+
+
 # ---------------------------------------------------------------------------
 # Configuration dataclass
 # ---------------------------------------------------------------------------
@@ -79,8 +117,8 @@ class MemoryRetrievalPipelineConfig:
             reranker is active.
         memory_retrieval_k_multiplier: Candidate pool size = max(MIN, limit*N).
             Must be a positive integer (>= 1).
-        memory_retrieval_max_body_chars: Maximum characters per memory body;
-            bodies longer than this are truncated with _TRUNCATION_MARKER.
+        memory_retrieval_max_body_chars: Maximum characters per memory title and
+            per body; longer text is truncated with _TRUNCATION_MARKER.
             Must be a positive integer (>= 1).
     """
 

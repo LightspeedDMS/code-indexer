@@ -46,6 +46,54 @@ class TestCohereFloorFilter:
         assert [item["memory_id"] for item in kept] == ["mem-b", "mem-a"]
 
 
+class TestHandEditedMemoryText:
+    @pytest.mark.parametrize(
+        "frontmatter,markdown,expected",
+        [
+            ({}, "markdown text", ("", "markdown text")),
+            ({"summary": ["x"], "body": 5, "evidence": "src/a.py"}, "", ("", "")),
+            (
+                {
+                    "summary": "kept",
+                    "evidence": [
+                        None,
+                        "src/a.py",
+                        {"commit": 7},
+                        {"file": 3, "lines": "1-2"},
+                        {"file": "src/a.py", "lines": 12},
+                        {"commit": "abc123"},
+                    ],
+                },
+                " \n",
+                ("kept", "Evidence:\n- src/a.py\n- commit abc123"),
+            ),
+            (
+                {"evidence": [{"commit": f"c{i}"} for i in range(11)]},
+                "",
+                ("", "\n".join(["Evidence:", *(f"- commit c{i}" for i in range(10))])),
+            ),
+            (
+                {
+                    "summary": "a \ud800 \ud83d\ude00",
+                    "body": "b \udfff",
+                    "evidence": [{"file": "\ud800.py"}],
+                },
+                "",
+                ("a \ufffd \U0001f600", "b \ufffd\n\nEvidence:\n- \ufffd.py"),
+            ),
+        ],
+    )
+    def test_invalid_values_are_ignored_and_valid_ones_kept(
+        self, frontmatter, markdown, expected
+    ):
+        from cidx_memory.server.memory_retrieval_pipeline import compose_title_and_body
+
+        title, body = compose_title_and_body(frontmatter, markdown)
+
+        assert (title + body).encode("utf-8", "replace").decode("utf-8") == title + body
+        assert (title, body) == expected
+
+
 class TestBodyTruncation:
     def test_body_truncated_with_marker(self):
         pipeline = _make_pipeline(max_body_chars=100)

@@ -24,6 +24,7 @@ from tests.unit.server._memory_feature import (
     memory_context_installed,
     memory_search_section_installed,
 )
+from tests.unit.server.services.test_memory_store_service import _build_service
 
 GLOBAL_ID = "1" * 32
 REPO_A_ID = "a" * 32
@@ -161,9 +162,14 @@ def _user(username: str) -> User:
     )
 
 
-def _settings(cohere_min_score: float = 0.4) -> Dict[str, Any]:
+def _settings(
+    cohere_min_score: float = 0.4, max_body_chars: int = 2000
+) -> Dict[str, Any]:
     """The memory feature's config section."""
-    return {"memory_cohere_min_score": cohere_min_score}
+    return {
+        "memory_cohere_min_score": cohere_min_score,
+        "memory_retrieval_max_body_chars": max_body_chars,
+    }
 
 
 def _app_module(golden: Path, service: Optional[AccessFilteringService]) -> Any:
@@ -183,6 +189,7 @@ def _run(
     cohere_min_score: float = 0.4,
     repositories: Tuple[str, ...] = ("repo-a", "repo-b"),
     limit: int = 5,
+    max_body_chars: int = 2000,
 ) -> List[Dict[str, Any]]:
     from cidx_memory.server.retrieval import relevant_memories
     from cidx_sdk import SearchAugmentRequest
@@ -196,7 +203,10 @@ def _run(
     with (
         patch(_APP_MODULE_PATCH, app_module),
         memory_context_installed(
-            app_module.app, settings=_settings(cohere_min_score=cohere_min_score)
+            app_module.app,
+            settings=_settings(
+                cohere_min_score=cohere_min_score, max_body_chars=max_body_chars
+            ),
         ),
         request_embedding_memo(),
     ):
@@ -373,6 +383,62 @@ class TestMemorySectionVisibility:
         result = _run("admin-user", golden_dir, None)
         assert _ids(result) == ["__empty_nudge__"]
         assert lookups.call_count == 0
+
+
+class TestMemoryEntryText:
+    def test_stored_memory_is_returned_with_its_current_summary_text_and_evidence(
+        self, golden_dir, access_service, lookups, tmp_path
+    ):
+        from cidx_memory.server.memory_file_lock_manager import MemoryFileLockManager
+        from cidx_memory.server.memory_rate_limiter import (
+            MemoryRateLimiter,
+            RateLimitConfig,
+        )
+
+        store, _, _ = _build_service(
+            golden_dir / "cidx-meta" / "memories",
+            MemoryFileLockManager(tmp_path / "locks"),
+            MemoryRateLimiter(RateLimitConfig(capacity=10, refill_per_second=1.0)),
+            id_factory=lambda: GLOBAL_ID,
+        )
+
+        def returned(**kwargs: Any) -> Tuple[str, str]:
+            result = _run("user-a", golden_dir, access_service, **kwargs)
+            (entry,) = [m for m in result if m["memory_id"] == GLOBAL_ID]
+            return entry["title"], entry["body"]
+
+        created = store.create_memory(
+            {
+                "type": "gotcha",
+                "scope": "global",
+                "summary": "first summary",
+                "evidence": [{"file": "src/example.py", "lines": "10-20"}],
+            },
+            "example-author",
+        )
+        assert returned() == ("first summary", "Evidence:\n- src/example.py:10-20")
+
+        store.edit_memory(
+            GLOBAL_ID,
+            {
+                "summary": "second summary",
+                "evidence": [
+                    {"file": "src/other.py", "lines": "1-2"},
+                    {"commit": "abc123"},
+                ],
+                "body": "Details of the memory.",
+            },
+            created["content_hash"],
+            "example-author",
+        )
+        body = (
+            "Details of the memory.\n\nEvidence:\n- src/other.py:1-2\n- commit abc123"
+        )
+        assert returned() == ("second summary", body)
+        assert returned(max_body_chars=10) == (
+            "second sum\n\n[...truncated]",
+            "Details of\n\n[...truncated]",
+        )
 
 
 class TestMemorySectionSearchScope:

@@ -17,6 +17,7 @@ from cidx_memory.server.memory_retrieval_pipeline import (
     MemoryRetrievalPipelineConfig,
     _build_empty_nudge_entry,
     _resolve_confined_memory_path,
+    compose_title_and_body,
 )
 
 logger = logging.getLogger(__name__)
@@ -96,12 +97,13 @@ def _hydrate(
         # ^ security deleted, re-scoped or now-denied memory => dropped; fresh frontmatter decides
         if live is None or not admissible(live[0]):
             continue
+        title, body = compose_title_and_body(*live)
         items.append(
             {
                 "memory_id": memory_id,
-                "title": "",
+                "title": pipeline.truncate_body(title),
                 "hnsw_score": score,
-                "body": pipeline.truncate_body(live[1]),
+                "body": pipeline.truncate_body(body),
             }
         )
     return items

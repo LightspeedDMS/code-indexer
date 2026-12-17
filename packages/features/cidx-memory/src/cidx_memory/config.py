@@ -38,7 +38,7 @@ class MemoryRetrievalConfig:
     memory_cohere_min_score: float = 0.4
     # k = max(20, request.limit * k_multiplier) candidates fetched before reranking
     memory_retrieval_k_multiplier: int = 5
-    # Maximum body characters included in each memory entry; excess is truncated
+    # Maximum characters of each memory entry's title and of its body; excess is truncated
     memory_retrieval_max_body_chars: int = 2000
 
 
@@ -49,8 +49,8 @@ _DESCRIPTIONS = {
     "memory_cohere_min_score": "Minimum reranker score of a memory (skipped "
     "when the reranker is disabled).",
     "memory_retrieval_k_multiplier": "Candidates fetched: max(20, limit * this).",
-    "memory_retrieval_max_body_chars": "Maximum characters of each memory body "
-    "returned; longer bodies are truncated.",
+    "memory_retrieval_max_body_chars": "Maximum characters of each returned "
+    "memory's title and of its body; longer text is truncated.",
 }
 
 _MINIMUMS: Dict[str, float] = {

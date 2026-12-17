@@ -12,6 +12,7 @@ import re
 _LINES_RE = re.compile(r"^\d+-\d+$")
 
 __all__ = [
+    "MAX_EVIDENCE_ENTRIES",
     "MemorySchemaValidationError",
     "validate_create_payload",
     "validate_edit_payload",
@@ -41,7 +42,7 @@ _REQUIRED_CREATE_FIELDS = [
 
 _IMMUTABLE_FIELDS = frozenset(["id", "created_by", "created_at"])
 
-_MAX_EVIDENCE_ENTRIES = 10
+MAX_EVIDENCE_ENTRIES = 10
 
 
 class MemorySchemaValidationError(Exception):
@@ -177,10 +178,10 @@ def _check_summary_and_evidence(payload: dict, cap: int) -> None:
         raise MemorySchemaValidationError(
             "evidence", "evidence must have at least one entry"
         )
-    if len(evidence_val) > _MAX_EVIDENCE_ENTRIES:
+    if len(evidence_val) > MAX_EVIDENCE_ENTRIES:
         raise MemorySchemaValidationError(
             "evidence",
-            f"evidence must have at most {_MAX_EVIDENCE_ENTRIES} entries, got {len(evidence_val)}",
+            f"evidence must have at most {MAX_EVIDENCE_ENTRIES} entries, got {len(evidence_val)}",
         )
     for entry in evidence_val:
         _validate_evidence_entry(entry)

@@ -100,7 +100,15 @@ For a qualifying request, after the code search and its reranking:
    visible since the snapshot was published is dropped. A file larger than 1 MiB (the whole file, checked before
    it is parsed) or one that cannot be read or parsed is skipped with a WARNING. At most `limit` memories (and
    never more than 100) are returned, and reading stops after `2 x min(limit, 100)` files.
-5. **Body cap.** A body longer than `memory_retrieval_max_body_chars` is cut there and marked as truncated.
+5. **Title and body.** Both are composed from the file read in step 4, so an edited memory shows its new text at
+   once, before the next publish. The title is the front matter `summary`. The body is the memory's text (the
+   markdown section, or the front matter `body` when that section is blank, as in memories written by the tools)
+   followed by an `Evidence:` list with one `- <file>:<lines>` or `- commit <id>` line per entry, for at most the
+   first 10 entries (the limit the memory tools enforce on write). A missing or wrongly typed value in a
+   hand-edited file is left out; a file entry without usable lines is listed as `- <file>`. A title or
+   body longer than `memory_retrieval_max_body_chars` is cut there, and the marker `[...truncated]` is added after
+   the cut text; the marker is not counted in the cap. A lone surrogate (an invalid Unicode escape such as
+   `"\ud800"`) is returned as U+FFFD, so the answer stays valid JSON text.
 6. **Cohere floor.** Only a memory that carries a `rerank_score` is judged against `memory_cohere_min_score`; one
    without it is kept. Memories are not sent to the reranker, so a search with `rerank_query` keeps its memories.
 7. **Empty result.** Only if no memory survives, `relevant_memories` holds one entry with `memory_id`
@@ -108,8 +116,7 @@ For a qualifying request, after the code search and its reranking:
    never carries it. The text comes from
    `packages/features/cidx-memory/src/cidx_memory/server/prompts/memory_empty_nudge.md`.
 
-Each returned entry carries `memory_id`, `title` (currently always empty), `hnsw_score` (the similarity of step 2)
-and `body`.
+Each returned entry carries `memory_id`, `title` and `body` (step 5), and `hnsw_score` (the similarity of step 2).
 
 When the lookup cannot run (no published `cidx-meta` snapshot, no or incomplete index, or the embedding failed),
 the response has no `relevant_memories`; a WARNING is logged, except for no published snapshot, which is logged
@@ -128,7 +135,7 @@ Runtime settings in the server database, the memory feature's config section `fe
 | `memory_voyage_min_score` | `0.5` | Similarity floor of step 3 |
 | `memory_cohere_min_score` | `0.4` | Rerank-score floor of step 6 |
 | `memory_retrieval_k_multiplier` | `5` | Ranking pool multiplier of step 2 (positive integer) |
-| `memory_retrieval_max_body_chars` | `2000` | Body length cap of step 5 (positive integer) |
+| `memory_retrieval_max_body_chars` | `2000` | Length cap of step 5, applied to the title and to the body with its evidence (positive integer) |
 
 The settings are read on every request. They are edited in the Feature Settings block of the Web UI
 Configuration page (or `PUT /api/admin/features/memory/config`) while the feature is enabled; the multiplier and
