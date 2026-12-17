@@ -22,7 +22,7 @@ uses the running server's backend selections, state paths, and mount information
 | unclassified | 0 |
 | repo-read | 0 |
 | repo-write | 0 |
-| cidx-state-in-repo | 990 |
+| cidx-state-in-repo | 991 |
 | migrated | 518 |
 | refused | 8 |
 | local-only | 522 |
@@ -143,7 +143,7 @@ uses the running server's backend selections, state paths, and mount information
 | `services/multi_index_query_service.py` | 0 | 0 | 0 | 4 |
 | `services/progressive_metadata.py` | 0 | 0 | 0 | 11 |
 | `services/provider_health_bridge.py` | 0 | 0 | 0 | 13 |
-| `services/provider_metadata_path.py` | 0 | 0 | 0 | 2 |
+| `services/provider_metadata_path.py` | 0 | 0 | 0 | 3 |
 | `services/provider_rebuild_check.py` | 0 | 0 | 0 | 2 |
 | `services/tantivy_index_manager.py` | 0 | 0 | 0 | 17 |
 | `services/temporal/temporal_blank_out.py` | 0 | 0 | 0 | 4 |

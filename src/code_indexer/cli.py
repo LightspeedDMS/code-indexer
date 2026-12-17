@@ -9370,8 +9370,12 @@ def _status_impl(ctx):
             table.add_row("Data Cleaner", data_cleaner_status, data_cleaner_details)
 
         # Check index with git-aware information
-        metadata_path = config_manager.config_path.parent / "metadata.json"
-        if metadata_path.exists():
+        from .services.provider_metadata_path import last_run_metadata_path
+
+        metadata_path = last_run_metadata_path(
+            config_manager.config_path.parent, config.embedding_provider
+        )
+        if metadata_path is not None:
             try:
                 import json
 

@@ -30,12 +30,15 @@ faithful and must NOT disable resume capability.
 """
 
 import json
-from pathlib import Path
+import os
+from pathlib import Path, PosixPath
+from typing import Dict, Optional
 
 import pytest
 
 from code_indexer.cli import _get_provider_metadata_path
 from code_indexer.services.progressive_metadata import ProgressiveMetadata
+from code_indexer.services.provider_metadata_path import last_run_metadata_path
 
 
 @pytest.fixture
@@ -110,3 +113,56 @@ class TestResumeSignalSurvivesMigration:
         assert migrated["current_file_index"] == 1
         assert migrated["completed_files"] == ["a.py"]
         assert migrated["current_commit"] == "abc123def"
+
+
+_PROVIDER_FILE = "metadata-voyage-ai.json"
+_BARE_FILE = "metadata.json"
+
+
+@pytest.mark.parametrize(
+    "mtimes, expected",
+    [
+        ({_PROVIDER_FILE: 100}, _PROVIDER_FILE),
+        ({_BARE_FILE: 100}, _BARE_FILE),
+        ({_PROVIDER_FILE: 100, _BARE_FILE: 200}, _BARE_FILE),
+        ({_PROVIDER_FILE: 200, _BARE_FILE: 100}, _PROVIDER_FILE),
+        ({_PROVIDER_FILE: 100, _BARE_FILE: 100}, _PROVIDER_FILE),
+        ({}, None),
+    ],
+    ids=["provider-only", "bare-only", "bare-newer", "provider-newer", "tie", "none"],
+)
+def test_last_run_metadata_path_picks_the_newest_file_and_writes_nothing(
+    config_dir: Path, mtimes: Dict[str, int], expected: Optional[str]
+) -> None:
+    for name, mtime in mtimes.items():
+        (config_dir / name).write_text("{}")
+        os.utime(config_dir / name, (mtime, mtime))
+
+    result = last_run_metadata_path(config_dir, "voyage-ai")
+
+    assert result == (config_dir / expected if expected else None)
+    assert {path.name for path in config_dir.iterdir()} == set(mtimes)
+
+
+# ^ external pathlib `/` keeps the subclass => candidates built from this directory use this stat()
+class _ProviderFileVanishesAfterFirstStat(PosixPath):
+    def stat(self, *, follow_symlinks: bool = True) -> os.stat_result:
+        result = super().stat(follow_symlinks=follow_symlinks)
+        if self.name == _PROVIDER_FILE:
+            os.unlink(self)
+        return result
+
+
+def test_last_run_metadata_path_survives_a_file_that_vanishes_during_the_lookup(
+    config_dir: Path,
+) -> None:
+    for name, mtime in ((_PROVIDER_FILE, 100), (_BARE_FILE, 200)):
+        (config_dir / name).write_text("{}")
+        os.utime(config_dir / name, (mtime, mtime))
+
+    result = last_run_metadata_path(
+        _ProviderFileVanishesAfterFirstStat(config_dir), "voyage-ai"
+    )
+
+    assert not (config_dir / _PROVIDER_FILE).exists()
+    assert result == config_dir / _BARE_FILE

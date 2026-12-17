@@ -55,7 +55,10 @@ The `index` command in `cli.py` drives the run. Before any work it takes two loc
 **Providers.** `config.get_embedding_providers()` lists the configured providers; only those with an API key are
 used. The first one runs the primary pass (with FTS when `--fts` is given); each further provider runs its own
 `SmartIndexer` pass with FTS disabled, after a live credential check (`health_check(test_api=True)`). Each
-provider keeps its own resume file, `.code-indexer/metadata-<provider>.json` (`_get_provider_metadata_path`).
+provider keeps its own resume file, `.code-indexer/metadata-<provider>.json` (`_get_provider_metadata_path`). An index
+run by the daemon writes `.code-indexer/metadata.json` instead. The "Semantic Index" row of `cidx status` describes the
+last run of `embedding_provider`: it reads the more recently modified of the two files (`last_run_metadata_path`,
+`services/provider_metadata_path.py`).
 
 **Thread count.** The vector thread count comes from `voyage_ai.parallel_requests` or `cohere.parallel_requests`
 in `.code-indexer/config.json` (default 8 for both, `config.py`); there is no command-line flag for it.

@@ -916,10 +916,9 @@ class CIDXDaemonService(Service):
             # writes the SAME bare "metadata.json" it always did. Round 3
             # switched this to the per-provider filename so
             # find_providers_not_rebuilt_since could see it, but that broke
-            # every OTHER reader of this file (cidx status, foreground
-            # cidx watch, config_fixer), which all still expect the bare
-            # name -- a fresh daemon-only project would show "Not Found" in
-            # `cidx status` after a successful index. Smallest blast
+            # the OTHER users of this file (the daemon's own watch,
+            # config_fixer), which still expect the bare name (`cidx
+            # status` reads either file). Smallest blast
             # radius: keep the daemon's own filename unchanged and instead
             # give find_providers_not_rebuilt_since a daemon_mode flag (see
             # provider_rebuild_check.py) so IT reads this bare file.

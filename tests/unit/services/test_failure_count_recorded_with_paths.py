@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import json
+import re
 from pathlib import Path
 from typing import Iterator
 
@@ -57,3 +58,10 @@ def test_a_failing_full_run_records_every_failed_path_and_a_clean_run_clears_the
     metadata = repo.metadata()
     assert metadata["failed_file_paths"] == []
     assert metadata["failed_files"] == 0, "a clean run kept the stale count"
+
+    status = repo.cidx("status")
+
+    assert status.returncode == 0, status.stderr[-2000:]
+    assert re.search(
+        r"Semantic Index\s*│\s*✅ Available\s*│\s*Last indexed:", status.stdout
+    ), status.stdout

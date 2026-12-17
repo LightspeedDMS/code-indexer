@@ -8,6 +8,8 @@ Verifies:
 """
 
 import json
+import os
+import time
 from pathlib import Path
 from unittest.mock import MagicMock, patch
 
@@ -327,13 +329,18 @@ def test_index_files_status_has_no_icon(
         ), f"Status should be text-only or empty, got: '{status}'"
 
 
-def _semantic_index_details(tmp_path: Path, config_manager: ConfigManager, metadata):
-    """Write metadata.json, run the real _status_impl (table and external
+def _semantic_index_details(
+    tmp_path: Path,
+    config_manager: ConfigManager,
+    metadata,
+    file_name: str = "metadata.json",
+):
+    """Write the metadata file, run the real _status_impl (table and external
     services mocked as in the tests above) and return the Semantic Index
     row's details text."""
     config_dir = tmp_path / ".code-indexer"
     config_dir.mkdir(parents=True, exist_ok=True)
-    (config_dir / "metadata.json").write_text(json.dumps(metadata))
+    (config_dir / file_name).write_text(json.dumps(metadata))
     mock_table = MagicMock()
     mock_embedding = MagicMock()
     mock_embedding.get_provider_name.return_value = "voyage-ai"
@@ -402,3 +409,29 @@ def test_incomplete_index_indicator_without_stored_list(
         assert "Not complete" not in details, details
     else:
         assert expected in details, details
+
+
+def test_semantic_index_available_from_provider_metadata_file(
+    filesystem_config_with_indexes, tmp_path
+):
+    config_manager, config, _, _ = filesystem_config_with_indexes
+    config.embedding_provider = "cohere"
+    config_manager.save(config)
+    other_provider_file = tmp_path / ".code-indexer" / "metadata-voyage-ai.json"
+    other_provider_file.write_text(json.dumps({"project_id": "other-provider"}))
+    newer = time.time() + 3600
+    os.utime(other_provider_file, (newer, newer))
+
+    details = _semantic_index_details(
+        tmp_path,
+        config_manager,
+        {
+            "status": "completed",
+            "indexed_at": "2025-11-10T20:00:00",
+            "project_id": "example-repo",
+        },
+        file_name="metadata-cohere.json",
+    )
+
+    assert details == "Last indexed: 2025-11-10T20:00:00 | Project: example-repo"
+    assert not (tmp_path / ".code-indexer" / "metadata.json").exists()
