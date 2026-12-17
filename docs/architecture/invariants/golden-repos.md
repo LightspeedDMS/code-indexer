@@ -38,9 +38,16 @@ rules protect is described in [Repository Lifecycle](../repository-lifecycle.md)
 - Every alias swap site (refresh scheduler, `_cb_swap_alias`, add-index) schedules the old target for cleanup only
   when the facade recognises it as a snapshot and it is not the base clone.
 - Deletion runs only through `CleanupManager` (`src/code_indexer/global_repos/cleanup_manager.py`): it requires the
-  QueryTracker reference count for the path to be zero and at least `MIN_RETENTION_AGE_SECONDS` (900 s by default)
-  since scheduling. Snapshot paths are deleted through the snapshot manager so each backend frees them correctly.
-  Never delete a snapshot directly at a swap site: queries may still be reading it.
+  QueryTracker reference count for the path to be zero, no live snapshot reader lease, no alias pointing at it, and at
+  least `MIN_RETENTION_AGE_SECONDS` (900 s by default) since scheduling. Snapshot paths are deleted through the snapshot
+  manager so each backend frees them correctly. Never delete a snapshot directly at a swap site: queries may still be
+  reading it.
+- A path that stays blocked is never abandoned. A live reader lease defers it every 300 s, `MAX_IN_USE_DEFERRALS` (12)
+  times, then counts as a failure; after `MAX_FAILURES` (5) the circuit breaker logs CRITICAL, drops the path from the
+  in-memory queue and clears its spent budget. The cleanup loop queues it again after `TRIPPED_RETRY_DELAY_SECONDS`
+  (3600 s, not configurable), or at once when it is scheduled again; a path scheduled while the breaker trips stays
+  queued with the fresh budget. A retry passes every gate above, and keeps the original scheduling time, so its
+  retention age does not restart.
 - After each successful swap `RefreshScheduler._enforce_retention` keeps the newest
   `snapshot_retention_keep_last` snapshots (runtime setting, default 3; a value below 1 or an unreadable setting falls
   back to 3) and never schedules the current `target_path` or the `previous_path` (`AliasManager.get_previous_path`).

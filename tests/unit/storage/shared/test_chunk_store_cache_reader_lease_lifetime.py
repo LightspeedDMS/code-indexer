@@ -63,6 +63,11 @@ class World:
         ChunkStore(db_path).close()
         return str(root), db_path, str(collection)
 
+    def through_symlink(self, snapshot_root: str) -> str:
+        link = self.golden.with_name("linked-golden-repos")
+        link.symlink_to(self.golden)
+        return str(link / Path(snapshot_root).relative_to(self.golden))
+
 
 def _is_snapshot_root(path: str) -> bool:
     return PurePosixPath(path).parent.parent.name == ".versioned"
@@ -123,13 +128,17 @@ class TestVariantAThreadExit:
 
 
 class TestVariantBIdleThread:
-    def test_idle_thread_stops_pinning_an_invalidated_snapshot(self, world: World):
+    @pytest.mark.parametrize("pointer_through_symlink", [False, True])
+    def test_idle_thread_stops_pinning_an_invalidated_snapshot(
+        self, world: World, pointer_through_symlink: bool
+    ):
         root, db_path, collection = world.snapshot("v_1")
+        pointer = world.through_symlink(root) if pointer_through_symlink else root
         with ThreadPoolExecutor(max_workers=1) as idle_pool:
             store = _run_on(idle_pool, world.cache.get_or_open, db_path, collection)
             assert world.has_live_reader(root)
 
-            world.cache.invalidate_prefix(root)
+            world.cache.invalidate_prefix(pointer)
             _wait(_SEVERAL_RENEWAL_TICKS_SECONDS)
 
             assert world.has_live_reader(root) is False
@@ -169,6 +178,64 @@ class TestVariantBIdleThread:
             assert str(old_db) not in cached_paths
         gc.collect()
         assert world.lease_files() == []
+
+
+class TestInvalidationThroughASymlink:
+    @pytest.mark.parametrize(
+        "cap, real_path_already_registered", [(1, False), (2, True)]
+    )
+    def test_both_spellings_survive_the_trim_their_registration_triggers(
+        self, world: World, cap: int, real_path_already_registered: bool
+    ):
+        root, db_path, _collection = world.snapshot("v_1")
+        pointer = world.through_symlink(root)
+        cache = ChunkStoreThreadCache(max_tracked_stale_prefixes=cap)
+        if real_path_already_registered:
+            cache.invalidate_prefix(root)
+        cache.invalidate_prefix("/example/.versioned/example-repo/v_0")
+        _seen, cursor = cache._stale_prefixes_delta_since(0)
+
+        cache.invalidate_prefix(pointer)
+
+        assert cache._stale_prefixes_ordered == [pointer, root]
+        assert cache._stale_prefixes == {pointer, root}
+        assert cache._stale_prefixes_delta_since(cursor)[0] == {pointer, root}
+        assert cache._is_stale(str(db_path))
+
+    def test_unresolvable_path_is_invalidated_at_once_and_resolved_by_a_later_call(
+        self, world: World, caplog: pytest.LogCaptureFixture
+    ):
+        root, db_path, _collection = world.snapshot("v_1")
+        always_broken, repaired = world.golden / "loop", world.golden / "link"
+        pointers = []
+        for link in (always_broken, repaired):
+            link.symlink_to(link)
+            pointers.append(str(link / Path(root).relative_to(world.golden)))
+            world.cache.invalidate_prefix(pointers[-1])
+
+        assert all(world.cache._is_stale(f"{p}/chunks.db") for p in pointers)
+        assert not world.cache._is_stale(str(db_path))
+
+        repaired.unlink()
+        repaired.symlink_to(world.golden)
+        for version in ("v_2", "v_3"):
+            world.cache.invalidate_prefix(f"/example/.versioned/example-repo/{version}")
+
+        assert world.cache._is_stale(str(db_path))
+        for pointer in pointers:
+            assert [
+                r.levelname for r in caplog.records if pointer in r.getMessage()
+            ] == ["WARNING"]
+
+    def test_unresolved_paths_are_bounded_dropping_the_oldest(self, world: World):
+        loop = world.golden / "loop"
+        loop.symlink_to(loop)
+        cache = ChunkStoreThreadCache(max_tracked_stale_prefixes=1)
+
+        for version in ("v_1", "v_2"):
+            cache.invalidate_prefix(str(loop / version))
+
+        assert list(cache._unresolved_paths) == [str(loop / "v_2")]
 
 
 class TestActiveReaderKeepsItsLease:

@@ -75,8 +75,10 @@ the right resolver for git and indexing work on the golden repository and the wr
   `VersionedSnapshotManager.is_versioned_snapshot()` facade, which knows the backend mount.
 - Retention keeps the newest `snapshot_retention_keep_last` snapshots (runtime setting, default 3) and never the
   current or previous target.
-- `CleanupManager` deletes a snapshot only when no query holds a reference to it (QueryTracker reference count zero)
-  and it has been scheduled for at least 900 s, through the snapshot manager so each clone backend frees it correctly.
+- `CleanupManager` deletes a snapshot only when no query holds a reference to it (QueryTracker reference count zero),
+  no reader lease on it is live and it has been scheduled for at least 900 s, through the snapshot manager so each clone
+  backend frees it correctly. A snapshot that cannot be deleted yet is retried until it is, without a restart
+  ([retry rules](invariants/golden-repos.md#publication-cleanup-and-retention)).
 
 ## Activation
 

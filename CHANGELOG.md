@@ -5,6 +5,12 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased]
+
+### Fixed
+
+- Server: superseded snapshots are deleted again instead of accumulating on disk. When the golden-repos directory is a symlink into shared storage, an idle reader that had opened a snapshot by its real path kept its reader lease after the snapshot was superseded; the lease now ends once the reader is idle (if a storage error hides the real path at that moment, after a later snapshot is superseded and the storage works again). A snapshot whose cleanup circuit breaker tripped is retried with a fresh budget after one hour, or as soon as it is scheduled again, instead of staying on disk until a restart. A snapshot with a live reader lease is still never deleted.
+
 ## [12.110.0] - 2026-12-16
 
 ### Upgrade notes

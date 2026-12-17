@@ -180,8 +180,10 @@ def _evict_chunk_store_cache(old_target: str, log_context: str) -> None:
 
         # Bug #1775: ChunkStoreThreadCache.invalidate_prefix() is
         # deliberately void -- it only REGISTERS old_target as a stale
-        # prefix (fast, safe from any thread); actual eviction happens
-        # lazily, later, per-key, inside get_or_open(). There is no
+        # prefix (safe from any thread, but it resolves symlinks, so it can
+        # block on a stalled mount); actual eviction happens later, inside
+        # get_or_open() or, for an idle store, on the closer thread the
+        # lease renewal loop feeds. There is no
         # synchronous "evicted count" for this call site to log (unlike
         # the HNSW cache, whose invalidate_prefix() evicts synchronously
         # and does return one).

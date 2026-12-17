@@ -155,8 +155,9 @@ def test_circuit_breaker_trip_does_not_delete_the_durable_row(tmp_path):
     permission issue) is abandoned FOREVER -- reintroducing the exact
     leak class Bug #1567 exists to close, just via a different trigger.
     The row must survive so the NEXT process/hydrate gets a fresh
-    failure budget to retry (retry-after via the natural restart cycle,
-    since failure_count itself is intentionally NOT persisted)."""
+    failure budget to retry (failure_count itself is intentionally NOT
+    persisted). This process also retries by itself after
+    TRIPPED_RETRY_DELAY_SECONDS, but only while it lives."""
     target = tmp_path / "undeletable-version"
     target.mkdir()
     (target / "child.txt").write_text("x")

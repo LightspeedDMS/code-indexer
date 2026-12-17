@@ -146,13 +146,17 @@ specific thread combined with continuous fleet-wide invalidation churn
 -- see ``TestPrefixTrimmedBeforeAnySweepIsPermanentlyLost`` for a
 deterministic repro at a deliberately crippled cap.
 
-Normalization uses ``os.path.normpath()`` (pure string manipulation, ZERO
-filesystem syscalls) rather than ``Path(...).resolve()`` -- alias
-pointers are JSON path records, not symlinks, so symlink resolution was
-never actually needed, and a real syscall here is a genuine risk on this
-project's ``hard`` NFSv3 shared-storage mount (CLAUDE.md's standing
-invariant: a ``hard`` mount can block a filesystem call FOREVER when the
-backing host is unresponsive).
+Two spellings of one directory: the golden-repos directory may itself be a
+symlink into shared storage, so a store can be opened by its real path
+while the alias pointer (and therefore the invalidation) uses the symlink
+spelling. ``invalidate_prefix()`` registers BOTH spellings, resolving
+symlinks there; a path it cannot resolve is remembered (at most
+``max_tracked_stale_prefixes`` paths) and resolved by a later
+``invalidate_prefix()`` call for any path. The staleness check on the query
+path (``_is_stale()``) stays pure string work (``os.path.normpath()`` plus
+set lookups, no filesystem syscall): resolving there would cost a syscall
+per query and could block forever on a ``hard`` NFSv3 mount whose host is
+unresponsive.
 
 The master-base-clone guard (a repo's FIRST-EVER refresh has
 ``old_target`` equal to the master clone, not a ``.versioned/`` snapshot)
@@ -320,6 +324,8 @@ class ChunkStoreThreadCache:
         self._stale_prefixes: Set[str] = set()
         self._stale_prefixes_ordered: List[str] = []
         self._stale_prefixes_trim_offset = 0
+        # ^ invariant guarded by _stale_prefixes_lock; a path leaves only after its real spelling is registered, or over the cap
+        self._unresolved_paths: "OrderedDict[str, None]" = OrderedDict()
         self._stale_prefixes_lock = threading.Lock()
 
     def _acquire_reader_lease(
@@ -601,22 +607,22 @@ class ChunkStoreThreadCache:
 
         Bug #1775: called by ``snapshot_cache_invalidation.
         invalidate_snapshot_caches()`` after a real alias swap/publish,
-        with the OLD (now-superseded) snapshot directory. This is
-        intentionally the ONLY thing this method does -- it never touches
-        any thread's cached entries directly, so it is always safe to
-        call from any thread (the caller's own, a background scheduler
-        thread, etc.). Actual eviction happens lazily, same-thread, inside
-        ``get_or_open()`` (see :meth:`_is_stale` and
-        :meth:`_sweep_stale_same_thread`).
+        with the OLD (now-superseded) snapshot directory. It never touches
+        any thread's cached entries directly, so it is safe to call from
+        any thread, but it resolves symlinks, so it can block on a stalled
+        mount. Eviction happens later: same-thread inside ``get_or_open()``
+        (see :meth:`_is_stale` and :meth:`_sweep_stale_same_thread`), and
+        for an idle store through the lease renewal loop, which queues it
+        for closing (see :meth:`_queue_idle_stale_closes`).
 
         Adds to BOTH the shared set (definitive correctness) and the
         ordered list (cursor-sweepable) -- repeated registrations of the
         same path dedupe naturally against the set, so the ordered list
-        never gets a duplicate append either. Normalizes via
-        ``os.path.normpath()`` (pure string, zero filesystem syscalls --
-        see module docstring) so a non-canonical form (trailing slash,
-        double separator, embedded ``./``) registered here still matches
-        on lookup.
+        never gets a duplicate append either. Registers the
+        ``os.path.normpath()`` spelling, so a non-canonical form (trailing
+        slash, double separator, embedded ``./``) still matches on lookup,
+        and the symlink-free spelling when it differs (see module
+        docstring).
 
         Trims the OLDEST half of both structures once
         ``max_tracked_stale_prefixes`` is exceeded -- see module
@@ -624,27 +630,66 @@ class ChunkStoreThreadCache:
         """
         if not path_prefix:
             raise ValueError("path_prefix must be a non-empty string")
-        normalized = os.path.normpath(path_prefix)
         with self._stale_prefixes_lock:
-            if normalized in self._stale_prefixes:
-                return
-            self._stale_prefixes.add(normalized)
-            self._stale_prefixes_ordered.append(normalized)
+            waiting = [p for p in self._unresolved_paths if p != path_prefix]
+        self._register_stale(os.path.normpath(path_prefix))
+        # ^ invariant storage outage => <= 1 failed resolve here besides this call's own
+        for path in waiting:
+            if not self._register_real_spelling(path):
+                break
+        self._register_real_spelling(path_prefix)
 
+    def _register_stale(self, *spellings: str) -> None:
+        with self._stale_prefixes_lock:
+            self._append_stale(spellings)
             if len(self._stale_prefixes_ordered) > self._max_tracked_stale_prefixes:
                 trim_count = len(self._stale_prefixes_ordered) - (
                     self._max_tracked_stale_prefixes // 2
                 )
-                # Round-4 floor-bug fix: never trim the newest
-                # just-registered entry, even at a tiny cap where
-                # `cap // 2 == 0` would otherwise discard EVERYTHING
-                # (silently disabling invalidation entirely).
-                trim_count = min(trim_count, len(self._stale_prefixes_ordered) - 1)
                 trimmed = self._stale_prefixes_ordered[:trim_count]
                 del self._stale_prefixes_ordered[:trim_count]
                 self._stale_prefixes_trim_offset += trim_count
-                for stale_path in trimmed:
-                    self._stale_prefixes.discard(stale_path)
+                self._stale_prefixes.difference_update(trimmed)
+                self._append_stale(spellings)
+
+    # ^ invariant caller holds _stale_prefixes_lock
+    def _append_stale(self, spellings: Tuple[str, ...]) -> None:
+        for spelling in spellings:
+            if spelling not in self._stale_prefixes:
+                self._stale_prefixes.add(spelling)
+                self._stale_prefixes_ordered.append(spelling)
+
+    # ^ hazard resolving under _stale_prefixes_lock => a slow mount blocks _is_stale on every query
+    def _register_real_spelling(self, path: str) -> bool:
+        # ^ why strict=True, not the default; the default swallows every lstat error => unresolved spelling, silently
+        try:
+            real = os.path.realpath(path, strict=True)
+        except FileNotFoundError:
+            # ^ order a peer may delete the snapshot before this call; its existing parents still resolve
+            real = os.path.realpath(path)
+        except OSError as exc:
+            self._keep_unresolved(path, exc)
+            return False
+        self._register_stale(os.path.normpath(path), real)
+        with self._stale_prefixes_lock:
+            self._unresolved_paths.pop(path, None)
+        return True
+
+    def _keep_unresolved(self, path: str, exc: OSError) -> None:
+        with self._stale_prefixes_lock:
+            already_reported = path in self._unresolved_paths
+            self._unresolved_paths[path] = None
+            self._unresolved_paths.move_to_end(path)
+            if len(self._unresolved_paths) > self._max_tracked_stale_prefixes:
+                self._unresolved_paths.popitem(last=False)
+        if not already_reported:
+            logger.warning(
+                "Could not resolve symlinks of superseded snapshot %s (%s); a "
+                "store opened by its real path keeps its reader lease until a "
+                "later snapshot invalidation in this process resolves it",
+                path,
+                exc,
+            )
 
     def _is_stale(self, db_path_str: str) -> bool:
         """True iff ``db_path_str`` equals a registered stale prefix, or

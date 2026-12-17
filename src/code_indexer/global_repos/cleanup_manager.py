@@ -77,10 +77,13 @@ class CleanupManager:
 
     #: Hard ceiling on consecutive "still in use" deferrals for one path
     #: (~1 hour at the cadence above). Past it the path is escalated to the
-    #: ordinary failure path so the circuit breaker still applies. Without
-    #: this bound a permanently-held snapshot would be retried forever --
-    #: a failed delete must never become an unbounded wait (Messi Rule #14).
+    #: ordinary failure path so the circuit breaker still applies: a
+    #: permanently-held snapshot is then reported at CRITICAL and left alone
+    #: for TRIPPED_RETRY_DELAY_SECONDS instead of being deferred silently.
     MAX_IN_USE_DEFERRALS = 12
+
+    # ^ why a long fixed delay, not giving up; one operator and ~900 repositories => cleanup must converge without a restart
+    TRIPPED_RETRY_DELAY_SECONDS = 3600.0
 
     #: Story #1457 AC13: default minimum retention age (seconds) a
     #: superseded versioned snapshot must remain undeleted after being
@@ -152,6 +155,10 @@ class CleanupManager:
         # queues the same row; once a PEER deletes the path and removes the
         # row, this node's copy is stale -- see _deleted_by_peer.
         self._durably_pending: Set[str] = set()
+        # ^ invariant guarded by _queue_lock; path => monotonic time the loop queues it again after a breaker trip
+        self._tripped_retry_at: Dict[str, float] = {}
+        # ^ invariant guarded by _queue_lock; paths scheduled after the current pass took its list
+        self._scheduled_since_pass: Set[str] = set()
         self._running = False
         self._thread: Optional[threading.Thread] = None
         # Per-path failure tracking for backoff and circuit breaker
@@ -334,10 +341,12 @@ class CleanupManager:
 
         with self._queue_lock:
             self._cleanup_queue.add(index_path)
+            self._scheduled_since_pass.add(index_path)
+            self._tripped_retry_at.pop(index_path, None)
             # setdefault: schedule_cleanup fires AT the swap that supersedes
             # a version, so "scheduled_at" genuinely is the supersession
-            # moment -- a re-schedule of an already-queued path must NOT
-            # reset its age.
+            # moment -- a re-schedule of an already-queued (or tripped)
+            # path must NOT reset its age.
             self._scheduled_at.setdefault(index_path, scheduled_at)
             logger.info(f"Scheduled cleanup for: {index_path}")
 
@@ -391,11 +400,11 @@ class CleanupManager:
             return self._failure_counts.get(index_path, 0)
 
     def _reset_failure_count(self, index_path: str) -> None:
-        """Clear failure count, deferral count and retry time for path after
-        successful deletion.
+        """Clear failure count, deferral count and retry time for path, after
+        a successful deletion or a circuit-breaker trip.
 
         Bug #1844: the in-use deferral counter is cleared here too -- this is
-        the single post-success cleanup point for per-path retry state, and a
+        the single cleanup point for per-path retry state, and a
         surviving counter would both leak an entry per snapshot ever deferred
         and make a later deferral inherit a stale count and escalate early.
         """
@@ -569,12 +578,11 @@ class CleanupManager:
         """Remove a durably-pending deletion row for ``index_path`` (Bug
         #1567), a no-op when no persistence_backend is wired.
 
-        Called after a path is actually deleted, and after the circuit
-        breaker permanently abandons a path. Fail-soft: a backend failure
-        here must never affect the caller, which already completed the
-        action this row was tracking -- a stale row that survives will
+        Called only after a path is actually deleted. Fail-soft: a backend
+        failure here must never affect the caller, which already completed
+        the action this row was tracking -- a stale row that survives will
         just be re-hydrated on the next restart and no-op harmlessly (the
-        path is already gone, or already circuit-breaker-abandoned).
+        path is already gone).
         """
         if self._persistence_backend is None:
             return
@@ -819,15 +827,21 @@ class CleanupManager:
         Process the cleanup queue and delete eligible paths.
 
         Applies FD monitoring (at most FD_HIGH_MAX_DELETIONS_PER_CYCLE
-        deletions while usage is high), circuit breaker (remove permanently
-        after MAX_FAILURES), and exponential backoff (skip until delay elapses).
+        deletions while usage is high), circuit breaker (after MAX_FAILURES
+        drop the path for TRIPPED_RETRY_DELAY_SECONDS, then queue it again
+        with a fresh budget), and exponential backoff (skip until delay elapses).
         Registers index_cleanup jobs in JobTracker for dashboard visibility (Story #314).
         """
         fd_usage_high = self._note_fd_usage()
         deletion_attempts = 0
 
+        now = time.monotonic()
         with self._queue_lock:
+            for path in [p for p, due in self._tripped_retry_at.items() if now >= due]:
+                del self._tripped_retry_at[path]
+                self._cleanup_queue.add(path)
             paths_to_check = list(self._cleanup_queue)
+            self._scheduled_since_pass.clear()
 
         for path in paths_to_check:
             if (
@@ -838,32 +852,28 @@ class CleanupManager:
             failure_count = self._get_failure_count(path)
             if failure_count >= self.MAX_FAILURES:
                 with self._queue_lock:
-                    self._cleanup_queue.discard(path)
-                    # Story #1457 AC13: drop the age-tracking entry too, so
-                    # a circuit-breaker-abandoned path does not leak in
-                    # _scheduled_at forever.
-                    self._scheduled_at.pop(path, None)
-                # Bug #1567 (Codex review): deliberately do NOT call
-                # self._remove_persisted(path) here. failure_count is
-                # intentionally NOT persisted (it is per-process, unlike
-                # scheduled_at), so removing the durable row on a
-                # circuit-breaker trip would abandon a genuinely-stuck
-                # deletion FOREVER -- reintroducing the exact leak class
-                # this bug exists to close, just triggered by a different
-                # failure mode. Leaving the row durable means the NEXT
-                # process/worker restart (or the periodic orphan sweep's
-                # own schedule_cleanup call, which is a no-op against an
-                # already-present row) re-hydrates it with a FRESH
-                # in-memory failure budget -- a real retry-after, driven
-                # by the natural process lifecycle rather than a second
-                # persisted counter. Only THIS process's in-memory queue
-                # entry is dropped, so it stops hot-looping on a path it
-                # has already proven it cannot delete.
+                    scheduled_meanwhile = path in self._scheduled_since_pass
+                    if not scheduled_meanwhile:
+                        self._cleanup_queue.discard(path)
+                        self._tripped_retry_at[path] = (
+                            time.monotonic() + self.TRIPPED_RETRY_DELAY_SECONDS
+                        )
+                # ^ hazard resetting before the drop => a concurrent schedule_cleanup is lost with the drop
+                self._reset_failure_count(path)
+                # ^ hazard removing the durable row here => a restart forgets the snapshot; test:test_circuit_breaker_trip_does_not_delete_the_durable_row
+                # ^ why keep _scheduled_at, not drop it; the path is retried, its retention age must not restart
+                outcome = (
+                    "It was scheduled again meanwhile: staying queued with a "
+                    "fresh budget."
+                    if scheduled_meanwhile
+                    else f"Dropping from this process's in-memory queue; "
+                    f"retrying with a fresh budget in "
+                    f"{self.TRIPPED_RETRY_DELAY_SECONDS:.0f}s, or sooner if "
+                    f"it is scheduled again (the durable row survives)."
+                )
                 logger.critical(
                     f"Circuit breaker tripped for {path}: "
-                    f"{failure_count} consecutive failures. "
-                    f"Dropping from this process's in-memory queue "
-                    f"(the durable row survives for a future retry)."
+                    f"{failure_count} consecutive failures. {outcome}"
                 )
                 continue
 

@@ -307,8 +307,8 @@ class TestFreshOpenUnderStalePrefixIsCachedNormally:
 class TestPathNormalization:
     """A stale prefix registered in a non-canonical form (trailing slash,
     double separator) must still evict -- normalization on both
-    registration and lookup via os.path.normpath() (pure string, no
-    filesystem access).
+    registration and lookup via os.path.normpath(). Lookup makes no
+    filesystem access; registration also resolves symlinks.
     """
 
     def test_invalidate_prefix_with_trailing_slash_still_evicts(self, tmp_path, cache):
@@ -351,8 +351,10 @@ class TestNoFilesystemSyscallsOnNormalization:
     """CLAUDE.md standing invariant: `hard` NFSv3 mounts can block a
     filesystem syscall FOREVER. Path(...).resolve() performs real
     lstat/readlink syscalls; os.path.normpath() is pure string
-    manipulation. This locks in that the cache's own normalization and
-    staleness-check code paths never call Path.resolve() -- monkeypatched
+    manipulation. _is_stale() runs on every query and makes no filesystem
+    call; invalidate_prefix() runs once per superseded snapshot and
+    resolves symlinks through os.path.realpath(). This locks in
+    that neither method calls Path.resolve() -- monkeypatched
     to raise if invoked, exercising ONLY the cache's own methods directly
     (not through ChunkStore/open_chunk_store_for_path, which legitimately
     calls Path.resolve() elsewhere for unrelated URI-construction reasons
