@@ -292,16 +292,11 @@ class TestDatabaseBackend:
         # Get project root dynamically
         project_root = Path(__file__).resolve().parent.parent.parent
         db_path = project_root / ".code-indexer/scip/index.scip.db"
-        scip_file = project_root / ".code-indexer/scip/code-indexer.scip"
 
         if not db_path.exists():
             pytest.skip(f"Database not found: {db_path}")
-        if not scip_file.exists():
-            pytest.skip(f"SCIP file not found: {scip_file}")
 
-        backend = DatabaseBackend(
-            db_path, project_root=str(project_root), scip_file=scip_file
-        )
+        backend = DatabaseBackend(db_path, project_root=str(project_root))
 
         # Query SmartIndexer class (ends with #, has ~30 methods)
         start = time.time()
@@ -333,16 +328,11 @@ class TestDatabaseBackend:
         # Get project root dynamically
         project_root = Path(__file__).resolve().parent.parent.parent
         db_path = project_root / ".code-indexer/scip/index.scip.db"
-        scip_file = project_root / ".code-indexer/scip/code-indexer.scip"
 
         if not db_path.exists():
             pytest.skip(f"Database not found: {db_path}")
-        if not scip_file.exists():
-            pytest.skip(f"SCIP file not found: {scip_file}")
 
-        backend = DatabaseBackend(
-            db_path, project_root=str(project_root), scip_file=scip_file
-        )
+        backend = DatabaseBackend(db_path, project_root=str(project_root))
 
         # Query FileFinder class (should have methods)
         start = time.time()

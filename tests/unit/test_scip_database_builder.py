@@ -9,9 +9,23 @@ try:
 except ImportError:
     import sqlite3
 
+import pytest
+
 from cidx_scip.database.builder import SCIPDatabaseBuilder
 from cidx_scip.database.schema import DatabaseManager
 from cidx_scip.protobuf import scip_pb2
+from tests.utils.scip_example_index import (
+    CLI_MAIN,
+    CLI_MODULE,
+    COMPUTE,
+    HELPER,
+    PICK,
+    PREFIX,
+    ROUND,
+    RUN,
+    SCALE,
+    build_example_index,
+)
 
 
 class TestSchemaCreation:
@@ -1113,3 +1127,80 @@ class TestComputeEnclosingRanges:
             assert cg_from_getUser > 0, (
                 f"FIX VERIFICATION FAILED: getUser has {cg_from_getUser} call_graph entries (expected >0)"
             )
+
+
+FUNCTION_CALLERS = {COMPUTE, HELPER, ROUND, RUN, PICK, SCALE, CLI_MAIN}
+
+
+class TestParametersAreNotScopes:
+    @pytest.mark.parametrize(
+        "table,caller_column,expected",
+        [
+            ("call_graph", "caller_symbol_id", FUNCTION_CALLERS | {CLI_MODULE}),
+            (
+                "symbol_references",
+                "from_symbol_id",
+                FUNCTION_CALLERS | {CLI_MODULE, "`pkg.service`/ExampleService#"},
+            ),
+        ],
+    )
+    def test_only_functions_classes_and_modules_are_callers(
+        self, tmp_path, table, caller_column, expected
+    ):
+        db_path = build_example_index(tmp_path)
+
+        with sqlite3.connect(db_path) as conn:
+            callers = conn.execute(
+                f"SELECT DISTINCT s.name FROM {table} e "
+                f"JOIN symbols s ON s.id = e.{caller_column}"
+            ).fetchall()
+
+        assert {name.removeprefix(PREFIX) for (name,) in callers} == expected
+
+    @pytest.mark.parametrize(
+        "table,caller_column,callee_column",
+        [
+            ("call_graph", "caller_symbol_id", "callee_symbol_id"),
+            ("symbol_references", "from_symbol_id", "to_symbol_id"),
+        ],
+    )
+    def test_module_owns_calls_after_the_last_function(
+        self, tmp_path, table, caller_column, callee_column
+    ):
+        with sqlite3.connect(build_example_index(tmp_path)) as conn:
+            edges = conn.execute(
+                f"SELECT f.name, t.name FROM {table} e "
+                f"JOIN symbols f ON f.id = e.{caller_column} "
+                f"JOIN symbols t ON t.id = e.{callee_column}"
+            ).fetchall()
+
+        module, main = PREFIX + CLI_MODULE, PREFIX + CLI_MAIN
+        assert {callee.removeprefix(PREFIX) for f, callee in edges if f == module} == {
+            HELPER,
+            CLI_MAIN,
+            RUN,
+        }
+        assert [caller for caller, callee in edges if callee == main] == [module]
+
+    @pytest.mark.parametrize(
+        "inner,line", [("pkg/f().(x)", 10), ("pkg/f(+1).(x)", 10), ("local 3", 12)]
+    )
+    def test_function_range_reaches_the_next_function(self, inner, line):
+        occurrences = [
+            {
+                "symbol_name": name,
+                "document_index": 0,
+                "start_line": start,
+                "role": 1,
+                "enclosing_range_start_line": ranged,
+            }
+            for name, start, ranged in [
+                ("pkg/f().", 10, None),
+                (inner, line, None),
+                ("pkg/g().", 20, 20),
+            ]
+        ]
+
+        ranges = SCIPDatabaseBuilder()._compute_enclosing_ranges(occurrences)
+
+        assert ranges == {(0, "pkg/f()."): (10, 19)}

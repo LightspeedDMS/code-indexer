@@ -125,6 +125,8 @@ DEPTH BEHAVIOR: depth=1 shows direct dependents only. depth=2+ shows transitive 
 
 DEPTH VALIDATION: depth outside [1, 10] is rejected, not clamped -- returns {success: false, error: "depth must be between 1 and 10, got N", affected_symbols: [], affected_files: []}.
 
+RESULTS: contains every scip_dependents result of the same depth, modules included. Parameters, local variables and the queried symbol itself are never listed.
+
 USE FOR: Pre-change impact analysis, estimating blast radius of refactoring, finding all affected code paths.
 NOT FOR: Finding definition (scip_definition), tracing specific A->B paths (scip_callchain).
 

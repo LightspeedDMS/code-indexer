@@ -51,9 +51,12 @@ cidx scip rebuild --force backend      # regenerate a project that already succe
 - The indexer first writes a `.scip` protobuf file. `generate` converts it to `index.scip.db`, verifies the
   database against it, and deletes the `.scip` file when verification passes. Only `index.scip.db` is used by
   queries.
-- `cidx scip generate --skip-verify` skips that verification and keeps the `.scip` file. While a `.scip` file is
-  present next to `index.scip.db`, queries returned different results in testing (14 dependents instead of 4 for
-  the same symbol); run `cidx scip generate` again after verifying so the `.scip` file is removed.
+- `cidx scip generate --skip-verify` skips that verification and keeps the `.scip` file. A leftover `.scip` file
+  does not change any query result.
+- Databases built by an older version keep working, but some of their callers are wrong. Older versions credited code
+  to the nearest function defined above it: the rest of a function after an inner function ends, decorator lines, and
+  code at module or class level. `dependents`, `dependencies`, `impact` and `callchain` repeat those wrong callers
+  until the index is regenerated with `cidx scip generate` or `cidx scip rebuild --force PATH`.
 - `cidx scip generate --project PATH` is accepted but currently ignored: every discovered project is indexed. To
   regenerate one project, use `cidx scip rebuild PATH`.
 - `rebuild` needs project paths or `--failed`; with neither it exits with
@@ -101,11 +104,24 @@ cidx scip context AuthService --limit 5
 
 ```
 $ cidx scip dependents UserStore
-Found 2 dependent(s) for 'UserStore':
+Found 3 dependent(s) for 'UserStore':
 
+  app.service/AuthService#login(). (app/service.py:7) [calls]
   app.service/AuthService#store. (app/service.py:5) [calls]
   app.service/__init__: (app/service.py:0) [calls]
 ```
+
+`dependents`, `dependencies` and `impact` read the same call graph:
+
+- `impact SYMBOL --depth N` contains every row of `dependents SYMBOL --depth N`.
+- A query for a class covers the class and its members: `dependents UserStore` includes the callers of
+  `find_user()`. The class and its members are never part of the answer.
+- Results name functions, classes, attributes and modules (`<module>/__init__:`), never parameters or local
+  variables. Each symbol and location appears once, with its smallest depth.
+- Passing a keyword argument (`find_user(name="x")`) counts as a use of the function. `callchain` follows it too.
+  One exception: a function nested inside the called function, calling it through another name
+  (`f2 = f`, then `f2(x=1)`), reads like a use of `f`'s own parameter. That call is found only through the other
+  name, one step deeper, so a `callchain` at the depth limit can miss it.
 
 ## Symbol Matching and Output
 

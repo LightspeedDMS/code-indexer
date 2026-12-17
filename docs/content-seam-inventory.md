@@ -22,12 +22,12 @@ uses the running server's backend selections, state paths, and mount information
 | unclassified | 0 |
 | repo-read | 0 |
 | repo-write | 0 |
-| cidx-state-in-repo | 991 |
+| cidx-state-in-repo | 988 |
 | migrated | 518 |
 | refused | 8 |
 | local-only | 522 |
 | cidx-state | 978 |
-| not-repo | 540 |
+| not-repo | 541 |
 
 ## Modules with open rows
 
@@ -50,7 +50,6 @@ uses the running server's backend selections, state paths, and mount information
 | `cidx_scip/indexers/typescript.py` | 0 | 0 | 0 | 1 |
 | `cidx_scip/query/backends.py` | 0 | 0 | 0 | 1 |
 | `cidx_scip/query/composites.py` | 0 | 0 | 0 | 6 |
-| `cidx_scip/query/loader.py` | 0 | 0 | 0 | 3 |
 | `cidx_scip/query/primitives.py` | 0 | 0 | 0 | 2 |
 | `cidx_scip/server/index_builder.py` | 0 | 0 | 0 | 2 |
 | `cidx_scip/server/lifecycle.py` | 0 | 0 | 0 | 7 |

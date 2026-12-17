@@ -2,16 +2,11 @@
 
 from cidx_scip._platform import INDEX_DIRNAME
 from ..paths import SCIP_DIRNAME
-import logging
 from dataclasses import dataclass
 from pathlib import Path
 from typing import List, Optional, Tuple, TYPE_CHECKING
 
 from cidx_scip._platform import resolve_if_within_root
-
-from .loader import SCIPLoader
-
-logger = logging.getLogger(__name__)
 
 if TYPE_CHECKING:
     from .backends import CallChain, DatabaseBackend
@@ -295,15 +290,10 @@ class SCIPQueryEngine:
                 does not resolve inside its repository root
         """
         # Handle both .scip and .scip.db paths
-        scip_file_str = str(scip_file)
-        if scip_file_str.endswith(".db"):
-            # Already .scip.db path - strip .db to get .scip path
-            self.scip_file = Path(scip_file_str.removesuffix(".db"))
+        if str(scip_file).endswith(".db"):
             self.db_path = scip_file
         else:
-            # .scip path provided
-            self.scip_file = scip_file
-            self.db_path = Path(scip_file_str + ".db")
+            self.db_path = Path(str(scip_file) + ".db")
 
         # Verify database exists
         if not self.db_path.exists():
@@ -324,47 +314,23 @@ class SCIPQueryEngine:
                 f"SCIP index {self.db_path} does not resolve inside "
                 f"repository root {confine_root}"
             )
-        protobuf_usable = self.scip_file.exists()
-        if (
-            protobuf_usable
-            and confine_root is not None
-            and resolve_if_within_root(self.scip_file, confine_root) is None
-        ):
-            logger.warning(
-                "Ignoring SCIP protobuf %s: it does not resolve inside "
-                "repository root %s",
-                self.scip_file,
-                resolved_root,
-            )
-            protobuf_usable = False
-
-        # Load protobuf index only if .scip file exists (it's deleted after conversion to save space)
-        self.loader = SCIPLoader()
-        self.index = self.loader.load(self.scip_file) if protobuf_usable else None
-        # The project root comes from WHERE the database sits, whenever it
-        # sits in the standard layout -- never from the index's own metadata
-        # first. an index built by the delegated plugin records the
-        # sandbox's build directory (``file:///workspace``), which says
+        # The project root comes from WHERE the database sits, never from the
+        # index's own metadata. An index built by the delegated plugin records
+        # the sandbox's build directory (``file:///workspace``), which says
         # nothing about this repository: every stored path then resolved
         # under /workspace, was refused, and every SCIP result's context was
-        # None (and ``project`` showed the sandbox path). A local indexer's
-        # recorded root is this same directory, so local results keep theirs.
+        # None (and ``project`` showed the sandbox path).
         project_root = _layout_project_root(self.db_path.parent)
         if project_root is None:
             # Not the ".code-indexer/scip" layout (e.g. a synthetic fixture):
-            # the index's own root when there is one, else the pre-#1630
-            # two-level heuristic.
-            if self.index is not None:
-                project_root = self.index.metadata.project_root
-            else:
-                project_root = str(self.db_path.parent.parent.parent)
+            # the pre-#1630 two-level heuristic.
+            project_root = str(self.db_path.parent.parent.parent)
 
         from .backends import DatabaseBackend
 
         self.backend = DatabaseBackend(
             self.db_path,
             project_root=project_root,
-            scip_file=self.scip_file if protobuf_usable else None,
             trusted_root=resolved_root,
         )
         self.db_conn = self.backend.conn
@@ -372,9 +338,6 @@ class SCIPQueryEngine:
     def find_definition(self, symbol: str, exact: bool = False) -> List[QueryResult]:
         """
         Find definition locations for a symbol.
-
-        Uses database backend if available (300-400x faster), otherwise falls back
-        to protobuf scanning.
 
         Args:
             symbol: Symbol name to search for (e.g., "UserService", "authenticate")
@@ -390,13 +353,6 @@ class SCIPQueryEngine:
     ) -> List[QueryResult]:
         """
         Find all references to a symbol.
-
-        Uses database backend if available (300-400x faster), otherwise falls back
-        to protobuf scanning.
-
-        Note: Database backend currently only supports exact=True matching behavior
-        (SCIP symbol path matching). When exact=False is requested with database
-        backend, falls back to protobuf scanning for substring matching.
 
         Args:
             symbol: Symbol name to search for
@@ -414,9 +370,6 @@ class SCIPQueryEngine:
         """
         Get symbols that this symbol depends on.
 
-        Uses database backend if available (150-200x faster), otherwise falls back
-        to protobuf scanning.
-
         Args:
             symbol: Symbol name to analyze
             depth: Depth of transitive dependencies (1 = direct only)
@@ -433,9 +386,6 @@ class SCIPQueryEngine:
         """
         Get symbols that depend on this symbol.
 
-        Uses database backend if available (150-200x faster), otherwise falls back
-        to protobuf scanning.
-
         Args:
             symbol: Symbol name to analyze
             depth: Depth of transitive dependents (1 = direct only)
@@ -449,9 +399,6 @@ class SCIPQueryEngine:
     def analyze_impact(self, symbol: str, depth: int = 3):
         """
         Analyze impact of changing symbol (transitive dependents grouped by file).
-
-        Uses database backend if available (150x faster), otherwise falls back
-        to protobuf scanning.
 
         Args:
             symbol: Symbol name to analyze

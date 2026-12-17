@@ -679,7 +679,7 @@ def _create_depth3_transitive_database(tmp_path: Path, filename: str) -> tuple:
     """
     Create test database with 4-symbol transitive chain for depth=3 performance testing.
 
-    Creates symbols A, B, C, D and inserts symbol_references relationships.
+    Creates symbols A, B, C, D and inserts call_graph relationships.
 
     Returns:
         Tuple of (conn, scip_file, symbol_ids_dict)
@@ -721,14 +721,14 @@ def _create_depth3_transitive_database(tmp_path: Path, filename: str) -> tuple:
         name: _get_symbol_id(conn, symbol) for name, symbol in symbols.items()
     }
 
-    # Insert symbol_references chain: A->B, B->C, C->D
+    # Insert call_graph chain: A->B, B->C, C->D
     cursor = conn.cursor()
     cursor.executemany(
-        "INSERT INTO symbol_references (from_symbol_id, to_symbol_id, relationship_type, occurrence_id) VALUES (?, ?, ?, ?)",
+        "INSERT INTO call_graph (caller_symbol_id, callee_symbol_id, relationship) VALUES (?, ?, ?)",
         [
-            (symbol_ids["SymbolA"], symbol_ids["SymbolB"], "reference", 1),
-            (symbol_ids["SymbolB"], symbol_ids["SymbolC"], "reference", 2),
-            (symbol_ids["SymbolC"], symbol_ids["SymbolD"], "reference", 3),
+            (symbol_ids["SymbolA"], symbol_ids["SymbolB"], "reference"),
+            (symbol_ids["SymbolB"], symbol_ids["SymbolC"], "reference"),
+            (symbol_ids["SymbolC"], symbol_ids["SymbolD"], "reference"),
         ],
     )
     conn.commit()
@@ -1645,23 +1645,15 @@ class TestGetDependents:
         finally:
             conn.close()
 
-    def test_get_dependents_hybrid_returns_all_symbol_types(self, tmp_path: Path):
-        """
-        HYBRID TEST: Verify get_dependents returns ALL symbol types (Epic #598 requirement).
-
-        Current call_graph implementation returns only function calls.
-        Hybrid implementation must return ALL reference types: imports, attributes, variables, calls.
-
-        This test will FAIL until hybrid implementation is complete.
-        """
+    def test_get_dependents_returns_all_symbol_types(self, tmp_path: Path):
+        """Dependents cover imports, attributes, variables and calls (Epic #598)."""
         from cidx_scip.database.queries import get_dependents
 
         # Create test database with diverse symbol references
-        conn, scip_file, target_id, refs = _create_hybrid_test_database(tmp_path)
+        conn, _, target_id, refs = _create_hybrid_test_database(tmp_path)
 
         try:
-            # Execute hybrid query (will need scip_file parameter)
-            results = get_dependents(conn, target_id, depth=1, scip_file=scip_file)
+            results = get_dependents(conn, target_id, depth=1)
 
             # Verify ALL 4 reference types are returned
             result_symbols = {r["symbol_name"] for r in results}
@@ -1672,39 +1664,21 @@ class TestGetDependents:
             assert refs["caller"] in result_symbols, "Function call missing"
 
             assert len(result_symbols) == 4, (
-                f"Expected 4 dependent symbols (all reference types), got {len(result_symbols)}. "
-                f"Call_graph returns only calls. Hybrid must return ALL references."
+                f"Expected 4 dependent symbols (all reference types), got {len(result_symbols)}."
             )
 
         finally:
             conn.close()
 
-    def test_get_dependencies_hybrid_returns_all_symbol_types(self, tmp_path: Path):
-        """
-        HYBRID TEST: Verify get_dependencies returns ALL symbol types (Epic #598 requirement).
-
-        Current call_graph implementation returns only function calls.
-        Hybrid implementation must return ALL reference types that target symbol uses.
-
-        This test creates a symbol that USES 4 different symbols via:
-        - import statement (import dependency)
-        - attribute access (attribute dependency)
-        - variable reference (variable dependency)
-        - function call (call dependency)
-
-        Expected: get_dependencies returns ALL 4 dependency types.
-        This test will FAIL until hybrid implementation is complete.
-        """
+    def test_get_dependencies_returns_all_symbol_types(self, tmp_path: Path):
+        """Dependencies cover imports, attributes, variables and calls (Epic #598)."""
         from cidx_scip.database.queries import get_dependencies
 
         # Create test database for dependencies (target USES other symbols)
-        conn, scip_file, target_id, deps = _create_hybrid_dependencies_test_database(
-            tmp_path
-        )
+        conn, _, target_id, deps = _create_hybrid_dependencies_test_database(tmp_path)
 
         try:
-            # Execute hybrid query (will need scip_file parameter)
-            results = get_dependencies(conn, target_id, depth=1, scip_file=scip_file)
+            results = get_dependencies(conn, target_id, depth=1)
 
             # Verify ALL 4 dependency types are returned
             result_symbols = {r["symbol_name"] for r in results}
@@ -1717,15 +1691,14 @@ class TestGetDependents:
             assert deps["called"] in result_symbols, "Function call dependency missing"
 
             assert len(result_symbols) == 4, (
-                f"Expected 4 dependency symbols (all reference types), got {len(result_symbols)}. "
-                f"Call_graph returns only calls. Hybrid must return ALL dependencies."
+                f"Expected 4 dependency symbols (all reference types), got {len(result_symbols)}."
             )
 
         finally:
             conn.close()
 
     @pytest.mark.slow
-    def test_get_dependents_hybrid_depth_3_performance(self, tmp_path: Path):
+    def test_get_dependents_depth_3_performance(self, tmp_path: Path):
         """
         PERFORMANCE TEST: get_dependents depth=3 must complete in <1s (Story #611).
 
@@ -1737,29 +1710,27 @@ class TestGetDependents:
         from cidx_scip.database.queries import get_dependents
 
         # Create base database with 4 symbols
-        conn, scip_file, symbol_ids = _create_depth3_transitive_database(
+        conn, _, symbol_ids = _create_depth3_transitive_database(
             tmp_path, "test_dependents_depth3.scip"
         )
 
         try:
             # Override with reverse dependencies for dependents test: B->A, C->B, D->C
             cursor = conn.cursor()
-            cursor.execute("DELETE FROM symbol_references")
+            cursor.execute("DELETE FROM call_graph")
             cursor.executemany(
-                "INSERT INTO symbol_references (from_symbol_id, to_symbol_id, relationship_type, occurrence_id) VALUES (?, ?, ?, ?)",
+                "INSERT INTO call_graph (caller_symbol_id, callee_symbol_id, relationship) VALUES (?, ?, ?)",
                 [
-                    (symbol_ids["SymbolB"], symbol_ids["SymbolA"], "reference", 1),
-                    (symbol_ids["SymbolC"], symbol_ids["SymbolB"], "reference", 2),
-                    (symbol_ids["SymbolD"], symbol_ids["SymbolC"], "reference", 3),
+                    (symbol_ids["SymbolB"], symbol_ids["SymbolA"], "reference"),
+                    (symbol_ids["SymbolC"], symbol_ids["SymbolB"], "reference"),
+                    (symbol_ids["SymbolD"], symbol_ids["SymbolC"], "reference"),
                 ],
             )
             conn.commit()
 
             # Test depth=3 query performance
             start_time = time.time()
-            results = get_dependents(
-                conn, symbol_ids["SymbolA"], depth=3, scip_file=scip_file
-            )
+            results = get_dependents(conn, symbol_ids["SymbolA"], depth=3)
             elapsed = time.time() - start_time
 
             # Verify all 3 dependents returned
@@ -1778,7 +1749,7 @@ class TestGetDependents:
             conn.close()
 
     @pytest.mark.slow
-    def test_get_dependencies_hybrid_depth_3_performance(self, tmp_path: Path):
+    def test_get_dependencies_depth_3_performance(self, tmp_path: Path):
         """
         PERFORMANCE TEST: get_dependencies depth=3 must complete in <1s (Story #611).
 
@@ -1790,16 +1761,14 @@ class TestGetDependents:
         from cidx_scip.database.queries import get_dependencies
 
         # Create database with transitive chain A->B->C->D
-        conn, scip_file, symbol_ids = _create_depth3_transitive_database(
+        conn, _, symbol_ids = _create_depth3_transitive_database(
             tmp_path, "test_dependencies_depth3.scip"
         )
 
         try:
             # Test depth=3 query performance
             start_time = time.time()
-            results = get_dependencies(
-                conn, symbol_ids["SymbolA"], depth=3, scip_file=scip_file
-            )
+            results = get_dependencies(conn, symbol_ids["SymbolA"], depth=3)
             elapsed = time.time() - start_time
 
             # Verify all 3 dependencies returned
@@ -3443,18 +3412,10 @@ def _create_false_positive_test_database():
     helper_id = _get_symbol_id(conn, helper_class)
     repo_id = _get_symbol_id(conn, repo_class)
 
-    cursor = conn.cursor()
-
-    # Get occurrence ID for InnerHelper
-    cursor.execute(
-        "SELECT id FROM occurrences WHERE symbol_id = ? LIMIT 1", (helper_id,)
-    )
-    helper_occ_id = cursor.fetchone()[0]
-
-    # Add symbol reference: InnerHelper depends on DataRepository
-    cursor.execute(
-        "INSERT INTO symbol_references (from_symbol_id, to_symbol_id, relationship_type, occurrence_id) VALUES (?, ?, ?, ?)",
-        (helper_id, repo_id, "calls", helper_occ_id),
+    # Add call graph edge: InnerHelper depends on DataRepository
+    conn.execute(
+        "INSERT INTO call_graph (caller_symbol_id, callee_symbol_id, relationship) VALUES (?, ?, ?)",
+        (helper_id, repo_id, "calls"),
     )
     conn.commit()
 
@@ -3499,9 +3460,9 @@ class TestDependenciesHybridClassLevelBug:
 
     def test_dependencies_hybrid_includes_class_level_dependencies(self):
         """
-        Verify hybrid mode finds class-level dependencies.
+        Verify get_dependencies finds class-level dependencies.
 
-        BUG: _get_dependencies_hybrid() uses enclosing_range filtering
+        BUG: an earlier query used enclosing_range filtering
         which only finds references WITHIN a method's lexical scope.
 
         MISSES:
@@ -3520,7 +3481,7 @@ class TestDependenciesHybridClassLevelBug:
 
         try:
             # Execute hybrid mode query
-            deps = get_dependencies(conn, service_id, depth=1, scip_file=scip_file)
+            deps = get_dependencies(conn, service_id, depth=1)
 
             # Debug output
             print(f"\nDependencies found: {len(deps)}")
@@ -3589,7 +3550,7 @@ class TestDependenciesHybridClassLevelBug:
 
         try:
             # Query dependencies of UserService#Inner class
-            deps = get_dependencies(conn, inner_id, depth=1, scip_file=scip_file)
+            deps = get_dependencies(conn, inner_id, depth=1)
             dep_symbols = {d["symbol_name"] for d in deps}
 
             # CRITICAL: DataRepository should NOT appear (would be false positive)
@@ -3643,9 +3604,7 @@ class TestDependenciesHybridClassLevelBug:
             builder = SCIPDatabaseBuilder()
             builder.build(scip_file, db_manager.db_path)
 
-        backend = DatabaseBackend(
-            db_path, project_root="test-fixtures/scip-java-mock", scip_file=scip_file
-        )
+        backend = DatabaseBackend(db_path, project_root="test-fixtures/scip-java-mock")
 
         # Test 1: Expand UserController CLASS (ID=1) to methods
         usercontroller_methods = backend._expand_class_to_methods(1)

@@ -7,7 +7,7 @@ import stat
 from abc import ABC, abstractmethod
 from dataclasses import dataclass
 from pathlib import Path
-from typing import TYPE_CHECKING, Dict, List, Optional, Set, Tuple
+from typing import TYPE_CHECKING, Any, Callable, Dict, List, Optional, Set, Tuple
 
 try:
     from pysqlite3 import dbapi2 as sqlite3
@@ -24,6 +24,7 @@ from cidx_scip._platform import (
     resolve_if_within_root,
 )
 
+from ..database.symbol_names import is_parameter
 from .primitives import QueryResult, _find_scip_repo_root, resolve_scip_trust_root
 
 if TYPE_CHECKING:
@@ -229,7 +230,6 @@ class DatabaseBackend(SCIPBackend):
         self,
         db_path: Path,
         project_root: str = "",
-        scip_file: Optional[Path] = None,
         trusted_root: Optional[Path] = None,
     ):
         """
@@ -238,7 +238,6 @@ class DatabaseBackend(SCIPBackend):
         Args:
             db_path: Path to .scip.db database file
             project_root: Project root path for QueryResult objects
-            scip_file: Optional path to .scip protobuf file for hybrid mode (ALL symbol references)
             trusted_root: Repository root that source-context reads and the
                 version-marker write are confined to. When None it is the
                 directory above ``.code-indexer/scip`` in the db's unresolved
@@ -292,7 +291,6 @@ class DatabaseBackend(SCIPBackend):
         else:
             self.conn = sqlite3.connect(db_path)
         self.project_root = project_root
-        self.scip_file = scip_file
 
         # Run migration to ensure indexes exist (Story #609). Skipped for
         # read-only snapshots (Bug #1616): the connection cannot write, and
@@ -620,7 +618,7 @@ class DatabaseBackend(SCIPBackend):
         results = []
         for row in db_results:
             # Filter out parameter definitions (noise)
-            if "().(" in row["symbol_name"]:
+            if is_parameter(row["symbol_name"]):
                 continue
 
             result = QueryResult(
@@ -674,49 +672,10 @@ class DatabaseBackend(SCIPBackend):
         """Get dependencies using database queries."""
         from ..database.queries import get_dependencies as db_get_dependencies
 
-        # Find definition to get symbol_id
         definitions = self.find_definition(symbol, exact=exact)
-        if not definitions:
-            return []
-
-        # Get symbol_id from database
-        cursor = self.conn.cursor()
-        results = []
-
-        for defn in definitions:
-            cursor.execute("SELECT id FROM symbols WHERE name = ?", (defn.symbol,))
-            row = cursor.fetchone()
-            if row is None:
-                continue
-
-            symbol_id = row[0]
-
-            # SQL CTE handles class→method expansion via target_and_nested
-            db_results = db_get_dependencies(
-                self.conn, symbol_id, depth=depth, scip_file=self.scip_file
-            )
-
-            # Convert database results to QueryResult objects
-            seen_symbols = set()  # Deduplicate across all definitions
-            for db_row in db_results:
-                # Deduplicate by symbol name
-                if db_row["symbol_name"] in seen_symbols:
-                    continue
-                seen_symbols.add(db_row["symbol_name"])
-
-                result = QueryResult(
-                    symbol=db_row["symbol_name"],
-                    project=self.project_root,
-                    file_path=db_row["file_path"],
-                    line=db_row["line"],
-                    column=db_row["column"],
-                    kind="dependency",
-                    relationship=db_row.get("relationship"),
-                    depth=db_row.get("depth"),
-                )
-                results.append(result)
-
-        return results
+        return self._related_symbols(
+            definitions, depth, db_get_dependencies, "dependency"
+        )
 
     def get_dependents(
         self, symbol: str, depth: int = 1, exact: bool = False
@@ -724,43 +683,39 @@ class DatabaseBackend(SCIPBackend):
         """Get dependents using database queries."""
         from ..database.queries import get_dependents as db_get_dependents
 
-        # Find definition to get symbol_id
         definitions = self.find_definition(symbol, exact=exact)
-        if not definitions:
-            return []
+        return self._related_symbols(definitions, depth, db_get_dependents, "dependent")
 
-        # Get symbol_id from database
-        cursor = self.conn.cursor()
-        results = []
-
-        for defn in definitions:
-            cursor.execute("SELECT id FROM symbols WHERE name = ?", (defn.symbol,))
-            row = cursor.fetchone()
-            if row is None:
-                continue
-
-            symbol_id = row[0]
-
-            # Query database for dependents
-            db_results = db_get_dependents(
-                self.conn, symbol_id, depth=depth, scip_file=self.scip_file
+    def _related_symbols(
+        self,
+        definitions: List[QueryResult],
+        depth: int,
+        query: Callable[[sqlite3.Connection, List[int], int], List[Dict[str, Any]]],
+        kind: str,
+    ) -> List[QueryResult]:
+        return [
+            QueryResult(
+                symbol=found["symbol_name"],
+                project=self.project_root,
+                file_path=found["file_path"],
+                line=found["line"],
+                column=found["column"],
+                kind=kind,
+                relationship=found["relationship"],
+                depth=found["depth"],
             )
+            for found in query(self.conn, self._symbol_ids(definitions), depth)
+        ]
 
-            # Convert database results to QueryResult objects
-            for db_row in db_results:
-                result = QueryResult(
-                    symbol=db_row["symbol_name"],
-                    project=self.project_root,
-                    file_path=db_row["file_path"],
-                    line=db_row["line"],
-                    column=db_row["column"],
-                    kind="dependent",
-                    relationship=db_row.get("relationship"),
-                    depth=db_row.get("depth"),
-                )
-                results.append(result)
-
-        return results
+    def _symbol_ids(self, definitions: List[QueryResult]) -> List[int]:
+        ids = []
+        for name in dict.fromkeys(defn.symbol for defn in definitions):
+            row = self.conn.execute(
+                "SELECT id FROM symbols WHERE name = ?", (name,)
+            ).fetchone()
+            if row is not None:
+                ids.append(row[0])
+        return ids
 
     def analyze_impact(self, symbol: str, depth: int = 3) -> List[ImpactResult]:
         """Analyze impact of changing symbol using database queries."""
@@ -772,57 +727,17 @@ class DatabaseBackend(SCIPBackend):
 
         # Find symbol definitions (same pattern as get_dependencies)
         definitions = self.find_definition(symbol, exact=True)
-        if not definitions:
-            return []
 
-        # Get symbol IDs
-        cursor = self.conn.cursor()
-        all_impact_results = []
-
-        for defn in definitions:
-            cursor.execute("SELECT id FROM symbols WHERE name = ?", (defn.symbol,))
-            row = cursor.fetchone()
-            if row is None:
-                continue
-
-            symbol_id = row[0]
-            db_results = db_analyze_impact(
-                self.conn, symbol_id, depth=depth, scip_file=self.scip_file
+        return [
+            ImpactResult(
+                file_path=row["file_path"],
+                symbol_count=row["symbol_count"],
+                symbols=row["symbols"],
             )
-
-            # Convert to ImpactResult objects
-            for db_row in db_results:
-                all_impact_results.append(
-                    ImpactResult(
-                        file_path=db_row["file_path"],
-                        symbol_count=db_row["symbol_count"],
-                        symbols=db_row["symbols"],
-                    )
-                )
-
-        # Merge results from multiple definitions
-        # Group by file_path and deduplicate symbols
-        merged: Dict[str, ImpactResult] = {}
-        for result in all_impact_results:
-            if result.file_path in merged:
-                # Extend symbols list
-                merged[result.file_path].symbols.extend(result.symbols)
-                # Deduplicate symbols using set
-                merged[result.file_path].symbols = list(
-                    set(merged[result.file_path].symbols)
-                )
-                # Recalculate symbol_count after deduplication
-                merged[result.file_path].symbol_count = len(
-                    merged[result.file_path].symbols
-                )
-            else:
-                # Ensure initial result also has deduplicated symbols
-                result.symbols = list(set(result.symbols))
-                result.symbol_count = len(result.symbols)
-                merged[result.file_path] = result
-
-        # Sort by symbol_count DESC
-        return sorted(merged.values(), key=lambda r: r.symbol_count, reverse=True)
+            for row in db_analyze_impact(
+                self.conn, self._symbol_ids(definitions), depth=depth
+            )
+        ]
 
     def _expand_class_to_methods(self, symbol_id: int) -> List[int]:
         """
@@ -867,14 +782,16 @@ class DatabaseBackend(SCIPBackend):
         # Pattern: symbol_name ends with '#', methods are symbol_name + method_name
         # Note: kind field may be NULL in some SCIP indexes (e.g., Python), so we filter by
         # symbol naming convention: methods end with "()" or "()."
+        from ..database.symbol_names import nested_sql
+
         cursor.execute(
-            """
+            f"""
             SELECT id FROM symbols
-            WHERE name LIKE ? || '%'
-            AND name != ?
+            WHERE {nested_sql("name", ":class_name")}
+            AND name != :class_name
             AND (name LIKE '%()' OR name LIKE '%().')
         """,
-            (symbol_name, symbol_name),
+            {"class_name": symbol_name},
         )
 
         method_ids = [r[0] for r in cursor.fetchall()]
@@ -885,22 +802,19 @@ class DatabaseBackend(SCIPBackend):
 
     def _expand_method_to_scopes(self, symbol_id: int) -> List[int]:
         """
-        Expand METHOD symbol to include all internal scopes (parameters, locals).
+        Expand METHOD symbol to include the functions defined inside it.
 
-        Call graph stores relationships at a very granular level - from PARAMETERS
-        and LOCAL VARIABLES inside methods, not from the methods themselves.
-        For example, the method CustomChain#chat(). (ID 381) doesn't appear as a
-        caller in call_graph, but CustomChain#chat().(attempt) (ID 385) does.
-
-        This function expands a method ID to include all its internal scopes so
-        call chain analysis can find the actual call relationships.
+        Parameters are left out: the call chain walk reads a parameter as its
+        function.
 
         Args:
             symbol_id: Symbol ID to potentially expand
 
         Returns:
-            List of symbol IDs (method itself + all internal scopes)
+            List of symbol IDs (method itself + functions defined inside it)
         """
+        from ..database.symbol_names import nested_sql, parameter_owner_sql
+
         cursor = self.conn.cursor()
 
         # Get symbol name
@@ -912,21 +826,17 @@ class DatabaseBackend(SCIPBackend):
 
         symbol_name = row[0]
 
-        # Check if this is a method (ends with ().)
-        if not symbol_name.endswith("()."):
+        # Check if this is a method (ends with (). or, for an overload, (+1).)
+        if not symbol_name.endswith(")."):
             return [symbol_id]
 
-        # Find all internal scopes: symbol_name + (scope_name)
-        # Example: CustomChain#chat(). expands to:
-        #   - CustomChain#chat().(self)
-        #   - CustomChain#chat().(query)
-        #   - CustomChain#chat().(attempt)
         cursor.execute(
-            """
+            f"""
             SELECT id FROM symbols
-            WHERE name LIKE ? || '%'
+            WHERE {nested_sql("name", ":method_name")}
+            AND ({parameter_owner_sql("name")}) IS NULL
         """,
-            (symbol_name,),
+            {"method_name": symbol_name},
         )
 
         scope_ids = [r[0] for r in cursor.fetchall()]
@@ -1043,13 +953,4 @@ class DatabaseBackend(SCIPBackend):
                 )
             )
 
-        # Deduplicate and sort
-        seen = set()
-        unique_chains = []
-        for chain in all_chains:
-            path_key = tuple(chain.path)
-            if path_key not in seen:
-                seen.add(path_key)
-                unique_chains.append(chain)
-
-        return sorted(unique_chains, key=lambda c: c.length)[:limit]
+        return sorted(all_chains, key=lambda c: c.length)[:limit]

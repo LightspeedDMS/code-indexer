@@ -15,8 +15,8 @@ cidx scip rebuild --force backend   # regenerate one project (generate --project
 
 Indexes live at `.code-indexer/scip/<project>/index.scip.db` (`.code-indexer/scip/index.scip.db` for a root
 project). The intermediate `.scip` file is deleted after `generate` verifies the database, so missing `.scip` files
-are normal. `cidx scip verify DB` only works after `cidx scip generate --skip-verify`; re-run `cidx scip generate`
-afterwards, because a leftover `.scip` file changes query results. `rebuild` needs project paths or `--failed`.
+are normal; a leftover one does not change query results. `cidx scip verify DB` only works after
+`cidx scip generate --skip-verify`. `rebuild` needs project paths or `--failed`.
 
 Languages and build files: Java (`pom.xml`, `build.gradle`), Kotlin (`build.gradle.kts`), TypeScript/JavaScript
 (`package.json`), Python (`pyproject.toml`, `setup.py`, `requirements.txt`), C# (`*.sln`, `*.csproj`), Go

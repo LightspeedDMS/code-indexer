@@ -77,7 +77,7 @@ class TestAnalyzeImpactFunctionality:
     def test_get_dependents_returns_depth_information(self, scip_fixture_path):
         """Should verify get_dependents() returns depth field for transitive queries.
 
-        Bug: SQL CTE in _get_dependents_hybrid computes depth (td.depth) but
+        Bug: the SQL CTE of the dependents query computed depth but
         doesn't include it in result dictionaries. This causes _bfs_traverse_dependents
         to manually traverse when database already did the work.
 
@@ -249,8 +249,7 @@ class TestAnalyzeImpactFunctionality:
         """Should verify analyze_impact() returns same symbols as get_dependents().
 
         Bug #1: impact command returns empty results while dependents command
-        finds 187 results for the same symbol. Root cause is _is_meaningful_call()
-        filter in _bfs_traverse_dependents() is too aggressive.
+        finds 187 results for the same symbol.
 
         This test compares analyze_impact() against direct get_dependents() call
         to ensure filtering logic doesn't remove valid results.
@@ -279,8 +278,7 @@ class TestAnalyzeImpactFunctionality:
         # If direct_dependents has results, impact must too
         if len(direct_dependents) > 0:
             assert impact_result.total_affected > 0, (
-                "get_dependents() found results but analyze_impact() returned empty. "
-                "This is Bug #1: _is_meaningful_call() filter is removing valid dependents."
+                "get_dependents() found results but analyze_impact() returned empty (Bug #1)."
             )
 
 
@@ -305,7 +303,6 @@ class TestExcludeIncludeFilters:
         real_scip_file.write_bytes(b"placeholder")
 
         # Mock SCIPQueryEngine.get_dependents to return test paths
-        # Note: Symbol names must contain '().' to pass _is_meaningful_call filter
         mock_dependents = [
             QueryResult(
                 symbol="TestClass#test_func().",

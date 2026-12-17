@@ -104,4 +104,6 @@ NOT FOR: Finding what depends ON this symbol (scip_dependents), full call chains
 
 DEPTH VALIDATION: depth outside [1, 10] is rejected, not clamped -- returns {success: false, error: "depth must be between 1 and 10, got N", results: []}.
 
-EXAMPLE: scip_dependencies(symbol='AuthService') -> [{symbol: 'DatabaseClient', kind: 'import'}, ...]
+RESULTS: a class is queried together with its members, so the answer includes what its methods use. Each dependency appears once per location; parameters, local variables and the queried symbol itself are never listed.
+
+EXAMPLE: scip_dependencies(symbol='AuthService') -> [{symbol: '... app.store/DatabaseClient#', kind: 'dependency', relationship: 'calls'}, ...]

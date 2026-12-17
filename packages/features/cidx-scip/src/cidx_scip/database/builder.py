@@ -7,6 +7,7 @@ from pathlib import Path
 from typing import Any, Dict, List
 
 from .enclosing_resolver import EnclosingSymbolResolver
+from .symbol_names import is_scope
 from ..protobuf import scip_pb2
 
 # SCIP symbol_roles bitmask constants
@@ -386,24 +387,28 @@ class SCIPDatabaseBuilder:
 
         # Process each document
         for doc_idx, doc_occurrences in occurrences_by_doc.items():
-            # Find all definitions in this document
+            # Find all definitions in this document that can contain code
             definitions = []
             for occ in doc_occurrences:
-                if occ["role"] & ROLE_DEFINITION:
-                    # Only compute ranges for definitions missing protobuf data
-                    if occ.get("enclosing_range_start_line") is None:
-                        definitions.append(
-                            {
-                                "symbol_name": occ["symbol_name"],
-                                "def_line": occ["start_line"],
-                            }
-                        )
+                if occ["role"] & ROLE_DEFINITION and is_scope(occ["symbol_name"]):
+                    definitions.append(
+                        {
+                            "symbol_name": occ["symbol_name"],
+                            "def_line": occ["start_line"],
+                            "has_range": occ.get("enclosing_range_start_line")
+                            is not None,
+                        }
+                    )
 
             # Sort definitions by line number
             definitions.sort(key=lambda d: d["def_line"])
 
             # Compute scope for each definition
             for i, defn in enumerate(definitions):
+                # ^ hazard dropping ranged definitions from the list => a module scope runs to EOF and owns every call in its file
+                if defn["has_range"]:
+                    continue
+
                 start_line = defn["def_line"]
 
                 # Scope extends to next definition - 1, or EOF
@@ -426,7 +431,7 @@ class SCIPDatabaseBuilder:
         """
         Build symbol_references table for fast trace_call_chain queries.
 
-        Uses top-down algorithm matching hybrid get_dependencies:
+        Uses a top-down algorithm:
         For each definition with enclosing range, create edges to all
         non-definition occurrences within that range.
 
@@ -461,24 +466,26 @@ class SCIPDatabaseBuilder:
         # Compute enclosing ranges for definitions missing protobuf data
         computed_ranges = self._compute_enclosing_ranges(occurrences)
 
+        resolver = EnclosingSymbolResolver()
+        resolver.build_enclosing_range_map(occurrences, symbol_map)
+
         # Collect all edges to batch insert
-        edges = []
+        edges: List[tuple] = []
 
         # Process each document
         for doc_idx, doc_occurrences in occurrences_by_doc.items():
+            document_start = len(edges)
+
             # Find all definitions with enclosing ranges in this document
             definitions_with_ranges = []
-            all_definitions = []
             for occ in doc_occurrences:
                 if occ["role"] & ROLE_DEFINITION:
                     from_symbol_name = occ["symbol_name"]
-                    if from_symbol_name in symbol_map:
+                    if from_symbol_name in symbol_map and is_scope(from_symbol_name):
                         defn_info = {
                             "symbol_id": symbol_map[from_symbol_name],
                             "symbol_name": from_symbol_name,
-                            "def_line": occ["start_line"],
                         }
-                        all_definitions.append(defn_info)
 
                         # Check if this definition has an enclosing range (protobuf or computed)
                         if occ.get("enclosing_range_start_line") is not None:
@@ -497,9 +504,6 @@ class SCIPDatabaseBuilder:
                             defn_info["start_line"] = start_line
                             defn_info["end_line"] = end_line
                             definitions_with_ranges.append(defn_info)
-
-            # Sort definitions by line number for proximity heuristic
-            all_definitions.sort(key=lambda d: d["def_line"])
 
             # For each definition with enclosing range, find all references within that range
             for defn in definitions_with_ranges:
@@ -562,26 +566,12 @@ class SCIPDatabaseBuilder:
                         )
                     )
 
-            # Also process references using proximity heuristic for ALL definitions
-            # (This handles the 82.5% of references not covered by enclosing ranges)
-            references_covered_by_ranges = set()
-            for defn in definitions_with_ranges:
-                scope_start = defn["start_line"]
-                scope_end = defn["end_line"]
-                for occ in doc_occurrences:
-                    if not (occ["role"] & ROLE_DEFINITION):
-                        occ_line = occ["start_line"]
-                        if scope_start <= occ_line <= scope_end:
-                            # Track which references are already covered by enclosing ranges
-                            references_covered_by_ranges.add(
-                                (
-                                    occ["symbol_name"],
-                                    occ["start_line"],
-                                    occ["start_char"],
-                                )
-                            )
-
-            # For each reference NOT covered by enclosing ranges, use proximity heuristic
+            # Also add the enclosing scope call_graph names for each reference
+            # (This handles the references not covered by enclosing ranges)
+            ranged_edges = {
+                (source, target, reference)
+                for source, target, _, reference in edges[document_start:]
+            }
             for occ in doc_occurrences:
                 # Skip definitions
                 if occ["role"] & ROLE_DEFINITION:
@@ -591,27 +581,9 @@ class SCIPDatabaseBuilder:
                 if occ["symbol_name"].startswith("local "):
                     continue
 
-                # Check if already covered by enclosing range
-                occ_key = (occ["symbol_name"], occ["start_line"], occ["start_char"])  # type: ignore[assignment]
-                if occ_key in references_covered_by_ranges:
-                    continue
-
-                # Use proximity heuristic - find nearest definition before this reference
-                occ_line = occ["start_line"]
-                from_symbol_id = None
-                for defn in all_definitions:
-                    if defn["def_line"] <= occ_line:
-                        from_symbol_id = defn["symbol_id"]
-                        from_symbol_name = defn["symbol_name"]
-                    else:
-                        break
-
-                if from_symbol_id is None:
+                enclosing_symbol_id = resolver.resolve(occ)
+                if enclosing_symbol_id is None:
                     # Module-level reference, skip
-                    continue
-
-                # Skip self-references
-                if occ["symbol_name"] == from_symbol_name:
                     continue
 
                 # Get referenced symbol ID
@@ -620,6 +592,11 @@ class SCIPDatabaseBuilder:
                     continue
 
                 to_symbol_id = symbol_map[to_symbol_name]
+                from_symbol_id = enclosing_symbol_id
+
+                # Skip self-references
+                if to_symbol_id == from_symbol_id:
+                    continue
 
                 # Get occurrence ID for this reference
                 doc_id = doc_map.get(doc_idx)
@@ -636,6 +613,9 @@ class SCIPDatabaseBuilder:
 
                 # Skip if no occurrence ID found
                 if occurrence_id is None:
+                    continue
+
+                if (from_symbol_id, to_symbol_id, occurrence_id) in ranged_edges:
                     continue
 
                 # Determine relationship type from role bitmask

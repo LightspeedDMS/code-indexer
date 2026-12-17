@@ -62,6 +62,43 @@ core's audit log). `code_indexer/scip/delegation_api.py` stays as the plugin
 API's old import path (SDK names plus the core's sandbox-service client; it
 imports no feature code).
 
+## Graph queries
+
+Queries read only `index.scip.db`; the `.scip` protobuf is an input of the
+builder and of `cidx scip verify`.
+
+| Command | Edge table | Walk |
+|---|---|---|
+| `dependents`, `dependencies`, `impact` | `call_graph` | `cidx_scip/database/graph_walk.py` (`walk_call_graph`) |
+| `callchain` | `symbol_references` | `cidx_scip/database/queries.py` (`trace_call_chain_v2_batched`) |
+
+- The builder takes the scope of a reference from one resolver
+  (`database/enclosing_resolver.py`) for both tables: the innermost enclosing
+  definition, else the module. A parameter or a local is never a scope.
+  `call_graph` holds only that innermost scope. `symbol_references` also holds
+  an edge from every outer definition whose range encloses the reference, so
+  `callchain` can step from an outer function straight to what its inner
+  function uses.
+- Databases built earlier hold a function's last parameter as the caller of its
+  body. The walks read a parameter as its function
+  (`database/symbol_names.py`); a local, or a parameter whose function is not
+  in the index, ends the walk.
+- Databases built earlier also credit code to the nearest function above it:
+  after an inner function ends, on decorator lines, at module or class level.
+  The walks cannot repair this; regenerating the index does.
+- A reference to a parameter counts as a use of its function, except when the
+  referring symbol is defined inside that function. `callchain` makes one
+  exception: such a symbol still reaches the function when the function is the
+  target of the chain. An inner function calling its enclosing function through
+  another name with a keyword argument (`f2 = f; f2(x=1)`) looks the same, so that
+  call is reached only through the other name, one step deeper.
+- The walk starts from the queried symbols and from every symbol whose SCIP name
+  continues theirs: `Example#run().` for `Example#`, `outer().inner().` for
+  `outer().`. These starting symbols are left out of the answer. The name
+  decides, not the nesting in the source: an inner function the index names
+  `inner().` is not a starting symbol, so it can appear as a dependency of
+  `outer()`. A class met on the way is not expanded to its members.
+
 ## How each hook is consumed
 
 | Hook | Contribution | Core consumer |

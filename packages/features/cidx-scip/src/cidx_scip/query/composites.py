@@ -24,45 +24,6 @@ MAX_CALL_CHAIN_DEPTH = 10
 MAX_CALL_CHAINS_RETURNED = 100
 
 
-def _is_meaningful_call(symbol: str) -> bool:
-    """
-    Filter out local variables and noise that cause BFS queue explosion.
-
-    Python SCIP indexes include hundreds of local variables (local 0, local 1, etc.)
-    per symbol, causing BFS queue explosion. This filter excludes known performance
-    killers while keeping legitimate dependencies like class definitions, type
-    references, and all user code symbols.
-
-    Args:
-        symbol: Symbol name to check
-
-    Returns:
-        True if symbol represents a meaningful dependency, False for noise/locals
-    """
-    # Skip local variables: "local 0", "local 1", etc. (performance killer)
-    if "local " in symbol.lower():
-        return False
-
-    # Skip module imports (__init__: pattern)
-    if "/__init__:" in symbol:
-        return False
-
-    # Skip function/method parameters (e.g., "func().(param)")
-    if "().(" in symbol:
-        return False
-
-    # PERFORMANCE FIX: Skip Python standard library symbols
-    # Pattern: "scip-python python python-stdlib 3.11 ..."
-    # Stdlib symbols cause massive graph explosion (builtins/dict, logging/Logger, etc.)
-    if "python-stdlib" in symbol:
-        return False
-
-    # KEEP EVERYTHING ELSE: class definitions, type references, method calls, etc.
-    # Previous logic was too restrictive (only kept symbols with "().")
-    # This caused Bug #1: impact command returned 0 results when 187 dependents existed
-    return True
-
-
 def _matches_glob_pattern(path_str: str, pattern: str) -> bool:
     """
     Check if path matches glob pattern.
@@ -330,10 +291,6 @@ def _bfs_traverse_dependents(
             dependents = engine.get_dependents(symbol, depth=depth, exact=False)
 
             for dep in dependents:
-                # Filter out local variables and noise
-                if not _is_meaningful_call(dep.symbol):
-                    continue
-
                 # Apply filters inline
                 if project and not str(dep.file_path).startswith(project):
                     continue

@@ -2,6 +2,8 @@
 
 from typing import Any, Dict, List, Optional
 
+from .symbol_names import is_scope
+
 
 class EnclosingSymbolResolver:
     """
@@ -20,6 +22,7 @@ class EnclosingSymbolResolver:
         self._document_definitions: Dict[
             int, List[Dict[str, Any]]
         ] = {}  # doc_index -> sorted definitions
+        self._document_modules: Dict[int, int] = {}  # doc_index -> symbol_id
 
     def build_enclosing_range_map(
         self, occurrences: List[Dict[str, Any]], symbol_map: Dict[str, int]
@@ -36,11 +39,12 @@ class EnclosingSymbolResolver:
         """
         self._enclosing_range_map.clear()
         self._document_definitions.clear()
+        self._document_modules.clear()
 
         # Find all definition occurrences and build range -> symbol mapping
         for occ in occurrences:
-            # Check if this is a definition (role bit 1)
-            if occ["role"] & 1:
+            # Check if this is a definition (role bit 1) that can contain code
+            if occ["role"] & 1 and is_scope(occ["symbol_name"]):
                 # Create range key
                 range_key = (
                     occ["document_index"],
@@ -56,23 +60,41 @@ class EnclosingSymbolResolver:
                     symbol_id = symbol_map[symbol_name]
                     self._enclosing_range_map[range_key] = symbol_id
 
-                    # Also track for proximity resolution (exclude locals/parameters)
-                    # Local variables/parameters should NOT be enclosing symbols for call graph
-                    if not symbol_name.startswith("local "):
-                        doc_index = occ["document_index"]
-                        if doc_index not in self._document_definitions:
-                            self._document_definitions[doc_index] = []
+                    # Also track for proximity resolution
+                    doc_index = occ["document_index"]
+                    if doc_index not in self._document_definitions:
+                        self._document_definitions[doc_index] = []
 
-                        self._document_definitions[doc_index].append(
-                            {
-                                "symbol_id": symbol_id,
-                                "line": occ["start_line"],
-                            }
-                        )
+                    self._document_definitions[doc_index].append(
+                        {
+                            "symbol_id": symbol_id,
+                            "line": occ["start_line"],
+                            "range_end": occ["enclosing_range_end_line"],
+                        }
+                    )
+
+                    # ^ external a module symbol ends with `:` (python `__init__:`) or `/`
+                    if symbol_name.endswith((":", "/")):
+                        self._document_modules.setdefault(doc_index, symbol_id)
 
         # Sort definitions by line number for each document
-        for doc_index in self._document_definitions:
-            self._document_definitions[doc_index].sort(key=lambda d: d["line"])
+        for definitions in self._document_definitions.values():
+            definitions.sort(key=lambda d: d["line"])
+            self._link_parents(definitions)
+
+    @staticmethod
+    def _link_parents(definitions: List[Dict[str, Any]]) -> None:
+        """Give each definition its enclosing one and the last line of its scope."""
+        enclosing: List[Dict[str, Any]] = []
+        for defn in definitions:
+            while enclosing and enclosing[-1]["range_end"] < defn["line"]:
+                enclosing.pop()
+            defn["parent"] = enclosing[-1] if enclosing else None
+            if defn["range_end"] is not None:
+                defn["last_line"] = defn["range_end"]
+                enclosing.append(defn)
+            else:
+                defn["last_line"] = enclosing[-1]["range_end"] if enclosing else None
 
     def resolve(self, occurrence: Dict[str, Any]) -> Optional[int]:
         """
@@ -108,11 +130,14 @@ class EnclosingSymbolResolver:
         """
         Find nearest definition before occurrence line (proximity heuristic).
 
+        When the scope of that definition ended before the line, the enclosing
+        definition is meant, and at the top level the module.
+
         Args:
             occurrence: Occurrence dict with document_index and start_line
 
         Returns:
-            Symbol ID of nearest definition before occurrence, or None if not found
+            Symbol ID of the enclosing definition, or None if not found
         """
         doc_index = occurrence["document_index"]
         occ_line = occurrence["start_line"]
@@ -124,11 +149,23 @@ class EnclosingSymbolResolver:
         definitions = self._document_definitions[doc_index]
 
         # Find last definition before occurrence line
-        candidate = None
+        nearest = None
         for defn in definitions:
             if defn["line"] <= occ_line:
-                candidate = defn
+                nearest = defn
             else:
                 break
 
-        return candidate["symbol_id"] if candidate else None
+        if nearest is None:
+            return None
+
+        scope: Optional[Dict[str, Any]] = nearest
+        while (
+            scope and scope["last_line"] is not None and scope["last_line"] < occ_line
+        ):
+            scope = scope["parent"]
+
+        symbol_id: int = (scope or nearest)["symbol_id"]
+        if scope is None:
+            return self._document_modules.get(doc_index, symbol_id)
+        return symbol_id

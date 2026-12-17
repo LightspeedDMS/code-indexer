@@ -3,7 +3,23 @@
 import pytest
 from pathlib import Path
 
+from cidx_scip.database.graph_walk import only_reads_parameter
+from cidx_scip.query.composites import analyze_impact
 from cidx_scip.query.primitives import SCIPQueryEngine, _matches_symbol
+from tests.utils.scip_example_index import (
+    CLI_MAIN,
+    CLI_MODULE,
+    COMPUTE,
+    HELPER,
+    PICK,
+    PREFIX,
+    ROUND,
+    RUN,
+    SCALE,
+    ENCLOSING_FUNCTION,
+    build_edge_index,
+    build_example_index,
+)
 
 
 @pytest.fixture
@@ -595,74 +611,15 @@ class TestGetDependents:
             )
         )
 
-    def test_analyze_impact_hybrid_returns_more_results(self, real_query_engine):
-        """Hybrid analyze_impact should return more files than legacy call_graph-only.
-
-        Story #598: analyze_impact() should use hybrid get_dependents() to return
-        ALL symbol references (imports, attributes, variables, calls), not just
-        function calls from call_graph table.
-
-        This test compares:
-        - Legacy mode: analyze_impact using call_graph only (function calls)
-        - Hybrid mode: analyze_impact using hybrid get_dependents (ALL references)
-
-        Expectation: Hybrid ≥ Legacy file count
-        """
-        # Target: SCIPDatabaseBuilder - a class that's imported, instantiated, and called
-        target_symbol = "SCIPDatabaseBuilder"
-
-        # Force legacy backend (call_graph only)
-        from cidx_scip.query.backends import DatabaseBackend
-
-        scip_db_path = real_query_engine.backend.db_path
-        project_root = real_query_engine.backend.project_root
-
-        # Legacy backend WITHOUT scip_file (falls back to call_graph)
-        legacy_backend = DatabaseBackend(scip_db_path, project_root=project_root)
-        legacy_backend.scip_file = None  # Force legacy mode
-
-        # Get legacy results
-        legacy_results = legacy_backend.analyze_impact(target_symbol, depth=2)
-        legacy_file_count = len(legacy_results)
-
-        # Hybrid backend WITH scip_file (uses hybrid get_dependents)
-        hybrid_backend = DatabaseBackend(scip_db_path, project_root=project_root)
-        hybrid_backend.scip_file = real_query_engine.scip_file
-
-        # Get hybrid results
-        hybrid_results = hybrid_backend.analyze_impact(target_symbol, depth=2)
-        hybrid_file_count = len(hybrid_results)
-
-        # Assertion: Hybrid should return >0 files and typically FEWER than legacy
-        # (legacy call_graph has false positives, hybrid is more accurate)
-        assert hybrid_file_count > 0, (
-            f"Hybrid analyze_impact returned ZERO files!\n"
-            f"  Symbol: {target_symbol}\n"
-            f"  This indicates hybrid mode is NOT finding any dependents."
-        )
-
-        # Hybrid should typically return fewer files than legacy (legacy has false positives)
-        # But if hybrid returns MORE, that's also acceptable (means legacy was missing some)
-        print(
-            f"Impact analysis comparison for '{target_symbol}':\n"
-            f"  Legacy (call_graph only): {legacy_file_count} files\n"
-            f"  Hybrid (ALL references): {hybrid_file_count} files\n"
-            f"  Ratio: {hybrid_file_count / legacy_file_count if legacy_file_count > 0 else 0:.2f}x"
-        )
-
 
 class TestTraceCallChain:
     """Tests for trace_call_chain() method."""
 
     def test_trace_call_chain_finds_non_call_relationships(self, real_query_engine):
-        """Verify trace_call_chain uses hybrid queries (ALL symbols).
+        """Verify trace_call_chain follows every reference, not only calls.
 
-        The DaemonService → _is_text_file chain includes non-call relationships
-        (imports, attributes, etc.) which aren't in call_graph table. The hybrid
-        implementation should find this chain.
-
-        The legacy call_graph-only implementation returns 0 chains because the
-        actual chain goes through attribute references (FileFinder), not just calls.
+        The DaemonService → _is_text_file chain goes through attribute
+        references (FileFinder), which only symbol_references records.
         """
         chains = real_query_engine.trace_call_chain(
             "DaemonService", "_is_text_file", max_depth=5
@@ -701,12 +658,7 @@ class TestTraceCallChain:
 
     @pytest.mark.slow  # Inherently slow due to O(n²) algorithm in backend (not index issue)
     def test_trace_call_chain_performance(self, real_query_engine):
-        """Verify trace_call_chain completes in <15 seconds.
-
-        The hybrid implementation uses fast hybrid get_dependencies queries
-        (1.15ms per query) but BFS explores many nodes. Should complete in <15s
-        (much faster than 21s composites version).
-        """
+        """Verify trace_call_chain completes in <15 seconds."""
         import time
 
         start = time.perf_counter()
@@ -817,3 +769,311 @@ class TestSymbolReferencesIntegrity:
         print(f"  Chains found: {len(chains)}")
         print(f"  Time: {elapsed:.3f}s")
         print(f"  Shortest chain length: {chains[0]['length'] if chains else 'N/A'}")
+
+
+DEPENDENTS_CASES = [
+    (
+        "round_price",
+        1,
+        [(HELPER, 1, "calls"), (PICK, 1, "calls"), (SCALE, 1, "calls")],
+    ),
+    (
+        "round_price",
+        3,
+        [
+            (HELPER, 1, "calls"),
+            (PICK, 1, "calls"),
+            (SCALE, 1, "calls"),
+            (COMPUTE, 2, "calls"),
+            (CLI_MAIN, 2, "calls"),
+            (CLI_MODULE, 2, "import"),
+            (RUN, 3, "calls"),
+        ],
+    ),
+    (
+        "price",
+        2,
+        [
+            (PICK, 1, "calls"),
+            (SCALE, 1, "calls"),
+            (COMPUTE, 1, "calls"),
+            (CLI_MAIN, 1, "calls"),
+            (CLI_MODULE, 1, "import"),
+            (RUN, 2, "calls"),
+        ],
+    ),
+    ("ExampleService", 1, [(RUN, 1, "calls")]),
+]
+DEPENDENCIES_CASES = [
+    ("compute_total", 1, [(HELPER, 1, "calls")]),
+    ("compute_total", 3, [(HELPER, 1, "calls"), (ROUND, 2, "calls")]),
+    (
+        "main",
+        3,
+        [
+            (RUN, 1, "calls"),
+            (HELPER, 1, "calls"),
+            (COMPUTE, 2, "calls"),
+            (ROUND, 2, "calls"),
+        ],
+    ),
+    ("scale", 1, [(ROUND, 1, "calls")]),
+    ("pick", 1, [(ROUND, 1, "calls")]),
+    ("run", 1, [(COMPUTE, 1, "calls"), (ROUND, 1, "calls")]),
+    ("ExampleService", 1, [(HELPER, 1, "calls")]),
+]
+
+
+@pytest.fixture(
+    scope="module",
+    params=[(False, False), (False, True), (True, False), (True, True)],
+    ids=["current", "current+scip", "parameter-callers", "parameter-callers+scip"],
+)
+def example_db(request, tmp_path_factory):
+    parameter_callers, scip_present = request.param
+    db_path = build_example_index(
+        tmp_path_factory.mktemp("scip"), parameter_callers=parameter_callers
+    )
+    if not scip_present:
+        db_path.with_suffix("").unlink()
+    return db_path
+
+
+class TestOneAnswerPerIndex:
+    @staticmethod
+    def _rows(results):
+        return sorted(
+            (r.symbol.removeprefix(PREFIX), r.depth, r.relationship) for r in results
+        )
+
+    @pytest.mark.parametrize("symbol,depth,expected", DEPENDENTS_CASES)
+    def test_dependents(self, example_db, symbol, depth, expected):
+        results = SCIPQueryEngine(example_db).get_dependents(symbol, depth=depth)
+
+        assert self._rows(results) == sorted(expected)
+
+    @pytest.mark.parametrize("symbol,depth,expected", DEPENDENCIES_CASES)
+    def test_dependencies(self, example_db, symbol, depth, expected):
+        results = SCIPQueryEngine(example_db).get_dependencies(symbol, depth=depth)
+
+        assert self._rows(results) == sorted(expected)
+
+    @pytest.mark.parametrize("symbol,depth,expected", DEPENDENTS_CASES)
+    def test_impact_reports_every_dependent(self, example_db, symbol, depth, expected):
+        impact = analyze_impact(symbol, example_db.parent, depth=depth)
+
+        assert self._rows(impact.affected_symbols) == sorted(expected)
+
+    def test_backend_impact_lists_dependents_by_file(self, example_db):
+        impact = SCIPQueryEngine(example_db).analyze_impact("ExampleService", depth=1)
+
+        assert [(file.file_path, file.symbols) for file in impact] == [
+            ("pkg/service.py", [PREFIX + RUN])
+        ]
+
+    @pytest.mark.parametrize(
+        "start,end,path",
+        [
+            ("run", "round_price", [RUN, COMPUTE, HELPER, ROUND]),
+            ("scale", "round_price", [SCALE, ROUND]),
+        ],
+    )
+    def test_call_chain(self, example_db, start, end, path):
+        chains = SCIPQueryEngine(example_db).trace_call_chain(start, end, max_depth=3)
+
+        assert [PREFIX + symbol for symbol in path] in [c.path for c in chains]
+
+    def test_definition_skips_parameters(self, example_db):
+        definitions = SCIPQueryEngine(example_db).find_definition("scale")
+
+        assert [d.symbol for d in definitions] == [PREFIX + SCALE]
+
+    def test_module_level_call_names_the_module(self, tmp_path):
+        db_path = build_example_index(tmp_path)
+
+        dependents = SCIPQueryEngine(db_path).get_dependents("main")
+        impact = analyze_impact("main", db_path.parent, depth=1)
+
+        assert self._rows(dependents) == [(CLI_MODULE, 1, "calls")]
+        assert self._rows(impact.affected_symbols) == [(CLI_MODULE, 1, "calls")]
+
+
+LOCAL_IN_TWO_FILES = [("pkg/a().", "local 0"), ("local 0", "pkg/b().")]
+UNOWNED_PARAMETER = [("pkg/a().", "pkg/gone().(p)"), ("pkg/gone().(p)", "pkg/b().")]
+KEYWORD_ARGUMENT = [
+    ("pkg/a().", "pkg/middle().(option)"),
+    ("pkg/middle().", "pkg/b()."),
+]
+INNER_READS_OUTER_PARAMETER = [
+    ("pkg/Tree#skip().", ENCLOSING_FUNCTION + "(option)"),
+    (ENCLOSING_FUNCTION, "pkg/b()."),
+]
+LONG_WAY_TO_B = ["pkg/Tree#skip().", "pkg/c().", "pkg/d().", "pkg/b()."]
+CLASS_MEMBERS = [
+    ("pkg/Box#fill().", "pkg/b()."),
+    ("pkg/Box#run().", "pkg/Box#fill()."),
+    ("pkg/Boxer#run().", "pkg/Boxer#"),
+    ("pkg/a().", "pkg/Box#fill()."),
+]
+TWO_DEFINITIONS = [
+    ("one/foo().", "two/foo()."),
+    ("two/foo().", "pkg/b()."),
+    ("pkg/a().", "one/foo()."),
+]
+
+
+class TestGraphVertices:
+    @pytest.mark.parametrize(
+        "edges,symbol,expected",
+        [
+            (LOCAL_IN_TWO_FILES, "a()", []),
+            (UNOWNED_PARAMETER, "a()", []),
+            (KEYWORD_ARGUMENT, "a()", ["pkg/b().", "pkg/middle()."]),
+            (INNER_READS_OUTER_PARAMETER, "skip()", []),
+            (CLASS_MEMBERS, "Box#", ["pkg/b()."]),
+            (TWO_DEFINITIONS, "foo", ["pkg/b()."]),
+        ],
+    )
+    def test_dependencies(self, tmp_path, edges, symbol, expected):
+        engine = SCIPQueryEngine(build_edge_index(tmp_path, edges))
+
+        results = engine.get_dependencies(symbol, depth=3)
+
+        assert sorted(r.symbol for r in results) == expected
+
+    @pytest.mark.parametrize(
+        "edges,symbol,expected",
+        [
+            (LOCAL_IN_TWO_FILES, "b()", []),
+            (UNOWNED_PARAMETER, "b()", []),
+            (KEYWORD_ARGUMENT, "b()", ["pkg/a().", "pkg/middle()."]),
+            (INNER_READS_OUTER_PARAMETER, "b()", [ENCLOSING_FUNCTION]),
+            (CLASS_MEMBERS, "Box#", ["pkg/a()."]),
+            (TWO_DEFINITIONS, "foo", ["pkg/a()."]),
+        ],
+    )
+    def test_dependents_and_impact(self, tmp_path, edges, symbol, expected):
+        db_path = build_edge_index(tmp_path, edges)
+
+        results = SCIPQueryEngine(db_path).get_dependents(symbol, depth=3)
+        impact = analyze_impact(symbol, tmp_path, depth=3)
+
+        assert sorted(r.symbol for r in results) == expected
+        assert sorted(s.symbol for s in impact.affected_symbols) == expected
+
+    @pytest.mark.parametrize(
+        "edges,source,target,expected",
+        [
+            (LOCAL_IN_TWO_FILES, "a()", "b()", []),
+            (UNOWNED_PARAMETER, "a()", "b()", []),
+            (
+                KEYWORD_ARGUMENT,
+                "a()",
+                "b()",
+                [["pkg/a().", "pkg/middle().", "pkg/b()."]],
+            ),
+            (INNER_READS_OUTER_PARAMETER, "skip()", "b()", []),
+            (
+                INNER_READS_OUTER_PARAMETER,
+                "skip()",
+                "walk()",
+                [["pkg/Tree#skip().", ENCLOSING_FUNCTION]],
+            ),
+        ],
+    )
+    def test_call_chain(self, tmp_path, edges, source, target, expected):
+        engine = SCIPQueryEngine(build_edge_index(tmp_path, edges))
+
+        chains = engine.trace_call_chain(source, target, max_depth=3)
+
+        assert [c.path for c in chains] == expected
+
+    @pytest.mark.parametrize(
+        "edges,repeated,limit,expected",
+        [
+            (
+                INNER_READS_OUTER_PARAMETER
+                + list(zip(LONG_WAY_TO_B, LONG_WAY_TO_B[1:])),
+                [],
+                1,
+                [(LONG_WAY_TO_B, 3, False)],
+            ),
+            (
+                [("pkg/Tree#skip().", "pkg/b().")]
+                + list(zip(LONG_WAY_TO_B, LONG_WAY_TO_B[1:])),
+                ["pkg/Tree#skip()."] * 2,
+                2,
+                [
+                    (["pkg/Tree#skip().", "pkg/b()."], 1, False),
+                    (LONG_WAY_TO_B, 3, False),
+                ],
+            ),
+            (
+                [
+                    ("pkg/Tree#skip().", "pkg/b()."),
+                    ("pkg/Tree#skip().", "pkg/b().(option)"),
+                    ("pkg/b().", "pkg/c()."),
+                    ("pkg/c().", "pkg/b()."),
+                ],
+                ["pkg/b()."],
+                2,
+                [
+                    (["pkg/Tree#skip().", "pkg/b()."], 1, False),
+                    (["pkg/Tree#skip().", "pkg/b().", "pkg/c().", "pkg/b()."], 3, True),
+                ],
+            ),
+            (
+                [
+                    ("pkg/Tree#skip().", "pkg/b()."),
+                    ("pkg/Tree#skip().", "pkg/c()."),
+                    ("pkg/c().", "pkg/Tree#skip()."),
+                ],
+                ["pkg/Tree#skip()."],
+                2,
+                [(["pkg/Tree#skip().", "pkg/b()."], 1, False)],
+            ),
+        ],
+        ids=[
+            "parameter-read",
+            "repeated-source",
+            "repeated-target-in-a-cycle",
+            "repeated-source-in-a-cycle",
+        ],
+    )
+    def test_call_chain_limit_counts_only_returned_chains(
+        self, tmp_path, edges, repeated, limit, expected
+    ):
+        engine = SCIPQueryEngine(build_edge_index(tmp_path, edges, repeated=repeated))
+
+        chains = engine.trace_call_chain("skip()", "b()", max_depth=3, limit=limit)
+
+        assert [(c.path, c.length, c.has_cycle) for c in chains] == expected
+
+    def test_never_migrated_index_finds_definitions_by_symbol(self, tmp_path):
+        snapshot = tmp_path / ".versioned" / "example" / "v_1"
+        backend = SCIPQueryEngine(build_example_index(snapshot)).backend
+        assert backend.read_only
+
+        statements: list = []
+        backend.conn.set_trace_callback(statements.append)
+        backend.get_dependents("round_price", depth=3)
+        backend.get_dependencies("main", depth=3)
+        only_reads_parameter(backend.conn, PREFIX + ROUND, PREFIX + COMPUTE)
+        backend.conn.set_trace_callback(None)
+        plan = [
+            step[3]
+            for statement in statements
+            for step in backend.conn.execute(f"EXPLAIN QUERY PLAN {statement}")
+        ]
+
+        assert len([s for s in plan if s.startswith("SEARCH start ")]) == 3
+        assert [s for s in plan if "idx_occurrences_document" in s] == []
+
+    def test_underscore_in_a_name_is_literal(self, tmp_path):
+        edges = [
+            ("pkg/bar_baz(+1).", "pkg/b()."),
+            ("pkg/barXbaz(+1).", "pkg/b()."),
+        ]
+        backend = SCIPQueryEngine(build_edge_index(tmp_path, edges)).backend
+
+        assert backend._expand_method_to_scopes(1) == [1]
