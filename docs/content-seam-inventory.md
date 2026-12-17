@@ -22,7 +22,7 @@ uses the running server's backend selections, state paths, and mount information
 | unclassified | 0 |
 | repo-read | 0 |
 | repo-write | 0 |
-| cidx-state-in-repo | 989 |
+| cidx-state-in-repo | 990 |
 | migrated | 518 |
 | refused | 8 |
 | local-only | 522 |
@@ -164,7 +164,7 @@ uses the running server's backend selections, state paths, and mount information
 | `storage/id_index_manager.py` | 0 | 0 | 0 | 9 |
 | `storage/projection_matrix_manager.py` | 0 | 0 | 0 | 2 |
 | `storage/shared/chunk_layout.py` | 0 | 0 | 0 | 9 |
-| `storage/shared/chunk_store_cache.py` | 0 | 0 | 0 | 1 |
+| `storage/shared/chunk_store_cache.py` | 0 | 0 | 0 | 2 |
 | `storage/shared/collection_dedup_repair.py` | 0 | 0 | 0 | 35 |
 | `storage/shared/collection_meta_cache.py` | 0 | 0 | 0 | 3 |
 | `storage/shared/collection_migration.py` | 0 | 0 | 0 | 34 |
