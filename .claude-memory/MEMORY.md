@@ -45,6 +45,7 @@
 
 ## Quality Standards
 - [Zero failures](feedback_zero_failures_no_excuses.md) - never dismiss failures as "pre-existing"
+- [Gate failures vs staging](feedback_gate_failures_judged_against_staging.md) - fix lane failures the change brings to staging; failures already on staging code are noted, not fixed
 - [Kill duplicates now](feedback_eliminate_duplicates_in_same_change.md) - a shared implementation converts EVERY duplicate in the same change
 - [Fix every issue](feedback_fix_every_issue_found_no_deferral.md) - fix every issue found in the session, even out-of-scope
 - [Cluster edge cases](feedback_cluster_edge_cases_document_and_move_on.md) - cluster-only races never block a release; file and move on
@@ -76,6 +77,9 @@
 - [No git worktree](feedback_git_worktree_isolation_invalid_dual_import_path.md) - editable install mixes trees
 
 ## Workflow Preferences
+- [External PRs: merge then fix](feedback_external_prs_merge_then_fix_ourselves.md) - merge public PRs into private, fix in our own commits; never comment-and-wait
+- [Monitor all Herdr agents](feedback_monitor_all_herdr_agents.md) - watch every agent in the workspace, question agents included, not just your worker
+- [Close idle agents](feedback_close_idle_agent_sessions.md) - exit finished claude/codex sessions and close their Herdr panes right away
 - [Autonomous iterate](feedback_autonomous_overnight_file_fix_iterate.md) - every defect = file + fix + iterate until clean
 - [Bug report = report](feedback_bug_report_means_report_not_fix.md) - "root cause + bug report" = investigate, file, STOP
 - [Issue routing](feedback_issue_routing_public_vs_security.md) - issues -> PRIVATE dev repo; security -> private security repo; never public
