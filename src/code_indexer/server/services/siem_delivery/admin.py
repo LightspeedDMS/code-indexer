@@ -565,7 +565,10 @@ def retarget_destination(scheduler: Any, actor: str, key: str) -> Dict[str, Any]
     count = _close_and_move(
         scheduler,
         key,
-        "UPDATE siem_delivery_queue SET destination_key = ?, status = 'pending', "
+        # ^ coupled captured_destination_key with src/code_indexer/server/services/siem_delivery/stats.py:_window_count
+        "UPDATE siem_delivery_queue SET captured_destination_key = "
+        "COALESCE(captured_destination_key, destination_key), "
+        "destination_key = ?, status = 'pending', "
         "batch_id = NULL, batch_ordinal = NULL, quarantine_reason = NULL, "
         "quarantine_signature = NULL, next_attempt_at = ? WHERE id = ?",
         [target],

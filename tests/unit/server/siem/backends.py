@@ -139,6 +139,8 @@ _PG_RESET = (
     "DELETE FROM siem_delivery_state",
     "DELETE FROM server_config",
     "INSERT INTO siem_delivery_state (id) VALUES (1)",
+    "DELETE FROM siem_boundary_period",
+    "INSERT INTO siem_boundary_period (id) VALUES (1)",
 )
 
 

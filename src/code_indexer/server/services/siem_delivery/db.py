@@ -70,7 +70,7 @@ class Dialect:
 
 
 SQLITE = Dialect("sqlite", "strftime('%Y-%m-%dT%H:%M:%fZ','now')", "")
-POSTGRES = Dialect("postgres", "now()", " FOR UPDATE")
+POSTGRES = Dialect("postgres", "now()", " FOR UPDATE OF siem_delivery_state")
 
 
 class SiemTx:
@@ -351,6 +351,50 @@ def ensure_sqlite_schema(conn: sqlite3.Connection) -> None:
     ):
         if column not in state_columns:
             conn.execute(f"ALTER TABLE siem_delivery_state ADD COLUMN {column} {ddl}")
+    queue_columns = {
+        str(row[1]) for row in conn.execute("PRAGMA table_info(siem_delivery_queue)")
+    }
+    for column in (
+        "boundary_settled_at",
+        "boundary_settled_keys",
+        "captured_destination_key",
+    ):
+        if column not in queue_columns:
+            conn.execute(f"ALTER TABLE siem_delivery_queue ADD COLUMN {column} TEXT")
+    conn.execute(
+        "CREATE INDEX IF NOT EXISTS idx_siem_queue_captured_created "
+        "ON siem_delivery_queue(captured_destination_key, created_at) "
+        "WHERE captured_destination_key IS NOT NULL"
+    )
+    destination_columns = {
+        str(row[1]) for row in conn.execute("PRAGMA table_info(siem_destinations)")
+    }
+    if "last_armed_at" not in destination_columns:
+        conn.execute("ALTER TABLE siem_destinations ADD COLUMN last_armed_at TEXT")
+        # ^ hazard skipping this copy => a disable before the first refresh loses the arming and its captures count as late
+        armed = conn.execute(
+            "SELECT destination_key FROM siem_destinations WHERE destination_key = "
+            "(SELECT armed_destination_key FROM siem_delivery_state WHERE id = 1)"
+        ).fetchone()
+        if armed is not None:
+            conn.execute(
+                "UPDATE siem_destinations SET last_armed_at = "
+                "(SELECT armed_at FROM siem_delivery_state WHERE id = 1) "
+                "WHERE last_armed_at IS NULL AND destination_key = ?",
+                (armed[0],),
+            )
+    # ^ coupled table and row with src/code_indexer/server/storage/postgres/migrations/sql/084_siem_boundary_period.sql
+    conn.execute(
+        "CREATE TABLE IF NOT EXISTS siem_boundary_period ("
+        "id INTEGER PRIMARY KEY CHECK (id = 1), baseline_at TEXT, "
+        "late_total INTEGER NOT NULL DEFAULT 0)"
+    )
+    # ^ hazard replacing an existing row => a restart moves the baseline and hides late captures
+    conn.execute(
+        "INSERT OR IGNORE INTO siem_boundary_period (id, baseline_at) "
+        "SELECT 1, CASE WHEN EXISTS (SELECT 1 FROM siem_delivery_queue "
+        f"WHERE boundary_kind IS NOT NULL) THEN {SQLITE.now_sql} END"
+    )
     for name, table, columns in SIEM_INDEXES:
         conn.execute(f"CREATE INDEX IF NOT EXISTS {name} ON {table}({columns})")
     conn.execute(STATE_ROW_INSERT)

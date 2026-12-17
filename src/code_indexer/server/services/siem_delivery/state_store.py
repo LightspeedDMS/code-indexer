@@ -22,11 +22,18 @@ State-first (checked): claim (``claim._phase1``, ``claim._phase4``,
 their sends go through claim/completion); the mapping-version requeue rounds;
 admin resume / acknowledge / rebatch / quarantine requeue / retarget and
 abandon (batch close and row moves, each re-reading the committed
-destination and bounded by an id snapshot taken when the action started).  State row only: arming and the fence,
-canary record/confirm, stats refresh.  Exempt (one row, or rows no other
-path writes): send start / release (one batch row each), retention (deletes
-terminal rows only), and the capture INSERT inside the audit transaction
-(new rows only).
+destination and bounded by an id snapshot taken when the action started);
+stats refresh (``stats.maybe_refresh_stats`` marks settled closing rows, then
+adds to the one ``siem_boundary_period`` row, which nothing else writes).
+State row only: the fence, canary record/confirm.  Arming writes the state row,
+then its destination row (registration writes only that one).  Exempt (one
+row, or rows no other path writes): send start / release (one batch row
+each) and the capture INSERT inside the audit transaction (new rows only).
+Retention takes no state lock either: it deletes terminal rows, and the only
+ones another path still writes are closing rows the stats refresh settles.
+When retention deletes such a row first, the settlement UPDATE matches no row
+and adds no counts.  A PostgreSQL deadlock between the two rolls one of them
+back; its work is done again by a later run.
 """
 
 from __future__ import annotations
@@ -43,16 +50,36 @@ NODE_ACTIVE_THRESHOLD_SECONDS = 30  # NodeHeartbeatService default rule
 MISSING_NODES_SHOWN = 50  # node ids listed by the readiness checklist
 
 
+# ^ hazard SELECT * => a later release adding a column fails the prepared read of running workers
+# ^ hazard adding columns to siem_delivery_state => releases that read it with SELECT * fail while still running
+_STATE_SQL = (
+    "SELECT id, fence_counter, halted_class, halted_signature, halted_since, "
+    "halted_batch_id, halted_mapping_version, next_probe_at, canary_run_id, "
+    "canary_destination_key, canary_mapping_version, canary_expected, "
+    "canary_sent_at, canary_result, canary_result_signature, canary_actor, "
+    "canary_confirmed_ids, canary_missing_action_types, "
+    "canary_visible_confirmed_by, canary_visible_confirmed_at, "
+    "canary_config_epoch, canary_issued_seq, canary_run_seq, "
+    "armed_destination_key, armed_at, armed_config_version, seen_config_version, "
+    "quarantine_window_start, quarantine_window_count, delivered_total, "
+    "resent_after_unknown_outcome, unrecoverable_total, "
+    "capture_after_boundary_total, capture_after_boundary_late_total, "
+    "boundary_settled_after_total, boundary_settled_late_total, "
+    "last_boundary_scanned_id, requeued_mapping_version, stats_json, "
+    "stats_refreshed_at, baseline_at AS boundary_baseline_at, "
+    "late_total AS boundary_period_late_total "
+    "FROM siem_delivery_state JOIN siem_boundary_period USING (id) WHERE id = 1"
+)
+
+
 def read_state(db: SiemDb) -> Dict[str, Any]:
-    row = db.read(lambda tx: tx.one("SELECT * FROM siem_delivery_state WHERE id = 1"))
-    assert row is not None, "siem_delivery_state row missing"
-    return row
+    return db.read(state_in)
 
 
 def state_in(tx: SiemTx, *, lock: bool = False) -> Dict[str, Any]:
-    suffix = tx.dialect.for_update if lock else ""
-    row = tx.one(f"SELECT * FROM siem_delivery_state WHERE id = 1{suffix}")
-    assert row is not None, "siem_delivery_state row missing"
+    # ^ external PostgreSQL returns the joined row as of before a lock wait; boundary_period_late_total can be stale
+    row = tx.one(f"{_STATE_SQL}{tx.dialect.for_update if lock else ''}")
+    assert row is not None, "siem_delivery_state or siem_boundary_period row missing"
     return row
 
 
@@ -434,7 +461,7 @@ def fence_and_arm(
     def _do(tx: SiemTx) -> Dict[str, Any]:
         _fence(tx, version, enabled, destination_key, config_epoch)
         if enabled and destination_key is not None:
-            _arm(
+            armed = _arm(
                 tx,
                 version,
                 destination_key,
@@ -442,6 +469,15 @@ def fence_and_arm(
                 config_epoch,
                 probe_fresh_seconds,
             )
+            if armed:
+                now = tx.ts(tx.now())
+                # ^ why last_armed_at, not armed_destination_key; a disarm clears that key before the interval settles
+                tx.execute(
+                    "INSERT INTO siem_destinations (destination_key, first_seen_at, "
+                    "last_armed_at) VALUES (?, ?, ?) ON CONFLICT (destination_key) "
+                    "DO UPDATE SET last_armed_at = excluded.last_armed_at",
+                    (destination_key, now, now),
+                )
         return state_in(tx)
 
     return db.write(_do, phase="arming")

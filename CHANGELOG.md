@@ -10,6 +10,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ### Fixed
 
 - Server: superseded snapshots are deleted again instead of accumulating on disk. When the golden-repos directory is a symlink into shared storage, an idle reader that had opened a snapshot by its real path kept its reader lease after the snapshot was superseded; the lease now ends once the reader is idle (if a storage error hides the real path at that moment, after a later snapshot is superseded and the storage works again). A snapshot whose cleanup circuit breaker tripped is retried with a fresh budget after one hour, or as soon as it is scheduled again, instead of staying on disk until a restart. A snapshot with a live reader lease is still never deleted.
+- Server: SIEM delivery no longer reports late captures for a destination that was disabled or cleared and then enabled again, or for events moved to it with Retarget. An affected deployment recovers by itself within about a minute of the upgrade. Late counts made before the upgrade are dropped, real ones included, because they cannot be told apart.
 - CLI: `cidx status` shows the semantic index and its last-indexed details after a standalone `cidx index`. It read only the metadata file the daemon writes, so a freshly indexed repository was reported as "Semantic Index: Not Found".
 
 ## [12.110.0] - 2026-12-16

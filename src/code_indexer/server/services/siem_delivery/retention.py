@@ -24,8 +24,8 @@ TERMINAL_BATCH_STATES = ("delivered", "split", "dissolved", "retargeted")
 _MAX_ROUNDS_PER_TARGET = 1_000_000
 
 # (table, key column, status column, status value, cutoff column, hours or
-# None for the audit retention)
-Target = Tuple[str, str, str, str, str, object]
+# None for the audit retention, extra row condition)
+Target = Tuple[str, str, str, str, str, object, str]
 
 
 def _targets(audit_retention_hours: float) -> List[Target]:
@@ -37,6 +37,17 @@ def _targets(audit_retention_hours: float) -> List[Target]:
             "delivered",
             "delivered_at",
             DELIVERED_RETENTION_HOURS,
+            " AND boundary_kind IS NULL",
+        ),
+        # ^ coupled delivered boundary retention with src/code_indexer/server/services/siem_delivery/stats.py:_reopened_at
+        (
+            "siem_delivery_queue",
+            "id",
+            "status",
+            "delivered",
+            "created_at",
+            audit_retention_hours,
+            " AND boundary_kind IS NOT NULL",
         ),
         (
             "siem_delivery_queue",
@@ -45,6 +56,7 @@ def _targets(audit_retention_hours: float) -> List[Target]:
             "abandoned",
             "created_at",
             audit_retention_hours,
+            "",
         ),
         (
             "siem_delivery_queue",
@@ -53,25 +65,31 @@ def _targets(audit_retention_hours: float) -> List[Target]:
             "unrecoverable",
             "created_at",
             audit_retention_hours,
+            "",
         ),
     ]
     for state in TERMINAL_BATCH_STATES:
         targets.append(
-            ("siem_delivery_batches", "batch_id", "state", state, "created_at", 24)
+            ("siem_delivery_batches", "batch_id", "state", state, "created_at", 24, "")
         )
     return targets
 
 
+def _delete_sql(target: Target) -> str:
+    table, key, status_col, _, cutoff_col, _, condition = target
+    return (
+        f"DELETE FROM {table} WHERE {key} IN (SELECT {key} FROM {table} "
+        f"WHERE {status_col} = ? AND {cutoff_col} < ?{condition} "
+        f"ORDER BY {cutoff_col} LIMIT ?)"
+    )
+
+
 def _delete_round(db: SiemDb, target: Target) -> int:
-    table, key, status_col, status, cutoff_col, hours = target
+    status, hours = target[3], target[5]
 
     def _do(tx: SiemTx) -> int:
         cutoff = tx.ts(tx.now() - timedelta(hours=float(hours)))  # type: ignore[arg-type]
-        return tx.execute(
-            f"DELETE FROM {table} WHERE {key} IN (SELECT {key} FROM {table} "
-            f"WHERE {status_col} = ? AND {cutoff_col} < ? ORDER BY {cutoff_col} LIMIT ?)",
-            (status, cutoff, PRUNE_ROWS_PER_TX),
-        )
+        return tx.execute(_delete_sql(target), (status, cutoff, PRUNE_ROWS_PER_TX))
 
     return int(db.write(_do, phase="retention"))
 
@@ -96,7 +114,7 @@ def prune_terminal(
     counts: Dict[str, int] = {}
     for target in _targets(audit_retention_hours):
         name = f"{target[0]}:{target[3]}"
-        counts[name] = 0
+        counts.setdefault(name, 0)
         for _ in range(_MAX_ROUNDS_PER_TARGET):
             if stop_event.is_set() or time.monotonic() > deadline:
                 return counts

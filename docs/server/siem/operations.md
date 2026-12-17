@@ -48,10 +48,13 @@ The event catalog lists every action type and its fields.
   several batches per destination can be open at a time (normally up to
   three; splitting a rejected batch adds more) and failed batches are retried
   later. `metadata.event_timestamp` is when the action happened.
-- **Nothing new is captured while delivery is disabled or not armed.** After
-  a disable, a server process can still capture for at most 90 seconds. Those
-  events are counted and delivered. An event captured later than that is a
-  defect, counted and shown as a health reason.
+- **No pilot event is captured while delivery is disabled or not armed.** Only
+  the self-reports above (a canary run, a credential change) still are. After
+  a disable, a server process can still capture pilot events for at most 90
+  seconds. Those events are counted and delivered. A pilot event captured
+  later than that, before the destination is enabled or armed again, is a
+  defect, counted and shown as a health reason. Self-reports never count as
+  late.
 - **Throttling.** An HTTP 429 from SecOps ends the current delivery cycle for
   the destination. The batch is retried no sooner than its `Retry-After`
   (seconds or an HTTP date), capped at one hour. Events stay queued.
@@ -311,6 +314,24 @@ The reasons (`services/siem_delivery/health.py`):
 While delivery is disabled and nothing is pending or halted, no SIEM reason
 is reported.
 
+Earlier releases could report late captures for a destination that had been
+disabled or cleared and then enabled again. Upgrading drops every late count
+made before it, real ones included, because they cannot be told apart; only
+captures made after the upgrade are counted. The reason disappears within
+about a minute, with nothing to do. In a cluster it can show again until every
+node runs the new release. Until then a late capture can also be missed: a node
+on the older release can mark a change as checked before the new release has
+counted the captures after it.
+
+A setting-change event that was retargeted before or during the upgrade can hide
+a late capture of its new destination, because its original destination was not
+recorded.
+
+Known limit: an event captured after delivery is armed but before the enable is
+recorded can be counted as late in two cases: the destination is armed again
+within a few minutes, or, while a cluster is being upgraded, a node still on the
+older release armed it and it is disabled again within a few minutes.
+
 ### Statistics and logs
 
 - `GET /api/admin/siem-delivery/stats` returns fleet counts (`pending` =
@@ -409,6 +430,8 @@ Retarget and abandon:
   node blocks them until its lease expires (10 minutes).
 - Abandon is the way to dispose of quarantined events of a removed
   destination: requeue would only return them to the dead destination.
+- A late capture is counted for the destination it was captured for, also after
+  a retarget, and never for the new destination.
 
 All recovery actions are audited and delivered as self-reports.
 
@@ -431,7 +454,10 @@ lifetime: it arms only after a fresh canary and confirmation.
 
 The data-retention job prunes only finished SIEM rows: delivered events after
 24 hours, abandoned and unrecoverable events after the audit-log retention
-period, and finished batches after 24 hours. It deletes at most 500 rows per
+period, and finished batches after 24 hours. Delivered events that record a
+change of the SIEM settings (any change, a reset to defaults included) are
+kept for the audit-log retention period, counted from their creation, because
+late captures are counted between them. The job deletes at most 500 rows per
 transaction. Pending, batched and quarantined events are never deleted.
 
 ## Cluster behaviour
@@ -500,6 +526,17 @@ A short map for readers of the code (`src/code_indexer/server/services/siem_deli
   jobs; `claim.py`, `sender.py`, `classifier.py` and `completion.py` build,
   send and settle batches under leases. `udm.py` holds the UDM mapping
   (`UDM_MAPPING`, `MAPPING_VERSION`).
+- **Late captures.** `stats.py` scans the queue rows that closed a destination
+  (disable, clear, destination change, reset). A destination change closes
+  every other known destination. Each closed destination reopens only by its
+  own evidence: a later enable or destination change to it, or its last arming
+  (`siem_destinations.last_armed_at`, which a disarm does not clear).
+  Once it reopened more than 90 seconds ago, its counts are added to the
+  totals once and it is listed on the row (`boundary_settled_keys`), so a later
+  disarm changes nothing; the row is done (`boundary_settled_at`) when all its
+  destinations are listed. Destinations still closed are recounted on every
+  refresh. The one-row table `siem_boundary_period` holds the settled late total
+  and `baseline_at`, set once by the upgrade; captures up to it are never late.
 - **Timings** are code constants (`timings.py`), not settings. A process whose
   non-production fault-injection gate is active uses a compressed test
   profile (1 s loop, 10 s halt probe, 30 s lease, 10 s backlog threshold) so

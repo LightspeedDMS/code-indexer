@@ -1,7 +1,9 @@
-"""Bounded SIEM delivery statistics (never a scan of the queue).
+"""SIEM delivery statistics, read through indexes.
 
 Every count is an index range capped at ``COUNT_CAP + 1`` rows (reported as
-"10,000+"); minima are index seeks.  ONE process per refresh interval
+"10,000+"); minima are index seeks.  One exception: the late-capture count
+also reads, without a cap, the rows a retarget moved to a destination that
+is still closed.  ONE process per refresh interval
 computes the persisted fleet snapshot (claimed with a conditional UPDATE),
 including backlog samples and the bounded scan of SIEM boundary rows that
 counts pilot rows captured after a disable/clear/change/reset.
@@ -12,14 +14,15 @@ from __future__ import annotations
 import json
 import logging
 import shutil
-from datetime import timedelta
+from datetime import datetime, timedelta
 from pathlib import Path
-from typing import Any, Callable, Dict, List, Optional
+from typing import Any, Callable, Dict, List, NamedTuple, Optional, Tuple
 
 from code_indexer.server.services.siem_delivery.capture import (
     CAPTURE_SNAPSHOT_MAX_AGE,
 )
 from code_indexer.server.services.siem_delivery.db import SiemDb, SiemTx
+from code_indexer.server.services.siem_delivery.scope import SIEM_SELF_REPORT_TYPES
 
 logger = logging.getLogger(__name__)
 
@@ -32,6 +35,7 @@ MAX_KNOWN_DESTINATIONS = 50
 _DESTINATION_CHANGE = "destination_change"
 _CLOSING_KINDS = ("disable", "clear", _DESTINATION_CHANGE, "reset")
 _OPENING_KINDS = ("enable", _DESTINATION_CHANGE)
+_SELF_REPORT_TYPES = tuple(sorted(SIEM_SELF_REPORT_TYPES))
 
 
 def capped_count(tx: SiemTx, status: str, destination_key: Optional[str] = None) -> int:
@@ -161,15 +165,36 @@ def _slope_per_hour(tx: SiemTx) -> float:
     ) / hours
 
 
-def _window_count(tx: SiemTx, destination_key: str, start: Any, end: Any) -> int:
-    """Rows captured for *destination_key* in (start, end]; index range on
-    (destination_key, created_at), capped."""
-    row = tx.one(
-        "SELECT COUNT(*) AS n FROM (SELECT 1 FROM siem_delivery_queue WHERE "
-        "destination_key = ? AND created_at > ? AND created_at <= ? "
-        "AND boundary_kind IS NULL LIMIT ?) t",
-        (destination_key, tx.ts(start), tx.ts(end), COUNT_CAP + 1),
-    )
+# ^ hazard counting self-reports => a canary run before re-enabling reads as a late capture
+_PILOT_ROWS_IN_WINDOW = (
+    "SELECT 1 FROM siem_delivery_queue WHERE {captured_for} "
+    "AND created_at > ? AND created_at <= ? AND boundary_kind IS NULL "
+    f"AND action_type NOT IN ({', '.join('?' for _ in _SELF_REPORT_TYPES)})"
+)
+# ^ perf reads every row retargeted to a still closed destination; a partial index would cost every capture
+_NEVER_MOVED = "destination_key = ? AND captured_destination_key IS NULL"
+# ^ why UNION ALL, not COALESCE(captured_destination_key, destination_key); each half seeks its own index
+WINDOW_COUNT_SQL = (
+    "SELECT COUNT(*) AS n FROM ("
+    f"{_PILOT_ROWS_IN_WINDOW.format(captured_for=_NEVER_MOVED)} UNION ALL "
+    f"{_PILOT_ROWS_IN_WINDOW.format(captured_for='captured_destination_key = ?')} "
+    "LIMIT ?) t"
+)
+
+
+def _window_params(
+    tx: SiemTx, destination_key: str, start: datetime, end: datetime
+) -> Tuple[Any, ...]:
+    half = (destination_key, tx.ts(start), tx.ts(end), *_SELF_REPORT_TYPES)
+    return (*half, *half, COUNT_CAP + 1)
+
+
+def _window_count(
+    tx: SiemTx, destination_key: str, start: datetime, end: datetime
+) -> int:
+    """Pilot rows captured for *destination_key* in (start, end], wherever a
+    retarget moved them; two index ranges, capped together."""
+    row = tx.one(WINDOW_COUNT_SQL, _window_params(tx, destination_key, start, end))
     return int(row["n"]) if row else 0
 
 
@@ -186,71 +211,152 @@ def _closed_keys(tx: SiemTx, boundary: Dict[str, Any]) -> List[str]:
     return [str(r["destination_key"]) for r in rows]
 
 
-def _interval_end(tx: SiemTx, boundary: Dict[str, Any]) -> Any:
-    """When capture for the closed destination(s) legitimately resumed: the
-    next opening boundary (None while the interval is still open)."""
-    if boundary["boundary_kind"] == _DESTINATION_CHANGE:
-        row = tx.one(
-            "SELECT MIN(created_at) AS m FROM siem_delivery_queue "
-            "WHERE boundary_kind = ? AND id > ?",
-            (_DESTINATION_CHANGE, boundary["id"]),
-        )
-    else:
-        row = tx.one(
-            "SELECT MIN(created_at) AS m FROM siem_delivery_queue "
-            "WHERE boundary_kind IN (?, ?) AND destination_key = ? AND id > ?",
-            (*_OPENING_KINDS, boundary["destination_key"], boundary["id"]),
-        )
-    return tx.dialect.parse_ts(row["m"]) if row else None
+# ^ why captured key first, not destination_key; a retargeted boundary row still describes its old destination
+_CAPTURED_KEY = "COALESCE(captured_destination_key, destination_key)"
+# ^ why one query per kind, not boundary_kind IN; IN sorts every match before LIMIT applies
+CLOSING_ROWS_SQL = (
+    f"SELECT id, {_CAPTURED_KEY} AS destination_key, boundary_kind, created_at, "
+    "boundary_settled_keys FROM siem_delivery_queue "
+    "WHERE boundary_kind = ? AND id > ? AND boundary_settled_at IS NULL "
+    "ORDER BY id LIMIT ?"
+)
+# ^ why ORDER BY id, not MIN(created_at); MIN reads every row of the destination through idx_siem_queue_dest_created
+KEY_OPENER_SQL = (
+    "SELECT created_at FROM siem_delivery_queue "
+    f"WHERE boundary_kind = ? AND id > ? AND {_CAPTURED_KEY} = ? ORDER BY id LIMIT 1"
+)
 
 
-def _scan_boundaries(tx: SiemTx, state: Dict[str, Any]) -> Dict[str, int]:
+class _RowSettlement(NamedTuple):
+    """What one refresh can settle of a closing row."""
+
+    row_id: int
+    counts: Dict[str, Tuple[int, int]]  # destination key: (after, late)
+    complete: bool  # every destination the row closed is settled
+
+
+def _settled_keys(row: Dict[str, Any]) -> List[str]:
+    return list(json.loads(row["boundary_settled_keys"] or "[]"))
+
+
+def _settle_row(tx: SiemTx, settlement: _RowSettlement) -> Tuple[int, int]:
+    """Record the settlement; returns the (after, late) counts it adds."""
+    row = tx.one(
+        "SELECT boundary_settled_keys FROM siem_delivery_queue "
+        "WHERE id = ? AND boundary_settled_at IS NULL",
+        (settlement.row_id,),
+    )
+    if row is None:
+        return 0, 0
+    listed = _settled_keys(row)
+    # ^ hazard adding counts of a listed key => an overlapping refresh counts it twice
+    added = {k: v for k, v in settlement.counts.items() if k not in listed}
+    updated = tx.execute(
+        "UPDATE siem_delivery_queue SET boundary_settled_keys = ?, "
+        "boundary_settled_at = ? WHERE id = ?",
+        (
+            json.dumps(sorted([*listed, *added])),
+            tx.ts(tx.now()) if settlement.complete else None,
+            settlement.row_id,
+        ),
+    )
+    # ^ external PostgreSQL retention can delete the row between the read and the UPDATE
+    if updated == 0:
+        return 0, 0
+    return sum(a for a, _ in added.values()), sum(n for _, n in added.values())
+
+
+def _unsettled_closing_rows(tx: SiemTx, cursor: int) -> List[Dict[str, Any]]:
+    rows = [
+        row
+        for kind in _CLOSING_KINDS
+        for row in tx.query(CLOSING_ROWS_SQL, (kind, cursor, BOUNDARY_SCAN_ROWS))
+    ]
+    return sorted(rows, key=lambda r: int(r["id"]))[:BOUNDARY_SCAN_ROWS]
+
+
+def _reopened_at(
+    tx: SiemTx,
+    boundary: Dict[str, Any],
+    closed_at: datetime,
+    key: str,
+    state: Dict[str, Any],
+) -> Optional[datetime]:
+    """When capture for the closed destination *key* legitimately resumed
+    (None while it is still closed)."""
+    openers = [
+        tx.one(KEY_OPENER_SQL, (kind, boundary["id"], key)) for kind in _OPENING_KINDS
+    ]
+    times = [tx.dialect.parse_ts(r["created_at"]) for r in openers if r]
+    destination = tx.one(
+        "SELECT last_armed_at FROM siem_destinations WHERE destination_key = ?", (key,)
+    )
+    # ^ hazard dropping the armings => events captured before a late or missing opener row count as late
+    armings = [destination["last_armed_at"]] if destination else []
+    # ^ external older nodes arm without writing last_armed_at
+    if state["armed_destination_key"] == key:
+        armings.append(state["armed_at"])
+    times += [t for t in map(tx.dialect.parse_ts, armings) if t and t > closed_at]
+    return min((t for t in times if t), default=None)
+
+
+def _scan_boundaries(tx: SiemTx, state: Dict[str, Any]) -> Dict[str, Any]:
     """Count pilot rows captured after closing boundaries.
 
-    Each closing boundary opens an interval that ends at the next opening
-    boundary for the same destination(s); rows inside the 90 s snapshot bound
-    are ``after``, rows beyond it are ``late`` (a defect).  An interval is
-    SETTLED -- counted once into the persisted totals and passed by the
-    cursor -- only when it has ended and its end is older than the bound;
-    open intervals are recounted on every refresh, so rows that arrive later
-    stay observable.  Bounded: BOUNDARY_SCAN_ROWS boundary rows per refresh.
+    Each closing boundary opens one interval per closed destination, ending
+    when that destination reopens; rows inside the 90 s snapshot bound are
+    ``after``, rows beyond it (and after the upgrade baseline) are ``late``
+    (a defect).  An interval is SETTLED -- counted once into the persisted
+    totals and its destination listed on the row -- when the destination
+    reopened longer ago than the bound, whatever the state of other
+    destinations and earlier rows; open intervals are recounted on every
+    refresh, so captures that arrive later stay observable.  Bounded:
+    BOUNDARY_SCAN_ROWS closing rows per refresh.
     """
     now = tx.now()
     window = timedelta(seconds=CAPTURE_SNAPSHOT_MAX_AGE)
-    cursor = int(state.get("last_boundary_scanned_id") or 0)
-    rows = tx.query(
-        "SELECT id, destination_key, boundary_kind, created_at FROM siem_delivery_queue "
-        "WHERE boundary_kind IS NOT NULL AND id > ? ORDER BY id LIMIT ?",
-        (cursor, BOUNDARY_SCAN_ROWS),
-    )
-    out = {"settled_after": 0, "settled_late": 0, "open_after": 0, "open_late": 0}
-    settling = True
-    for row in rows:
+    baseline = tx.dialect.parse_ts(state["boundary_baseline_at"])
+    cursor = int(state["last_boundary_scanned_id"])
+    settled: List[_RowSettlement] = []
+    open_after = open_late = 0
+    contiguous = True
+    for row in _unsettled_closing_rows(tx, cursor):
         start = tx.dialect.parse_ts(row["created_at"])
-        if row["boundary_kind"] not in _CLOSING_KINDS or start is None:
-            cursor = int(row["id"]) if settling else cursor
-            continue
-        end = _interval_end(tx, row)
+        assert start is not None, "siem_delivery_queue.created_at is NOT NULL"
         bound = start + window
-        after_end = bound if end is None else min(bound, end)
-        late_end = now if end is None else end
-        keys = _closed_keys(tx, row)
-        after = sum(_window_count(tx, k, start, after_end) for k in keys)
-        late = (
-            sum(_window_count(tx, k, bound, late_end) for k in keys)
-            if late_end > bound
-            else 0
-        )
-        if settling and end is not None and end + window <= now:
-            out["settled_after"] += after
-            out["settled_late"] += late
+        late_start = max(bound, baseline) if baseline else bound
+        counts: Dict[str, Tuple[int, int]] = {}
+        complete = bound <= now
+        listed = _settled_keys(row)
+        for key in _closed_keys(tx, row):
+            if key in listed:
+                continue
+            end = _reopened_at(tx, row, start, key, state)
+            after = _window_count(tx, key, start, min(bound, end) if end else bound)
+            late_end = end or now
+            late = (
+                _window_count(tx, key, late_start, late_end)
+                if late_end > late_start
+                else 0
+            )
+            if end is not None and end + window <= now:
+                counts[key] = (after, late)
+            else:
+                complete = False
+                open_after += after
+                open_late += late
+        if counts or complete:
+            settled.append(_RowSettlement(int(row["id"]), counts, complete))
+        # ^ invariant cursor < id of every unsettled closing row
+        contiguous = contiguous and complete
+        if contiguous:
             cursor = int(row["id"])
-            continue
-        settling = False
-        out["open_after"] += after
-        out["open_late"] += late
-    out["last"] = cursor
-    return out
+    return {
+        "settled": settled,
+        "open_after": open_after,
+        "open_late": open_late,
+        "last": cursor,
+    }
 
 
 def maybe_refresh_stats(
@@ -258,6 +364,7 @@ def maybe_refresh_stats(
 ) -> Optional[Dict[str, Any]]:
     """Compute and persist the fleet snapshot when this process wins the
     refresh slot; returns the snapshot, or None when not due here."""
+    from code_indexer.server.services.siem_delivery.state_store import state_in
 
     def _claim(tx: SiemTx) -> bool:
         now = tx.now()
@@ -272,8 +379,6 @@ def maybe_refresh_stats(
         return None
 
     def _compute(tx: SiemTx) -> Dict[str, Any]:
-        from code_indexer.server.services.siem_delivery.state_store import state_in
-
         snap = live_counts(tx, destination_key)
         snap["backlog_rows_estimate"] = _backlog_estimate(tx)
         snap["backlog_bytes_estimate"] = (
@@ -290,24 +395,34 @@ def maybe_refresh_stats(
 
     def _persist(tx: SiemTx) -> None:
         now = tx.now()
+        # ^ order state row lock before queue row updates; see src/code_indexer/server/services/siem_delivery/state_store.py
+        state = state_in(tx, lock=True)
+        settled_after = settled_late = 0
+        for settlement in scan["settled"]:
+            after, late = _settle_row(tx, settlement)
+            settled_after += after
+            settled_late += late
+        # ^ why a new late total, not boundary_settled_late_total; older nodes still add false counts to that one
+        tx.execute(
+            "UPDATE siem_boundary_period SET late_total = late_total + ? WHERE id = 1",
+            (settled_late,),
+        )
         # reported totals = settled (persisted once) + open (recounted); the
         # right-hand sides read the row's values before this UPDATE
         tx.execute(
             "UPDATE siem_delivery_state SET stats_json = ?, "
             "boundary_settled_after_total = boundary_settled_after_total + ?, "
-            "boundary_settled_late_total = boundary_settled_late_total + ?, "
             "capture_after_boundary_total = boundary_settled_after_total + ? + ?, "
-            "capture_after_boundary_late_total = boundary_settled_late_total + ? + ?, "
+            "capture_after_boundary_late_total = "
+            "(SELECT late_total FROM siem_boundary_period WHERE id = 1) + ?, "
             "last_boundary_scanned_id = ? WHERE id = 1",
             (
                 json.dumps(snap),
-                scan["settled_after"],
-                scan["settled_late"],
-                scan["settled_after"],
+                settled_after,
+                settled_after,
                 scan["open_after"],
-                scan["settled_late"],
                 scan["open_late"],
-                scan["last"],
+                max(int(state["last_boundary_scanned_id"]), scan["last"]),
             ),
         )
         tx.execute(
