@@ -40,6 +40,7 @@ def require_xray_cli_binary() -> None:
         _PROJECT_ROOT,
         _XRAY_CLI_PATH_ENV_VAR,
         _XRAY_CLI_SOURCE_TREE_PATH,
+        _xray_cli_missing_message,
         resolve_xray_cli_path,
     )
 
@@ -58,6 +59,9 @@ def require_xray_cli_binary() -> None:
             f"{_XRAY_CLI_PATH_ENV_VAR} points at {resolved}, which does not "
             "exist. Fix the override or unset it to use the source-tree build."
         )
+
+    if _PROJECT_ROOT is None:
+        pytest.fail(_xray_cli_missing_message(resolved))
 
     if shutil.which("cargo") is None:
         pytest.skip(

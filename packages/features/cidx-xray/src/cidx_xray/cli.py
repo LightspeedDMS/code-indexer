@@ -39,6 +39,19 @@ def _local_xray_engine() -> "XRaySearchEngine":
     return XRaySearchEngine(confine_to_repo_root=False)
 
 
+def xray_exit_code(result: dict) -> int:
+    if result.get("partial", False):
+        return 3
+    for error in result.get("evaluation_errors", []):
+        if error.get("file_path", "") == "":
+            return 1
+        if error.get("error_type") != "UnsupportedLanguage":
+            return 1
+    if result.get("unparsed_files", 0) > 0:
+        return 1
+    return 0
+
+
 # ---------------------------------------------------------------------------
 # xray group
 # ---------------------------------------------------------------------------
@@ -69,14 +82,14 @@ def xray_group() -> None:
     "--eval",
     "evaluator_code",
     default=None,
-    help="Phase 2 Python evaluator code (inline). Mutually exclusive with --eval-file.",
+    help="Phase 2 Rust evaluator code (inline). Mutually exclusive with --eval-file.",
 )
 @click.option(
     "--eval-file",
     "eval_file",
     default=None,
     type=click.Path(exists=False, file_okay=True, dir_okay=False),
-    help="Path to a file containing Phase 2 Python evaluator code. Mutually exclusive with --eval.",
+    help="Path to a file containing Phase 2 Rust evaluator code. Mutually exclusive with --eval.",
 )
 @click.option(
     "--target",
@@ -143,10 +156,16 @@ def xray_search(
     """Run a two-phase X-Ray search synchronously and print results.
 
     Phase 1: regex driver selects candidate files (by content or filename).
-    Phase 2: Python evaluator runs against each candidate's AST.
+    Phase 2: Rust evaluator runs against each candidate's AST.
 
+    \b
     Exit codes:
-      0  -- success, all files evaluated.
+      0  -- every candidate in a supported language was evaluated (also when
+            the regex selected no file); candidates in unsupported languages
+            are listed, not evaluated.
+      1  -- candidates were found but none is in a supported language, or a
+            candidate could not be evaluated (e.g. xray-cli missing, a file
+            that failed to parse).
       2  -- usage / validation error.
       3  -- partial result (timeout or max-files cap reached).
     """
@@ -246,8 +265,7 @@ def xray_search(
     # ------------------------------------------------------------------
     # Determine exit code
     # ------------------------------------------------------------------
-    is_partial = result.get("partial", False)
-    exit_code = 3 if is_partial else 0
+    exit_code = xray_exit_code(result)
 
     # ------------------------------------------------------------------
     # Output
@@ -335,14 +353,14 @@ def _print_table(result: dict) -> None:
     "--eval",
     "evaluator_code",
     default=None,
-    help="Phase 2 Python evaluator code (inline). Mutually exclusive with --eval-file.",
+    help="Phase 2 Rust evaluator code (inline). Mutually exclusive with --eval-file.",
 )
 @click.option(
     "--eval-file",
     "eval_file",
     default=None,
     type=click.Path(exists=False, file_okay=True, dir_okay=False),
-    help="Path to a file containing Phase 2 Python evaluator code. Mutually exclusive with --eval.",
+    help="Path to a file containing Phase 2 Rust evaluator code. Mutually exclusive with --eval.",
 )
 @click.option(
     "--target",
@@ -421,8 +439,14 @@ def xray_explore(
     verbose AST subtree below each match to help iterate on evaluator
     expressions.
 
+    \b
     Exit codes:
-      0  -- success, all files evaluated.
+      0  -- every candidate in a supported language was evaluated (also when
+            the regex selected no file); candidates in unsupported languages
+            are listed, not evaluated.
+      1  -- candidates were found but none is in a supported language, or a
+            candidate could not be evaluated (e.g. xray-cli missing, a file
+            that failed to parse).
       2  -- usage / validation error.
       3  -- partial result (timeout or max-files cap reached).
     """
@@ -524,8 +548,7 @@ def xray_explore(
     # ------------------------------------------------------------------
     # Determine exit code
     # ------------------------------------------------------------------
-    is_partial = result.get("partial", False)
-    exit_code = 3 if is_partial else 0
+    exit_code = xray_exit_code(result)
 
     # ------------------------------------------------------------------
     # Output

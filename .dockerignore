@@ -3,10 +3,9 @@
 # The repo had no .dockerignore at all, so every `docker build` uploaded the
 # whole working tree to the daemon -- including a local `rust/target/`, which
 # on a developer machine that has run `cargo build` is hundreds of MB to a few
-# GB of intermediate artifacts that NO stage copies (the xray-builder stage
-# compiles from source inside the image). Nothing below is consumed by any
-# COPY in the Dockerfile; the build inputs are
-# pyproject.toml, README.md, src/, packages/ and rust/.
+# GB of intermediate artifacts that NO stage copies (no stage builds Rust).
+# Nothing below is consumed by any COPY in the Dockerfile; the build inputs
+# are pyproject.toml, README.md, src/ and packages/.
 #
 # Measured on one checkout with no rust/target/ present, the caches below
 # alone were ~111MiB of a 212MiB tree (.mypy_cache 40MB, __pycache__ 69MiB

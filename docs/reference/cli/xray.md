@@ -33,7 +33,12 @@ verbose AST subtree below each match to help iterate on evaluator
 expressions.
 
 Exit codes:
-  0  -- success, all files evaluated.
+  0  -- every candidate in a supported language was evaluated (also when
+        the regex selected no file); candidates in unsupported languages
+        are listed, not evaluated.
+  1  -- candidates were found but none is in a supported language, or a
+        candidate could not be evaluated (e.g. xray-cli missing, a file
+        that failed to parse).
   2  -- usage / validation error.
   3  -- partial result (timeout or max-files cap reached).
 ```
@@ -42,8 +47,8 @@ Exit codes:
 |--------|------|---------|----------|-------------|
 | `--repo` | text |  | yes | Local path to repository to search. |
 | `--regex` | text |  | yes | Phase 1 regex driver applied to files. |
-| `--eval` | text |  | no | Phase 2 Python evaluator code (inline). Mutually exclusive with --eval-file. |
-| `--eval-file` | file |  | no | Path to a file containing Phase 2 Python evaluator code. Mutually exclusive with --eval. |
+| `--eval` | text |  | no | Phase 2 Rust evaluator code (inline). Mutually exclusive with --eval-file. |
+| `--eval-file` | file |  | no | Path to a file containing Phase 2 Rust evaluator code. Mutually exclusive with --eval. |
 | `--target` | choice: `content`, `filename` | `content` | no | What Phase 1 regex applies to: file content or filename. |
 | `--include` | text (repeatable) |  | no | Glob patterns to include (repeatable). Empty = include all. |
 | `--exclude` | text (repeatable) |  | no | Glob patterns to exclude (repeatable). |
@@ -61,10 +66,15 @@ Usage: `cidx xray search [OPTIONS]`
 Run a two-phase X-Ray search synchronously and print results.
 
 Phase 1: regex driver selects candidate files (by content or filename).
-Phase 2: Python evaluator runs against each candidate's AST.
+Phase 2: Rust evaluator runs against each candidate's AST.
 
 Exit codes:
-  0  -- success, all files evaluated.
+  0  -- every candidate in a supported language was evaluated (also when
+        the regex selected no file); candidates in unsupported languages
+        are listed, not evaluated.
+  1  -- candidates were found but none is in a supported language, or a
+        candidate could not be evaluated (e.g. xray-cli missing, a file
+        that failed to parse).
   2  -- usage / validation error.
   3  -- partial result (timeout or max-files cap reached).
 ```
@@ -73,8 +83,8 @@ Exit codes:
 |--------|------|---------|----------|-------------|
 | `--repo` | text |  | yes | Local path to repository to search. |
 | `--regex` | text |  | yes | Phase 1 regex driver applied to files. |
-| `--eval` | text |  | no | Phase 2 Python evaluator code (inline). Mutually exclusive with --eval-file. |
-| `--eval-file` | file |  | no | Path to a file containing Phase 2 Python evaluator code. Mutually exclusive with --eval. |
+| `--eval` | text |  | no | Phase 2 Rust evaluator code (inline). Mutually exclusive with --eval-file. |
+| `--eval-file` | file |  | no | Path to a file containing Phase 2 Rust evaluator code. Mutually exclusive with --eval. |
 | `--target` | choice: `content`, `filename` | `content` | no | What Phase 1 regex applies to: file content or filename. |
 | `--include` | text (repeatable) |  | no | Glob patterns to include (repeatable). Empty = include all. |
 | `--exclude` | text (repeatable) |  | no | Glob patterns to exclude (repeatable). |

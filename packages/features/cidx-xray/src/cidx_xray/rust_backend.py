@@ -28,13 +28,14 @@ batch item may be counted in files_processed, so any new whole-batch failure
 path MUST use it -- otherwise the job reports a complete, empty scan.
 
 Binary location: see resolve_xray_cli_path() -- $CIDX_XRAY_CLI_PATH first,
-then the source-tree build output.
+then $CIDX_REPO_ROOT, then the source checkout's build output.
 """
 
 from __future__ import annotations
 
 import hashlib
 import hmac
+import importlib.metadata
 import json
 import logging
 import os
@@ -44,6 +45,8 @@ import subprocess
 import tempfile
 import threading
 import time
+import urllib.parse
+import urllib.request
 import uuid
 from abc import ABC, abstractmethod
 from collections import OrderedDict
@@ -605,11 +608,6 @@ class CacheIdentityInfo(NamedTuple):
 
 _MAX_PARENT_TRAVERSAL_DEPTH = 10
 
-# This file sits at <project root>/packages/features/cidx-xray/src/cidx_xray/,
-# so Path(__file__).parents[5] is the source checkout's root: the fallback
-# when no ancestor holds a rust/ directory.
-_PACKAGE_DEPTH_BELOW_PROJECT_ROOT = 5
-
 # Timeout for the `xray-cli --print-cache-identity` subprocess call (Bug
 # #1784) -- no compilation happens on this path, just hashing, so this stays
 # generous without risking a slow build hanging the caller. This is a CEILING:
@@ -816,16 +814,65 @@ class SharedIdentityCache:
 _XRAY_CLI_PATH_ENV_VAR = "CIDX_XRAY_CLI_PATH"
 
 
-def _find_project_root() -> Path:
-    """Walk up from this file to find the project root (contains rust/ dir)."""
-    path = Path(__file__).resolve().parent
+_XRAY_CLI_CRATE_MANIFEST = Path("rust/xray-cli/Cargo.toml")
+
+# Where a source checkout builds the binary -- `cd rust && cargo build --release`.
+_XRAY_CLI_BUILD_OUTPUT = Path("rust/target/release/xray-cli")
+
+
+def _checkout_at_or_above(start: Path) -> Optional[Path]:
+    path = start
     for _ in range(_MAX_PARENT_TRAVERSAL_DEPTH):
-        if (path / "rust").is_dir():
+        if (path / _XRAY_CLI_CRATE_MANIFEST).is_file():
             return path
-        parent = path.parent
-        if parent == path:
-            break
-        path = parent
+        if path.parent == path:
+            return None
+        path = path.parent
+    return None
+
+
+def _installed_source_dir(package_dir: Path) -> Optional[Path]:
+    try:
+        dist = importlib.metadata.distribution("cidx-xray")
+    except importlib.metadata.PackageNotFoundError:
+        return None
+    # ^ invariant direct_url.json trusted => only if its install dir = package_dir
+    if Path(str(dist.locate_file("cidx_xray"))).resolve() != package_dir:
+        return None
+    text = dist.read_text("direct_url.json")
+    record = json.loads(text) if text is not None else None
+    if not isinstance(record, dict) or not isinstance(record.get("url"), str):
+        return None
+    # ^ invariant only a PEP 610 local directory install names its source; a wheel, sdist or VCS url != a checkout; #2397
+    if (
+        not isinstance(record.get("dir_info"), dict)
+        or "archive_info" in record
+        or "vcs_info" in record
+    ):
+        return None
+    parsed = urllib.parse.urlparse(record["url"])
+    if parsed.scheme != "file" or parsed.netloc not in ("", "localhost"):
+        return None
+    source = Path(urllib.request.url2pathname(parsed.path))
+    if not source.is_absolute():
+        return None
+    source = source.resolve(strict=True)
+    return source if source.is_dir() else None
+
+
+def _find_project_root() -> Optional[Path]:
+    package_dir = Path(__file__).resolve().parent
+    # ^ why None, not raise; the checkout lookup is best effort => CIDX_XRAY_CLI_PATH still applies; #2397
+    try:
+        root = _checkout_at_or_above(package_dir)
+        if root is None:
+            source_dir = _installed_source_dir(package_dir)
+            if source_dir is not None:
+                root = _checkout_at_or_above(source_dir)
+    except (OSError, ValueError, RecursionError, RuntimeError):
+        root = None
+    if root is not None:
+        return root
     # ^ why debug when the deployment explicitly supplies a binary or checkout
     log = (
         logger.debug
@@ -834,33 +881,56 @@ def _find_project_root() -> Path:
         else logger.warning
     )
     log(
-        "RustNativeBackend: could not find rust/ directory within %d levels of %s;"
-        " falling back to hardcoded project root",
+        "RustNativeBackend: could not find rust/ directory of an xray-cli source"
+        " checkout within %d levels of %s or of the directory this install was"
+        " made from; set %s or CIDX_REPO_ROOT",
         _MAX_PARENT_TRAVERSAL_DEPTH,
         Path(__file__),
+        _XRAY_CLI_PATH_ENV_VAR,
     )
-    return Path(__file__).resolve().parents[_PACKAGE_DEPTH_BELOW_PROJECT_ROOT]
+    return None
+
+
+def _source_tree_xray_cli_path(project_root: Optional[Path]) -> Path:
+    if project_root is None:
+        # ^ invariant no checkout => never a guessed path beside the install; #2397
+        return Path(__file__).resolve().parent / _XRAY_CLI_BUILD_OUTPUT.name
+    return project_root / _XRAY_CLI_BUILD_OUTPUT
 
 
 _PROJECT_ROOT = _find_project_root()
+_XRAY_CLI_SOURCE_TREE_PATH = _source_tree_xray_cli_path(_PROJECT_ROOT)
 
 
-# Where a source checkout builds the binary -- `cd rust && cargo build --release`.
-_XRAY_CLI_BUILD_OUTPUT = Path("rust/target/release/xray-cli")
-_XRAY_CLI_SOURCE_TREE_PATH = _PROJECT_ROOT / _XRAY_CLI_BUILD_OUTPUT
+def _xray_cli_missing_message(path: Path) -> str:
+    if _PROJECT_ROOT is None and path == _XRAY_CLI_SOURCE_TREE_PATH:
+        return (
+            "xray-cli binary not found: no source checkout was found for this "
+            f"install. Set {_XRAY_CLI_PATH_ENV_VAR} to a prebuilt xray-cli "
+            "binary, or CIDX_REPO_ROOT to a source checkout that has built it "
+            "(cd rust && cargo build --release -p xray-cli)."
+        )
+    return (
+        f"xray-cli binary not found at {path}. Build it with: cd rust && "
+        f"cargo build --release -p xray-cli, or point {_XRAY_CLI_PATH_ENV_VAR} "
+        "at a prebuilt binary."
+    )
 
 
 def resolve_xray_cli_path() -> Path:
     """Resolve the xray-cli binary path. Resolution order, highest first:
 
     1. ``$CIDX_XRAY_CLI_PATH`` -- an explicit, absolute-or-relative path to a
-       prebuilt binary, set by whoever packaged this install (see the
-       Dockerfile's builder stage). ``~`` is expanded. Empty/whitespace-only
+       prebuilt binary, set by whoever packaged this install (the tracked
+       Dockerfile builds no xray-cli and does not set it). ``~`` is expanded. Empty/whitespace-only
        is treated as UNSET, so an env var that got cleared to "" behaves the
        same as one that was never exported.
     2. ``$CIDX_REPO_ROOT/rust/target/release/xray-cli`` -- the server unit's
        checkout, including when the Python package is installed elsewhere.
-    3. The same build output relative to the package's source checkout.
+    3. The same build output in the package's source checkout: found above
+       this file, or above the directory a non-editable install was made
+       from (pip's ``direct_url.json``). With no checkout, a path inside the
+       installed package that never exists.
 
     Explicit settings are read on every call. The selected path is returned
     even when missing so health checks and errors identify that deployment's
@@ -925,7 +995,7 @@ def get_graph_extractor_extensions(
     """
     path = xray_cli_path if xray_cli_path is not None else resolve_xray_cli_path()
     if not path.exists():
-        return None, f"xray-cli binary not found at {path}."
+        return None, _xray_cli_missing_message(path)
     try:
         result = subprocess.run(
             [str(path), "--print-graph-extractor-extensions"],
@@ -1906,11 +1976,7 @@ class LocalXrayExecutionBackend:
             )
 
         if not self._xray_cli_path.exists():
-            msg = (
-                f"xray-cli binary not found at {self._xray_cli_path}. "
-                "Build it with: cd rust && cargo build --release -p xray-cli, "
-                f"or point {_XRAY_CLI_PATH_ENV_VAR} at a prebuilt binary."
-            )
+            msg = _xray_cli_missing_message(self._xray_cli_path)
             logger.error("RustNativeBackend: %s", msg)
             # ONE deduplicated tuple carrying file_path=="", NOT one tuple per
             # file spec. A missing binary is a whole-batch failure in exactly
@@ -2650,11 +2716,7 @@ class LocalXrayExecutionBackend:
         if validation_error is not None:
             return _graph_error_result("ValidationError", validation_error)
         if not self._xray_cli_path.exists():
-            msg = (
-                f"xray-cli binary not found at {self._xray_cli_path}. "
-                f"Set {_XRAY_CLI_PATH_ENV_VAR} to a prebuilt binary, or build "
-                "it with: cd rust && cargo build --release -p xray-cli."
-            )
+            msg = _xray_cli_missing_message(self._xray_cli_path)
             logger.error("RustNativeBackend: %s", msg)
             return _graph_error_result("BinaryNotFound", msg)
 

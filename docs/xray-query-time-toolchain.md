@@ -1,4 +1,4 @@
-# cidx xray: why the runtime image ships a Rust compiler
+# cidx xray: what a runtime image needs to run it
 
 **Symptom** — `xray_search` / `xray_explore` return `matches: []` with
 `files_processed == files_total`, no `partial` flag and no error: indistinguishable
@@ -39,18 +39,23 @@ The compile cache cannot cover for it either:
 
 ## Fix
 
-Ship the toolchain, copied **out of the `xray-builder` stage** — not installed
-fresh. `xray-core/build.rs` bakes the build compiler's full `rustc --version`
+The tracked `Dockerfile` does not do this: it has no X-Ray build stage, builds
+no `xray-cli`, ships no `rustc` and sets no `CIDX_XRAY_CLI_PATH` (see the
+binary-location table in [cidx-xray.md](architecture/cidx-xray.md)). An image
+that runs X-Ray must provide `xray-cli`, set `CIDX_XRAY_CLI_PATH` to it (or
+`CIDX_REPO_ROOT` to a checkout that built it), and
+ship the toolchain, copied **out of the stage that built that `xray-cli`** —
+not installed fresh. `xray-core/build.rs` bakes the build compiler's full `rustc --version`
 into the binary as `CIDX_HOST_RUSTC_VERSION`, and `dynlib.rs` compares it
 **byte-for-byte** against each evaluator `.so`, refusing to dlopen on any
 difference. A separately installed 1.98.0 differing only by build hash would
 compile every evaluator and then fail every load, at query time, long after deploy.
 
 ```bash
-# verify the shipped image end to end
-docker build -t cidx:check .
-docker run --rm cidx:check bash -c 'rustc --version; which cargo rustdoc || echo "cargo/rustdoc pruned"'
-docker run --rm cidx:check "$CIDX_XRAY_CLI_PATH" --print-graph-extractor-extensions
+# in an image built to run X-Ray (not the tracked base image): show the shipped
+# toolchain, and check that xray-cli runs; neither compiles or loads an evaluator
+docker run --rm cidx:xray bash -c 'rustc --version; which cargo rustdoc || echo "cargo/rustdoc pruned"'
+docker run --rm cidx:xray bash -c '"$CIDX_XRAY_CLI_PATH" --print-graph-extractor-extensions'
 ```
 
 **Do not** trust a version check that compares the runtime toolchain against a

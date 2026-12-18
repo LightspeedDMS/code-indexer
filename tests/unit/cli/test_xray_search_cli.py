@@ -10,6 +10,7 @@ from __future__ import annotations
 import json
 from pathlib import Path
 
+import pytest
 from click.testing import CliRunner, Result
 
 from tests.unit.cli import separate_stderr_runner
@@ -827,3 +828,102 @@ def test_xray_search_errors_go_to_stderr_not_stdout():
     assert "evaluator validation failed" in result.stderr.lower(), (
         f"Expected 'evaluator validation failed' in stderr, got: {repr(result.stderr)}"
     )
+
+
+# ---------------------------------------------------------------------------
+# Exit codes of `xray search` and `xray explore` (issue 2397)
+# ---------------------------------------------------------------------------
+
+
+def _invoke_xray(command: str, repo_dir: Path, *extra: str) -> Result:
+    from code_indexer.cli import cli
+
+    return CliRunner().invoke(
+        cli,
+        ["xray", command, "--repo", str(repo_dir), "--regex", "password"]
+        + ["--eval", VALID_RUST_EVALUATOR, *extra],
+        catch_exceptions=False,
+    )
+
+
+@pytest.mark.parametrize("command", ["search", "explore"])
+def test_xray_exits_1_when_the_binary_is_missing(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, command: str
+) -> None:
+    repo_dir = make_py_fixture(tmp_path / "repo", {"auth.py": "password = 'x'\n"})
+    monkeypatch.setenv("CIDX_XRAY_CLI_PATH", str(tmp_path / "absent" / "xray-cli"))
+
+    result = _invoke_xray(command, repo_dir, "--json")
+
+    assert result.exit_code == 1, result.output
+    errors = json.loads(result.output)["evaluation_errors"]
+    assert [e["error_type"] for e in errors] == ["BinaryNotFound"]
+
+
+@pytest.mark.parametrize("command", ["search", "explore"])
+@pytest.mark.parametrize(
+    ("files", "expected_exit"),
+    [
+        ({"auth.py": "password = 'x'\n", "README.md": "password\n"}, 0),
+        ({"README.md": "password\n"}, 1),
+    ],
+    ids=["unsupported-beside-evaluated", "nothing-evaluable"],
+)
+def test_xray_unsupported_candidates_fail_only_a_run_with_nothing_evaluated(
+    tmp_path: Path, command: str, files: dict, expected_exit: int
+) -> None:
+    repo_dir = make_py_fixture(tmp_path, files)
+
+    result = _invoke_xray(command, repo_dir)
+
+    assert result.exit_code == expected_exit, result.output
+
+
+@pytest.mark.parametrize("command", ["search", "explore"])
+def test_xray_help_documents_exit_1_and_the_rust_evaluator(command: str) -> None:
+    from code_indexer.cli import cli
+
+    result = CliRunner().invoke(cli, ["xray", command, "--help"])
+
+    assert result.exit_code == 0
+    assert "1  -- " in result.output
+    assert "Rust evaluator" in result.output
+    assert "Python evaluator" not in result.output
+    help_text = " ".join(result.output.split())
+    assert "all files evaluated" not in help_text
+    assert "in unsupported languages are listed, not evaluated" in help_text
+    assert "(also when the regex selected no file)" in help_text
+    assert "candidates were found but none is in a supported language" in help_text
+
+
+@pytest.mark.parametrize(
+    ("result", "expected_exit"),
+    [
+        ({"partial": True, "evaluation_errors": [{"file_path": ""}]}, 3),
+        ({"evaluation_errors": []}, 0),
+        (
+            {
+                "evaluation_errors": [
+                    {"file_path": "a.rb", "error_type": "UnsupportedLanguage"}
+                ]
+            },
+            0,
+        ),
+        (
+            {"evaluation_errors": [{"file_path": "a.py", "error_type": "Timeout"}]},
+            1,
+        ),
+        ({"evaluation_errors": [], "unparsed_files": 2}, 1),
+    ],
+    ids=[
+        "partial-wins",
+        "clean",
+        "per-file-unsupported",
+        "per-file-error",
+        "unparsed-files",
+    ],
+)
+def test_xray_exit_code_classification(result: dict, expected_exit: int) -> None:
+    from cidx_xray.cli import xray_exit_code
+
+    assert xray_exit_code(result) == expected_exit

@@ -21,6 +21,7 @@ from __future__ import annotations
 import json
 import os
 from pathlib import Path
+from typing import Callable, Optional
 from unittest.mock import MagicMock, patch
 
 import pytest
@@ -379,3 +380,352 @@ def test_packaged_install_without_override_still_warns(
         rust_backend._find_project_root()
 
     assert any("could not find rust/ directory" in r.message for r in caplog.records)
+
+
+# ---------------------------------------------------------------------------
+# 6. A non-editable install finds its checkout through pip's direct_url.json
+# ---------------------------------------------------------------------------
+
+
+def _checkout(root: Path) -> Path:
+    (root / "rust" / "xray-cli").mkdir(parents=True)
+    (root / "rust" / "xray-cli" / "Cargo.toml").write_text("[package]\n")
+    (root / "packages" / "features" / "cidx-xray").mkdir(parents=True)
+    return root
+
+
+def _installed_distribution(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, direct_url: Optional[str]
+) -> None:
+    from cidx_xray import rust_backend
+
+    site = tmp_path / "venv" / "site-packages"
+    module_path = _packaged_layout(tmp_path / "venv")
+    dist_info = site / "cidx_xray-1.0.dist-info"
+    dist_info.mkdir()
+    (dist_info / "METADATA").write_text(
+        "Metadata-Version: 2.1\nName: cidx-xray\nVersion: 1.0\n"
+    )
+    if direct_url is not None:
+        (dist_info / "direct_url.json").write_text(direct_url)
+    monkeypatch.syspath_prepend(str(site))
+    monkeypatch.setattr(rust_backend, "__file__", module_path)
+
+
+def _file_url(path: Path) -> str:
+    return json.dumps({"dir_info": {}, "url": path.as_uri()})
+
+
+@pytest.mark.parametrize("checkout_name", ["checkout", "check out%"])
+def test_non_editable_install_finds_its_checkout_through_direct_url(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+    checkout_name: str,
+) -> None:
+    import logging
+
+    from cidx_xray import rust_backend
+
+    root = _checkout(tmp_path / checkout_name)
+    _installed_distribution(
+        tmp_path,
+        monkeypatch,
+        _file_url(root / "packages" / "features" / "cidx-xray"),
+    )
+
+    with caplog.at_level(logging.WARNING, logger=rust_backend.logger.name):
+        found = rust_backend._find_project_root()
+
+    assert found == root
+    assert rust_backend._source_tree_xray_cli_path(found) == (
+        root / "rust" / "target" / "release" / "xray-cli"
+    )
+    assert [r for r in caplog.records if r.levelno >= logging.WARNING] == []
+
+
+def _bare_rust_dir(tmp_path: Path, _mp: pytest.MonkeyPatch) -> str:
+    (tmp_path / "rust").mkdir()
+    source = tmp_path / "packages" / "features" / "cidx-xray"
+    source.mkdir(parents=True)
+    return _file_url(source)
+
+
+def _wheel_in_another_checkout(tmp_path: Path, _mp: pytest.MonkeyPatch) -> str:
+    wheel = _checkout(tmp_path / "other") / "wheelhouse" / "cidx_xray-1.0.whl"
+    wheel.parent.mkdir()
+    wheel.write_bytes(b"")
+    return json.dumps({"archive_info": {}, "url": wheel.as_uri()})
+
+
+def _vcs_install(tmp_path: Path, _mp: pytest.MonkeyPatch) -> str:
+    source = _checkout(tmp_path / "other") / "packages" / "features" / "cidx-xray"
+    return json.dumps({"vcs_info": {"vcs": "git"}, "url": source.as_uri()})
+
+
+def _record_without_dir_info(tmp_path: Path, _mp: pytest.MonkeyPatch) -> str:
+    source = _checkout(tmp_path / "other") / "packages" / "features" / "cidx-xray"
+    return json.dumps({"url": source.as_uri()})
+
+
+def _moved_source(tmp_path: Path, _mp: pytest.MonkeyPatch) -> str:
+    gone = _checkout(tmp_path / "other") / "packages" / "features" / "gone"
+    return _file_url(gone)
+
+
+def _relative_file_url(tmp_path: Path, mp: pytest.MonkeyPatch) -> str:
+    mp.chdir(_checkout(tmp_path / "other"))
+    return json.dumps({"dir_info": {}, "url": "file:packages/features/cidx-xray"})
+
+
+def _overlong_component(tmp_path: Path, _mp: pytest.MonkeyPatch) -> str:
+    return _file_url(_checkout(tmp_path / "other") / ("x" * 300))
+
+
+def _dir_info_of(value: object) -> Callable[[Path, pytest.MonkeyPatch], str]:
+    def build(tmp_path: Path, _mp: pytest.MonkeyPatch) -> str:
+        source = _checkout(tmp_path / "other") / "packages" / "features" / "cidx-xray"
+        return json.dumps({"dir_info": value, "url": source.as_uri()})
+
+    return build
+
+
+def _symlink_loop(tmp_path: Path, _mp: pytest.MonkeyPatch) -> str:
+    loop = tmp_path / "loop"
+    loop.symlink_to(loop)
+    return _file_url(loop)
+
+
+def _skip_as_root() -> None:
+    if os.geteuid() == 0:
+        pytest.skip("root ignores directory permissions")
+
+
+def _unreadable_rust_in_recorded_checkout(
+    tmp_path: Path, _mp: pytest.MonkeyPatch
+) -> str:
+    _skip_as_root()
+    root = _checkout(tmp_path / "other")
+    (root / "rust").chmod(0)
+    return _file_url(root / "packages" / "features" / "cidx-xray")
+
+
+def _unreadable_rust_above_package(
+    tmp_path: Path, _mp: pytest.MonkeyPatch
+) -> Optional[str]:
+    _skip_as_root()
+    rust = tmp_path / "venv" / "rust"
+    rust.mkdir(parents=True)
+    rust.chmod(0)
+    return None
+
+
+@pytest.mark.parametrize(
+    "build_record",
+    [
+        pytest.param(lambda _t, _m: None, id="no-direct-url-record"),
+        pytest.param(lambda _t, _m: "{not json", id="malformed-record"),
+        pytest.param(lambda _t, _m: '["a list"]', id="record-not-an-object"),
+        pytest.param(
+            lambda _t, _m: json.dumps(
+                {"dir_info": {}, "url": "https://example.com/cidx-xray.tar.gz"}
+            ),
+            id="non-file-url",
+        ),
+        pytest.param(
+            lambda _t, _m: json.dumps({"dir_info": {}, "url": "file://[x/"}),
+            id="url-urlparse-rejects",
+        ),
+        pytest.param(_bare_rust_dir, id="checkout-without-the-xray-cli-crate"),
+        pytest.param(_wheel_in_another_checkout, id="wheel-under-a-checkout"),
+        pytest.param(_vcs_install, id="vcs-install"),
+        pytest.param(_record_without_dir_info, id="no-dir-info"),
+        pytest.param(_moved_source, id="moved-source-dir"),
+        pytest.param(_relative_file_url, id="relative-file-url"),
+        pytest.param(_overlong_component, id="overlong-path-component"),
+        pytest.param(
+            lambda _t, _m: "[" * 100_000 + "]" * 100_000, id="deeply-nested-record"
+        ),
+        pytest.param(_dir_info_of(None), id="dir-info-null"),
+        pytest.param(_dir_info_of([]), id="dir-info-list"),
+        pytest.param(_dir_info_of("dir"), id="dir-info-string"),
+        pytest.param(_symlink_loop, id="symlink-loop-source"),
+        pytest.param(
+            _unreadable_rust_in_recorded_checkout,
+            id="unreadable-rust-in-recorded-checkout",
+        ),
+        pytest.param(
+            _unreadable_rust_above_package, id="unreadable-rust-above-package"
+        ),
+    ],
+)
+def test_install_without_a_recognisable_checkout_derives_no_outside_path(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+    build_record: Callable[[Path, pytest.MonkeyPatch], Optional[str]],
+) -> None:
+    import logging
+
+    from cidx_xray import rust_backend
+
+    _installed_distribution(tmp_path, monkeypatch, build_record(tmp_path, monkeypatch))
+    package_dir = Path(rust_backend.__file__).resolve().parent
+
+    with caplog.at_level(logging.WARNING, logger=rust_backend.logger.name):
+        found = rust_backend._find_project_root()
+
+    assert found is None
+    assert rust_backend._source_tree_xray_cli_path(None) == package_dir / "xray-cli"
+    assert any("could not find rust/ directory" in r.message for r in caplog.records)
+
+
+@pytest.mark.parametrize(
+    "build_record",
+    [
+        pytest.param(_symlink_loop, id="symlink-loop-source"),
+        pytest.param(
+            _unreadable_rust_in_recorded_checkout,
+            id="unreadable-rust-in-recorded-checkout",
+        ),
+        pytest.param(
+            _unreadable_rust_above_package, id="unreadable-rust-above-package"
+        ),
+    ],
+)
+def test_import_with_a_broken_install_still_honours_the_override(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    build_record: Callable[[Path, pytest.MonkeyPatch], Optional[str]],
+) -> None:
+    import importlib.util
+    import sys
+
+    from cidx_xray import rust_backend
+
+    real_source = Path(rust_backend.__file__)
+    override = tmp_path / "bin" / "xray-cli"
+    monkeypatch.setenv(_XRAY_CLI_PATH_ENV_VAR, str(override))
+    _installed_distribution(tmp_path, monkeypatch, build_record(tmp_path, monkeypatch))
+    packaged = tmp_path / "venv" / "site-packages" / "cidx_xray" / "rust_backend.py"
+    assert str(packaged) == rust_backend.__file__
+    packaged.write_text(real_source.read_text())
+    name = "cidx_xray._rust_backend_fresh_import"
+    spec = importlib.util.spec_from_file_location(name, packaged)
+    assert spec is not None and spec.loader is not None
+    fresh = importlib.util.module_from_spec(spec)
+    monkeypatch.setitem(sys.modules, name, fresh)
+
+    spec.loader.exec_module(fresh)
+
+    assert fresh.resolve_xray_cli_path() == override
+
+
+def test_symlinked_source_dir_selects_the_checkout_it_lives_in(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from cidx_xray import rust_backend
+
+    real = _checkout(tmp_path / "real")
+    lexical = _checkout(tmp_path / "lexical") / "packages" / "features" / "link"
+    lexical.symlink_to(real / "packages" / "features" / "cidx-xray")
+    _installed_distribution(tmp_path, monkeypatch, _file_url(lexical))
+
+    assert rust_backend._find_project_root() == real
+
+
+def test_direct_url_of_another_install_is_not_this_modules_checkout(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from cidx_xray import rust_backend
+
+    root = _checkout(tmp_path / "checkout")
+    _installed_distribution(
+        tmp_path,
+        monkeypatch,
+        _file_url(root / "packages" / "features" / "cidx-xray"),
+    )
+    monkeypatch.setattr(rust_backend, "__file__", _packaged_layout(tmp_path / "other"))
+
+    assert rust_backend._find_project_root() is None
+
+
+def _missing_binary_message(surface: str) -> str:
+    evaluator = "fn evaluate_node(node: &OwnedNode) -> Vec<EvalFinding> { vec![] }"
+    if surface == "extensions":
+        _mapping, error = get_graph_extractor_extensions()
+        assert error is not None
+        return error
+    backend = RustNativeBackend()
+    if surface == "scan":
+        results = backend.run_batch(
+            evaluator_code=evaluator,
+            file_specs=[{"file_path": "a.py", "lang": "python", "match_positions": []}],
+        )
+        errors = [e for _m, errs, _meta in results for e in errs]
+    else:
+        from cidx_sdk.seams.xray import XrayGraphRequest
+
+        result = backend.execute_graph_analysis(
+            XrayGraphRequest(
+                evaluator_code=evaluator,
+                repo_root="/repo",
+                file_paths=["a.java"],
+                timeout_seconds=30,
+            )
+        )
+        errors = [result["error"]]
+    assert [e["error_type"] for e in errors] == ["BinaryNotFound"]
+    return str(errors[0]["error_message"])
+
+
+def _without_a_checkout(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    from cidx_xray import rust_backend
+
+    _installed_distribution(tmp_path, monkeypatch, None)
+    monkeypatch.setattr(rust_backend, "_PROJECT_ROOT", None)
+    monkeypatch.setattr(
+        rust_backend,
+        "_XRAY_CLI_SOURCE_TREE_PATH",
+        rust_backend._source_tree_xray_cli_path(None),
+    )
+
+
+@pytest.mark.parametrize("surface", ["scan", "graph", "extensions"])
+def test_missing_binary_without_a_checkout_names_how_to_configure_it(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, surface: str
+) -> None:
+    _without_a_checkout(tmp_path, monkeypatch)
+
+    message = _missing_binary_message(surface)
+
+    assert "no source checkout was found" in message
+    assert _XRAY_CLI_PATH_ENV_VAR in message
+    assert "CIDX_REPO_ROOT" in message
+
+
+@pytest.mark.parametrize("surface", ["scan", "graph", "extensions"])
+def test_missing_binary_with_a_checkout_names_the_path_and_the_build(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, surface: str
+) -> None:
+    # ^ why relative path, not absolute; `_sanitize_error_message` redacts an absolute temp path
+    monkeypatch.chdir(tmp_path)
+    missing = "absent/xray-cli"
+    monkeypatch.setenv(_XRAY_CLI_PATH_ENV_VAR, missing)
+
+    message = _missing_binary_message(surface)
+
+    assert missing in message
+    assert "cargo build --release -p xray-cli" in message
+    assert _XRAY_CLI_PATH_ENV_VAR in message
+
+
+def test_test_helper_never_builds_without_a_checkout(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from cidx_xray.testing import require_xray_cli_binary
+
+    _without_a_checkout(tmp_path, monkeypatch)
+
+    with pytest.raises(pytest.fail.Exception, match="no source checkout"):
+        require_xray_cli_binary()

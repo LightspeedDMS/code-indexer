@@ -154,10 +154,11 @@ not shipped as platform wheels.
 
 | Context | Where `xray-cli` comes from |
 |---|---|
-| Container image | `xray-builder` stage builds it from `rust/`; `CIDX_XRAY_CLI_PATH=/usr/local/bin/xray-cli` |
-| Server unit with a checkout | `$CIDX_REPO_ROOT/rust/target/release/xray-cli`, unless `CIDX_XRAY_CLI_PATH` is set |
-| Source checkout | `<root>/rust/target/release/xray-cli`, found by walking up from `cidx_xray/rust_backend.py` |
-| Any other install | `CIDX_XRAY_CLI_PATH` |
+| Container image (`Dockerfile`) | Not provided: the image neither builds `xray-cli` nor sets `CIDX_XRAY_CLI_PATH`. Supply a prebuilt binary and set `CIDX_XRAY_CLI_PATH` to it, or X-Ray reports the binary missing |
+| Server unit with a checkout | `$CIDX_REPO_ROOT/rust/target/release/xray-cli`, unless `CIDX_XRAY_CLI_PATH` is set. The installer (`scripts/install-cidx-server.sh`) sets `CIDX_REPO_ROOT` in the unit; the auto-updater (`server/auto_update/deployment_executor.py`) builds the binary |
+| Source checkout or editable install | `<root>/rust/target/release/xray-cli`; `<root>` is the nearest ancestor of `cidx_xray/rust_backend.py` holding `rust/xray-cli/Cargo.toml` |
+| Non-editable install from a checkout (`pip install -e .` installs the in-repo packages this way) | the same build output; `<root>` is found above the directory pip recorded in the install's `direct_url.json`, used only for a local directory install (`dir_info`) whose recorded directory is absolute and exists. A wheel, sdist or VCS install, or an unreadable record, is "any other install" |
+| Any other install | `CIDX_XRAY_CLI_PATH` (or `CIDX_REPO_ROOT`). No path outside a checkout is guessed: the missing-binary error names both settings, and `cidx xray search`/`explore` exit 1 |
 
 ## Tests
 
