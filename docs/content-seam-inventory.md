@@ -23,9 +23,9 @@ uses the running server's backend selections, state paths, and mount information
 | repo-read | 0 |
 | repo-write | 0 |
 | cidx-state-in-repo | 988 |
-| migrated | 519 |
+| migrated | 521 |
 | refused | 8 |
-| local-only | 522 |
+| local-only | 520 |
 | cidx-state | 978 |
 | not-repo | 544 |
 

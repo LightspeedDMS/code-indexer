@@ -183,28 +183,36 @@ def _references(name: str, *, skip: List[str]) -> List[str]:
     return hits
 
 
+def _production_callers(name: str, home: str) -> List[str]:
+    # pydantic validators in server/multi share the name; they are not calls.
+    return [
+        rel
+        for rel in _references(name, skip=[home])
+        if not rel.startswith("server/multi/")
+    ]
+
+
 class TestUnreachabilityGuards:
     """The guards behind this package's ``local-only`` inventory rows."""
 
     @pytest.mark.parametrize(
         "name, home",
         [
-            # ProxyConfigManager.add_repository / validate_repositories
+            # ProxyConfigManager.add_repository
             ("add_repository", "proxy/config_manager.py"),
-            ("validate_repositories", "proxy/config_manager.py"),
             # RepositoryStatsService.get_embedding_count -> vector_store_client
             # -> _build_vector_store_client
             ("get_embedding_count", "server/services/stats_service.py"),
         ],
     )
     def test_method_has_no_production_caller(self, name, home):
-        # pydantic validators in server/multi share the name; they are not calls.
-        callers = [
-            rel
-            for rel in _references(name, skip=[home])
-            if not rel.startswith("server/multi/")
-        ]
-        assert callers == []
+        assert _production_callers(name, home) == []
+
+    def test_validate_repositories_has_only_the_gated_composite_caller(self):
+        # ^ coupled composite_search.py:_members calls it only when composite_seam_source = None; doc:content-seam-inventory
+        assert _production_callers(
+            "validate_repositories", "proxy/config_manager.py"
+        ) == ["server/query/composite_search.py"]
 
     def test_repository_prefix_formatter_is_only_exported(self):
         assert (
