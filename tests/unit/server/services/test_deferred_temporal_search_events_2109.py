@@ -73,6 +73,9 @@ class _ActivatedRepos:
     ) -> Dict[str, Any]:
         return {"user_alias": user_alias, "golden_repo_alias": user_alias}
 
+    def registration(self, username: str, user_alias: str) -> Dict[str, Any]:
+        return self.get_repository(username, user_alias)
+
     def get_activated_repo_path(self, username: str, alias: str) -> str:
         path = Path(self.activated_repos_dir) / username / alias
         path.mkdir(parents=True, exist_ok=True)

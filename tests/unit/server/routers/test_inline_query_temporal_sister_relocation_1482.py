@@ -259,6 +259,9 @@ def _app_and_client(_sandboxed_temporal_repo):
     class _UnusedActivatedRepoManager:
         activated_repos_dir = "/unused"
 
+        def registration(self, username: str, user_alias: str) -> None:
+            return None
+
     register_query_routes(
         app,
         semantic_query_manager=_UnusedSemanticQueryManager(),

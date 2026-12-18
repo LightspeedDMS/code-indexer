@@ -12,15 +12,24 @@ it already has its own dedicated real-BGM/real-PayloadCache test suite.
 """
 
 from datetime import datetime
+from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
 
 import pytest
 from fastapi import FastAPI
 from fastapi.testclient import TestClient
 
+from code_indexer.global_repos.alias_manager import AliasManager
 from code_indexer.server.auth.user_manager import User, UserRole
 from code_indexer.server.auth import dependencies
+from code_indexer.server.query.composite_search import COMPOSITE_TEMPORAL_REFUSAL
 from code_indexer.server.routers.inline_query import register_query_routes
+from tests.unit.server.query.composite_temporal_cases import (
+    TEMPORAL_PARAMETERS,
+    completed_dispatch,
+    registered_composite_manager,
+    temporal_parameter_id,
+)
 
 
 def _make_user() -> User:
@@ -32,18 +41,12 @@ def _make_user() -> User:
     )
 
 
-@pytest.fixture
-def app_and_client(tmp_path):
+def _build_app_and_client(semantic_query_manager, activated_repo_manager):
     app = FastAPI()
-    mock_semantic_query_manager = MagicMock()
-    mock_activated_repo_manager = MagicMock()
-    repo_dir = tmp_path / "activated-repo"
-    repo_dir.mkdir()
-    mock_activated_repo_manager.activated_repos_dir = str(tmp_path)
     register_query_routes(
         app,
-        semantic_query_manager=mock_semantic_query_manager,
-        activated_repo_manager=mock_activated_repo_manager,
+        semantic_query_manager=semantic_query_manager,
+        activated_repo_manager=activated_repo_manager,
     )
 
     app.dependency_overrides[dependencies.get_current_user] = _make_user
@@ -53,6 +56,15 @@ def app_and_client(tmp_path):
 
     client = TestClient(app)
     return app, client
+
+
+@pytest.fixture
+def app_and_client(tmp_path):
+    mock_activated_repo_manager = MagicMock()
+    repo_dir = tmp_path / "activated-repo"
+    repo_dir.mkdir()
+    mock_activated_repo_manager.activated_repos_dir = str(tmp_path)
+    return _build_app_and_client(MagicMock(), mock_activated_repo_manager)
 
 
 def _temporal_payload(**overrides):
@@ -226,6 +238,202 @@ class TestHandlerDeadlineMonotonicWiring:
         assert deadline is not None
         assert isinstance(deadline, float)
         assert before + 45 <= deadline <= after + 45
+
+
+@pytest.fixture
+def door(tmp_path):
+    query_manager = MagicMock()
+    activated_repo_manager = MagicMock()
+    activated_repo_manager.activated_repos_dir = str(tmp_path)
+    app, client = _build_app_and_client(query_manager, activated_repo_manager)
+    app.state.search_event_log_writer = MagicMock()
+    return SimpleNamespace(
+        app=app,
+        client=client,
+        query_manager=query_manager,
+        activated_repo_manager=activated_repo_manager,
+    )
+
+
+def _cold_pod_with_composite_activation(tmp_path, alias, query_manager):
+    return _build_app_and_client(
+        query_manager, registered_composite_manager(tmp_path, alias)
+    )
+
+
+class TestCompositeRepositoryRefusal:
+    @pytest.mark.parametrize("async_query", [False, True], ids=["sync", "async"])
+    @pytest.mark.parametrize(
+        "temporal_parameter", TEMPORAL_PARAMETERS, ids=temporal_parameter_id
+    )
+    def test_temporal_search_of_registered_composite_is_refused_first(
+        self, door, temporal_parameter, async_query
+    ):
+        door.activated_repo_manager.registration.return_value = {"is_composite": True}
+        payload = {
+            "query_text": "auth logic",
+            "repository_alias": "example-composite",
+            "limit": 10,
+            "async_query": async_query,
+            **temporal_parameter,
+        }
+        with patch(
+            "code_indexer.server.routers.inline_query.execute_live_temporal_search",
+            return_value=completed_dispatch(),
+        ) as mock_dispatch:
+            response = door.client.post("/api/query", json=payload)
+
+        assert response.status_code == 400
+        assert response.json()["detail"] == COMPOSITE_TEMPORAL_REFUSAL
+        mock_dispatch.assert_not_called()
+        door.query_manager.submit_query_job.assert_not_called()
+        door.activated_repo_manager.get_repository.assert_not_called()
+        door.app.state.search_event_log_writer.enqueue.assert_not_called()
+
+    @pytest.mark.parametrize(
+        "alias, async_query",
+        [
+            ("example-composite", False),
+            ("example-composite", True),
+            ("example-repo-global", True),
+            ("example\\composite", False),
+            ("example\\composite", True),
+            (".trash", False),
+            (".trash", True),
+            ("team/composite", False),
+            ("team/composite", True),
+        ],
+        ids=[
+            "sync",
+            "async",
+            "async-global-suffixed-activation",
+            "sync-backslash",
+            "async-backslash",
+            "sync-reserved-name",
+            "async-reserved-name",
+            "sync-nested",
+            "async-nested",
+        ],
+    )
+    def test_cold_pod_refuses_composite_known_only_from_its_registration(
+        self, tmp_path, alias, async_query
+    ):
+        query_manager = MagicMock()
+        query_manager.submit_query_job.return_value = "job-1"
+        _app, client = _cold_pod_with_composite_activation(
+            tmp_path, alias, query_manager
+        )
+        with patch(
+            "code_indexer.server.routers.inline_query.execute_live_temporal_search",
+            return_value=completed_dispatch(),
+        ) as mock_dispatch:
+            response = client.post(
+                "/api/query",
+                json=_temporal_payload(
+                    repository_alias=alias,
+                    time_range_all=True,
+                    async_query=async_query,
+                ),
+            )
+
+        assert response.status_code == 400
+        assert response.json()["detail"] == COMPOSITE_TEMPORAL_REFUSAL
+        mock_dispatch.assert_not_called()
+        query_manager.submit_query_job.assert_not_called()
+
+    def test_sync_global_alias_reaches_global_repository_despite_same_named_composite(
+        self, tmp_path
+    ):
+        alias = "example-repo-global"
+        app, client = _cold_pod_with_composite_activation(tmp_path, alias, MagicMock())
+        golden_repos_dir = tmp_path / "golden-repos"
+        global_repo_dir = golden_repos_dir / "example-repo"
+        global_repo_dir.mkdir(parents=True)
+        AliasManager(str(golden_repos_dir / "aliases")).create_alias(
+            alias, str(global_repo_dir)
+        )
+        app.state.golden_repos_dir = str(golden_repos_dir)
+        with patch(
+            "code_indexer.server.routers.inline_query.execute_live_temporal_search",
+            return_value=completed_dispatch(),
+        ) as mock_dispatch:
+            response = client.post(
+                "/api/query",
+                json=_temporal_payload(repository_alias=alias, time_range_all=True),
+            )
+
+        assert response.status_code == 200
+        mock_dispatch.assert_called_once()
+        worker_input = mock_dispatch.call_args.kwargs["worker_input"]
+        assert worker_input.repo_path == str(global_repo_dir)
+
+    @pytest.mark.parametrize("alias", ["..", "../x"])
+    def test_alias_outside_the_callers_directory_is_not_an_activation(
+        self, tmp_path, alias
+    ):
+        query_manager = MagicMock()
+        query_manager.submit_query_job.return_value = "job-1"
+        _app, client = _cold_pod_with_composite_activation(
+            tmp_path, "example-composite", query_manager
+        )
+        activated_repos_dir = tmp_path / "server-data" / "activated-repos"
+        (activated_repos_dir / "x_metadata.json").write_text(
+            '{"user_alias": "x", "is_composite": true}'
+        )
+
+        response = client.post(
+            "/api/query",
+            json=_temporal_payload(repository_alias=alias, async_query=True),
+        )
+
+        assert response.status_code == 202
+        query_manager.submit_query_job.assert_called_once()
+
+    def test_failed_registration_read_answers_the_routes_structured_error(self, door):
+        door.activated_repo_manager.registration.side_effect = OSError(
+            "registry unreadable"
+        )
+        with patch(
+            "code_indexer.server.routers.inline_query.execute_live_temporal_search",
+            return_value=completed_dispatch(),
+        ) as mock_dispatch:
+            response = door.client.post("/api/query", json=_temporal_payload())
+
+        assert response.status_code == 500
+        assert response.json() == {"detail": "Search failed"}
+        mock_dispatch.assert_not_called()
+        door.app.state.search_event_log_writer.enqueue.assert_not_called()
+
+    @pytest.mark.parametrize(
+        "registration",
+        [{"is_composite": False}, None],
+        ids=["ordinary", "unregistered"],
+    )
+    def test_temporal_search_of_ordinary_repository_reaches_dispatch(
+        self, door, registration
+    ):
+        door.activated_repo_manager.registration.return_value = registration
+        with patch(
+            "code_indexer.server.routers.inline_query.execute_live_temporal_search",
+            return_value=completed_dispatch(),
+        ) as mock_dispatch:
+            response = door.client.post("/api/query", json=_temporal_payload())
+
+        assert response.status_code == 200
+        mock_dispatch.assert_called_once()
+
+    def test_async_temporal_search_of_ordinary_repository_is_still_submitted(
+        self, door
+    ):
+        door.activated_repo_manager.registration.return_value = {"is_composite": False}
+        door.query_manager.submit_query_job.return_value = "job-1"
+
+        response = door.client.post(
+            "/api/query", json=_temporal_payload(async_query=True)
+        )
+
+        assert response.status_code == 202
+        door.query_manager.submit_query_job.assert_called_once()
 
 
 if __name__ == "__main__":

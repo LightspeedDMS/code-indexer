@@ -478,6 +478,27 @@ def _execute_temporal_via_live_dispatch_rest(
     )
 
 
+def _unified_search_failure(e: Exception) -> HTTPException:
+    logger.error(
+        format_error_log(
+            "APP-GENERAL-037",
+            f"Unexpected error in unified search: {e}",
+        ),
+        exc_info=True,
+    )
+    _outcome = classify_search_error(e)
+    return HTTPException(
+        status_code=(
+            status.HTTP_400_BAD_REQUEST
+            if _outcome.client_error
+            else status.HTTP_504_GATEWAY_TIMEOUT
+            if _outcome.timed_out
+            else status.HTTP_500_INTERNAL_SERVER_ERROR
+        ),
+        detail=_outcome.message,
+    )
+
+
 def register_query_routes(
     app: FastAPI,
     *,
@@ -521,6 +542,25 @@ def register_query_routes(
         _admission = check_query_admission()
         if not _admission.allowed:
             raise_memory_pressure_http_error(_admission)
+
+        if _is_temporal_query_request(request):
+            from code_indexer.server.query.composite_search import (
+                refuse_composite_temporal,
+            )
+
+            try:
+                refuse_composite_temporal(
+                    request.repository_alias,
+                    current_user.username,
+                    activated_repo_manager,
+                    global_suffix_names_activation=bool(request.async_query),
+                )
+            except SearchRequestError as e:
+                raise HTTPException(
+                    status_code=status.HTTP_400_BAD_REQUEST, detail=str(e)
+                ) from e
+            except Exception as e:
+                raise _unified_search_failure(e) from e
 
         import time
         from pathlib import Path as PathLib
@@ -1411,24 +1451,7 @@ def register_query_routes(
             )
 
         except Exception as e:
-            logger.error(
-                format_error_log(
-                    "APP-GENERAL-037",
-                    f"Unexpected error in unified search: {e}",
-                ),
-                exc_info=True,
-            )
-            _outcome = classify_search_error(e)
-            raise HTTPException(
-                status_code=(
-                    status.HTTP_400_BAD_REQUEST
-                    if _outcome.client_error
-                    else status.HTTP_504_GATEWAY_TIMEOUT
-                    if _outcome.timed_out
-                    else status.HTTP_500_INTERNAL_SERVER_ERROR
-                ),
-                detail=_outcome.message,
-            )
+            raise _unified_search_failure(e)
         finally:
             # Issue #1159: reset ctx and record the search event through the
             # shared builder. Story #2117: a completed search records its

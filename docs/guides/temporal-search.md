@@ -163,6 +163,8 @@ The server's REST `POST /api/query` and MCP `search_code` accept `time_range`, `
 `author`, `chunk_type`, `diff_type` and `temporal_embedder` (see the
 [Query Parameter Inventory](query.md#query-parameter-inventory)). `at_commit` takes a commit hash or ref, resolves it
 with git and limits results to commits at or before it; an unresolvable ref is an error (HTTP 400 on REST).
+A temporal search of a composite repository is refused, see
+[Composite repositories](../architecture/query-path.md#composite-repositories).
 
 History search on a golden repository is enabled when the repository is added: `add_golden_repo` (MCP) takes
 `enable_temporal` and `temporal_options` (`max_commits`, `since_date`, `diff_context`). By default only the

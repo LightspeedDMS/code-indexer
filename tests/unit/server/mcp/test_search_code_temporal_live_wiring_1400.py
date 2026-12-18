@@ -14,13 +14,22 @@ integration point itself: alias validation, repo_path resolution, and
 envelope-shape mapping (Scenario 1 fast-path vs Scenario 2/3 handoff).
 """
 
+import json
 from datetime import datetime
 from typing import Any, Dict
 from unittest.mock import MagicMock, patch
 
 import pytest
 
+from code_indexer.global_repos.alias_manager import AliasManager
 from code_indexer.server.auth.user_manager import User, UserRole
+from code_indexer.server.query.composite_search import COMPOSITE_TEMPORAL_REFUSAL
+from tests.unit.server.query.composite_temporal_cases import (
+    TEMPORAL_PARAMETERS,
+    completed_dispatch,
+    registered_composite_manager,
+    temporal_parameter_id,
+)
 
 _DUMMY_HASH = "$2b$12$dummyhashfortest000000000000000000000000000000000000000"
 
@@ -186,6 +195,116 @@ class TestQueryTrackerThreading:
 
         _, call_kwargs = mock_dispatch.call_args
         assert call_kwargs.get("query_tracker") is sentinel_tracker
+
+
+class TestCompositeRepositoryRefusal:
+    @pytest.mark.parametrize(
+        "temporal_parameter", TEMPORAL_PARAMETERS, ids=temporal_parameter_id
+    )
+    def test_temporal_search_of_registered_composite_is_refused_first(
+        self, _patch_app_module, temporal_parameter
+    ):
+        from code_indexer.server.mcp.handlers.search import search_code
+
+        manager = _patch_app_module.app.state.activated_repo_manager
+        manager.registration.return_value = {"is_composite": True}
+        writer = _patch_app_module.app.state.search_event_log_writer
+        params = {
+            "repository_alias": "example-composite",
+            "query_text": "auth logic",
+            "limit": 10,
+            **temporal_parameter,
+        }
+        with patch(
+            "code_indexer.server.mcp.handlers.search.temporal_search.execute_live_temporal_search",
+            return_value=completed_dispatch(),
+        ) as mock_dispatch:
+            result = search_code(params, _make_user())
+
+        body = json.loads(result["content"][0]["text"])
+        assert body["success"] is False
+        assert body["error"] == COMPOSITE_TEMPORAL_REFUSAL
+        mock_dispatch.assert_not_called()
+        manager.get_repository.assert_not_called()
+        writer.enqueue.assert_not_called()
+
+    @pytest.mark.parametrize(
+        "alias",
+        ["example-composite", "example\\composite", ".trash", "team/composite"],
+        ids=["plain", "backslash", "reserved-name", "nested"],
+    )
+    def test_cold_pod_refuses_composite_known_only_from_its_registration(
+        self, _patch_app_module, tmp_path, alias
+    ):
+        from code_indexer.server.mcp.handlers.search import search_code
+
+        _patch_app_module.app.state.activated_repo_manager = (
+            registered_composite_manager(tmp_path, alias)
+        )
+        with patch(
+            "code_indexer.server.mcp.handlers.search.temporal_search.execute_live_temporal_search",
+            return_value=completed_dispatch(),
+        ) as mock_dispatch:
+            result = search_code(
+                _base_params(repository_alias=alias, time_range_all=True),
+                _make_user(),
+            )
+
+        body = json.loads(result["content"][0]["text"])
+        assert body["success"] is False
+        assert body["error"] == COMPOSITE_TEMPORAL_REFUSAL
+        mock_dispatch.assert_not_called()
+
+    def test_global_alias_reaches_global_repository_despite_same_named_composite(
+        self, _patch_app_module, bind_server_app_attr, tmp_path
+    ):
+        from code_indexer.server.mcp.handlers.search import search_code
+
+        alias = "example-repo-global"
+        manager = _patch_app_module.app.state.activated_repo_manager
+        manager.registration.return_value = {"is_composite": True}
+        golden_repos_dir = tmp_path / "golden-repos"
+        global_repo_dir = golden_repos_dir / "example-repo"
+        global_repo_dir.mkdir(parents=True)
+        AliasManager(str(golden_repos_dir / "aliases")).create_alias(
+            alias, str(global_repo_dir)
+        )
+        state = _patch_app_module.app.state
+        state.golden_repos_dir = str(golden_repos_dir)
+        state.search_backend = None
+        state.backend_registry.global_repos.list_repos.return_value = {
+            alias: {"alias_name": alias, "repo_name": "example-repo"}
+        }
+        bind_server_app_attr("app", _patch_app_module.app)
+        with patch(
+            "code_indexer.server.mcp.handlers.search.temporal_search.execute_live_temporal_search",
+            return_value=completed_dispatch(),
+        ) as mock_dispatch:
+            result = search_code(
+                _base_params(repository_alias=alias, time_range_all=True),
+                _make_user(),
+            )
+
+        assert json.loads(result["content"][0]["text"])["success"] is True
+        mock_dispatch.assert_called_once()
+        worker_input = mock_dispatch.call_args.kwargs["worker_input"]
+        assert worker_input.repo_path == str(global_repo_dir)
+
+    def test_temporal_search_of_ordinary_repository_reaches_dispatch(
+        self, _patch_app_module
+    ):
+        from code_indexer.server.mcp.handlers.search import search_code
+
+        manager = _patch_app_module.app.state.activated_repo_manager
+        manager.registration.return_value = {"is_composite": False}
+        with patch(
+            "code_indexer.server.mcp.handlers.search.temporal_search.execute_live_temporal_search",
+            return_value=completed_dispatch(),
+        ) as mock_dispatch:
+            result = search_code(_base_params(), _make_user())
+
+        assert json.loads(result["content"][0]["text"])["success"] is True
+        mock_dispatch.assert_called_once()
 
 
 if __name__ == "__main__":

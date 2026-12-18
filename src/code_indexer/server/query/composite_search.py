@@ -2,12 +2,13 @@ from __future__ import annotations
 
 import dataclasses
 from pathlib import Path
-from typing import Any, Callable, Dict, List, Optional, Tuple
+from typing import Any, Callable, Dict, List, Mapping, Optional, Tuple
 
 from ...proxy.config_manager import InvalidRepositoryError, ProxyConfigManager
 from ...services.multi_index_query_service import MultiIndexQueryTimeoutError
 from ...storage.shared.id_mapping_cache import recording_label_map_reads
 from ..models.query import SemanticQueryRequest
+from ..repositories.activated_repo_manager import ActivatedRepoError
 from ..services.cidx_meta_access.catalog_fulltext import InvalidFTSQuery
 from ..services.composite_content import composite_seam_source, plain_member_names
 from ..services.searched_scope import TargetOutcome, searching_target
@@ -25,6 +26,37 @@ from .semantic_query_manager import (
 # ^ coupled path:src/code_indexer/server/query/semantic_query_manager.py:_search_single_repository; same keyword arguments
 MemberSearch = Callable[..., List[QueryResult]]
 
+COMPOSITE_TEMPORAL_REFUSAL = (
+    "Temporal queries are not supported for composite repositories"
+)
+
+
+def refuse_temporal_for_registration(registration: Any) -> None:
+    if isinstance(registration, Mapping) and registration.get("is_composite"):
+        raise SearchRequestError(COMPOSITE_TEMPORAL_REFUSAL)
+
+
+def refuse_composite_temporal(
+    alias: Any,
+    username: str,
+    activated_repo_manager: Optional[Any],
+    *,
+    global_suffix_names_activation: bool,
+) -> None:
+    if activated_repo_manager is None or not isinstance(alias, str):
+        return
+    # ^ coupled global_suffix_names_activation with src/code_indexer/server/routers/inline_query.py:_resolve_temporal_repo_path_rest; sync -global => global repo
+    # ^ why async_query checks -global; query_user_repositories matches activations by literal alias
+    if alias.endswith("-global") and not global_suffix_names_activation:
+        return
+    # ^ why registration, not index config.json or get_repository; a cold delegated pod holds no config, get_repository reads the member list
+    try:
+        registration = activated_repo_manager.registration(username, alias)
+    # ^ why catch ActivatedRepoError, not a name pre-filter; _safe_user_scoped_path containment decides => .trash, team/composite are activations
+    except ActivatedRepoError:
+        return
+    refuse_temporal_for_registration(registration)
+
 
 def search_composite_members(
     search_member: MemberSearch,
@@ -39,9 +71,7 @@ def search_composite_members(
     **request: Any,
 ) -> List[QueryResult]:
     if temporal:
-        raise SearchRequestError(
-            "Temporal queries are not supported for composite repositories"
-        )
+        raise SearchRequestError(COMPOSITE_TEMPORAL_REFUSAL)
     ranked: List[Tuple[float, int, int, QueryResult]] = []
     # ^ why serial members, not a pool; a member search waits on the shared query executor => nested waits can deadlock
     for order, (member, member_path) in enumerate(

@@ -221,6 +221,19 @@ def search_code(
                         # Bug #2111: the row carries the resolved alias.
                         _event_ctx.repo_alias = _single_alias(_promoted)
 
+        _temporal_query = _is_temporal_query(params)
+        if _temporal_query:
+            from code_indexer.server.query.composite_search import (
+                refuse_composite_temporal,
+            )
+
+            refuse_composite_temporal(
+                repository_alias,
+                user.username,
+                _utils._get_activated_repo_manager(),
+                global_suffix_names_activation=False,
+            )
+
         # Handles cached while serving the catalog carry the caller's view;
         # the read doors refuse them once that view changes.
         _handle_binding = bind_catalog_handles(
@@ -238,7 +251,7 @@ def search_code(
         # via the async-hybrid worker/dedup/poll machinery. Alias
         # validation (missing/list-typed) is handled inside the dispatch
         # function itself via the shared adapter.
-        if _is_temporal_query(params):
+        if _temporal_query:
             _temporal_result = _execute_temporal_via_live_dispatch(
                 params, user, repository_alias, handler_deadline_monotonic
             )

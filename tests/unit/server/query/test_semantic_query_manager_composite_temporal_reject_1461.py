@@ -19,6 +19,10 @@ from code_indexer.server.query.semantic_query_manager import (
     SemanticQueryError,
     SemanticQueryManager,
 )
+from tests.unit.server.query.composite_temporal_cases import (
+    TEMPORAL_PARAMETERS,
+    temporal_parameter_id,
+)
 
 
 def _make_composite_repo(tmp_path):
@@ -36,16 +40,7 @@ def _manager(tmp_path):
 
 class TestCompositeTemporalRejection:
     @pytest.mark.parametrize(
-        "temporal_kwargs",
-        [
-            {"time_range": "2024-01-01..2024-12-31"},
-            {"time_range_all": True},
-            {"at_commit": "abc1234"},
-            {"diff_type": "added"},
-            {"author": "Example"},
-            {"chunk_type": "commit_diff"},
-        ],
-        ids=lambda kwargs: next(iter(kwargs)),
+        "temporal_kwargs", TEMPORAL_PARAMETERS, ids=temporal_parameter_id
     )
     def test_temporal_intent_on_composite_repo_raises_semantic_query_error(
         self, tmp_path, temporal_kwargs

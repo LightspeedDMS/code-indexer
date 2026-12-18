@@ -338,6 +338,9 @@ One table for all three interfaces. The CLI is `cidx query`; REST is `POST /api/
 | asynchronous | - | `async_query` | - | false | returns a job; fetch it with `GET /api/query/result/{job_id}` |
 | quiet output | `--quiet` | - | - | false | |
 
+The temporal parameters (time range through chunk type) are refused for a composite repository, see
+[Composite repositories](../architecture/query-path.md#composite-repositories).
+
 `tests/unit/query/test_query_parameter_parity.py` pins the parameters shared by the CLI, REST and MCP. A new query
 parameter goes into all three interfaces and that test, or is listed there as interface-specific.
 

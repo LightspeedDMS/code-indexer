@@ -158,8 +158,23 @@ routing and searches each member in process, one after another, with the same si
   as for any repository, the semantic search of REST `/api/query` applies `exclude_path` but not `path_filter`.
 - **All or error.** Any member failure fails the whole search: a missing index, an index that cannot answer, or no
   embedding provider answering. In REST full-text and hybrid mode an invalid regex answers 400, and an index that cannot
-  be opened or read answers 500 (a timeout 504). Temporal parameters are refused. Exceptions: limit 10, a transient
-  failure of a member that could have answered, and limit 11, a member whose search never reached its HNSW query.
+  be opened or read answers 500 (a timeout 504). A temporal search is refused ("Temporal queries are not supported for
+  composite repositories"), decided from the activation's stored registration (`is_composite`,
+  `refuse_composite_temporal`), so a node that has not served the composite yet refuses it too. Every alias is looked
+  up in the caller's activation registry except a `-global` alias on sync REST and MCP, which those paths send to the
+  global repository; `async_query` matches the caller's activations by literal alias, so there an activation alias
+  ending in `-global` is checked too. An alias the activation manager cannot contain inside the caller's directory
+  (for example `../x`) is not an activation, and the search proceeds as for any unknown alias. MCP
+  `search_code` (an error
+  result) and REST `/api/query` (400, sync and `async_query`) refuse any of `time_range`, `time_range_all`,
+  `at_commit`, `diff_type`, `author` or `chunk_type` before catalog handle binding, before any member is read and
+  before temporal dispatch or job submission; a registration that cannot be read answers the REST route's structured
+  search error. The Web UI query page is refused by the query manager's composite guard, after the page lists
+  repositories and before any member is searched; the page shows a generic search failure with a correlation id (the
+  refusal message is logged at WARNING, not shown). Under a delegated search backend a temporal request is refused with
+  the not-delegated temporal error. No search event is recorded for a refusal. Global repositories are never
+  composites, and `/api/query/multi` temporal searches resolve only global repositories. Exceptions: limit 10, a
+  transient failure of a member that could have answered, and limit 11, a member whose search never reached its HNSW query.
 - **Semantic index check** (`server/services/semantic_index_check.py`). A single repository answers an unusable index
   with no rows; a member search checks it after searching. When the member's own HNSW query ran during that search
   (`HNSWIndexManager.query` notes its read in a recorder that `composite_search._search_one` installs for the member,
