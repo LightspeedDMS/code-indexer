@@ -7,8 +7,20 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [12.111.0] - 2026-12-18
+
+### Upgrade notes
+
+- A search of a composite repository now fails, naming the member, when any member's index is missing, unreadable or cannot answer; it previously returned the other members' results. Temporal parameters are refused for composite repositories.
+- No new settings and no manual steps.
+
 ### Fixed
 
+- Server: a search of a composite repository (MCP `search_code`, REST `/api/query`; semantic, full-text and hybrid) runs each member's search in the server process instead of a `cidx query` subprocess. Rows carry the member name, are merged by score and cut to the limit.
+- Server: switching an activated repository back to its golden repository's default branch reindexes it, so search no longer keeps serving the branch that was left. Only content not already stored is embedded.
+- Server: relevant memories in search results carry their title, text and evidence; memories written by the tools came back with an empty title and body.
+- CLI: SCIP `dependents`, `dependencies`, `impact` and `callchain` answer from the SCIP database alone, so a leftover `index.scip` no longer makes them disagree; a function's parameter is no longer reported as the caller of its body.
+- CLI: `cidx xray search` and `explore` find `xray-cli` in a source checkout installed without `-e`, and exit non-zero when files were found but could not be evaluated (3 partial, 1 none evaluated).
 - Server: superseded snapshots are deleted again instead of accumulating on disk. When the golden-repos directory is a symlink into shared storage, an idle reader that had opened a snapshot by its real path kept its reader lease after the snapshot was superseded; the lease now ends once the reader is idle (if a storage error hides the real path at that moment, after a later snapshot is superseded and the storage works again). A snapshot whose cleanup circuit breaker tripped is retried with a fresh budget after one hour, or as soon as it is scheduled again, instead of staying on disk until a restart. A snapshot with a live reader lease is still never deleted.
 - Server: SIEM delivery no longer reports late captures for a destination that was disabled or cleared and then enabled again, or for events moved to it with Retarget. An affected deployment recovers by itself within about a minute of the upgrade. Late counts made before the upgrade are dropped, real ones included, because they cannot be told apart.
 - CLI: `cidx status` shows the semantic index and its last-indexed details after a standalone `cidx index`. It read only the metadata file the daemon writes, so a freshly indexed repository was reported as "Semantic Index: Not Found".
