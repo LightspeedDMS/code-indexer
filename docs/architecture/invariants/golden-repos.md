@@ -157,8 +157,11 @@ account. All writes occur on the base or in a new snapshot. Guards live in
   raises when no backend is set. The backend is assigned after construction in
   `src/code_indexer/server/startup/lifespan.py` (`arm._clone_backend = snapshot_manager._clone_backend`); keep that
   assignment (guard: `tests/unit/server/startup/test_lifespan_clone_backend_wiring_bug1044.py`).
-- Activation, branch switch and sync on a non-default branch run `ActivatedRepoManager._run_branch_delta_index`
-  (semantic only), skipped for the default branch, `-global` aliases, or when `_index_manager` is `None`.
+- Every branch switch, the default branch included (#2412: the index was last built for the branch being left),
+  and activation and sync on a non-default branch run `ActivatedRepoManager._run_branch_delta_index` (semantic
+  only; unchanged content is never re-embedded). Activation and sync skip it on the default branch; switch and sync
+  skip it when the golden registration is missing (activation always has a resolved golden repository); all three
+  skip it for `-global` aliases or when `_index_manager` is `None` (the switch still succeeds).
   `_index_manager` is also assigned in `lifespan.py`; removing that assignment silently disables the reindex
   (guard: `tests/unit/server/startup/test_lifespan_index_manager_wiring_bug1203.py`). A failed reindex raises
   `ActivatedRepoError`; on success the HNSW and id-index caches are invalidated by prefix

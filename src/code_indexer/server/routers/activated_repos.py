@@ -1052,7 +1052,8 @@ async def switch_branch(
     """
     Switch branch for an activated repository.
 
-    Changes the active branch and triggers a reindex.
+    Changes the active branch and, while the repository's golden repository
+    is registered, triggers a reindex.
 
     Args:
         user_alias: User's alias for the activated repository
@@ -1109,11 +1110,8 @@ async def switch_branch(
         # ActivatedRepoManager.switch_branch -- the same method the sibling
         # synchronous PUT /api/repos/{user_alias}/branch route
         # (routers/inline_repos.py) already calls directly, rather than
-        # inventing a new branch-switch mechanism. switch_branch() already
-        # performs the Bug #1203 branch-aware delta reindex internally when
-        # switching to a non-default branch, so this docstring's "triggers
-        # a reindex" claim is satisfied by the real method itself -- no
-        # separate reindex call needed here.
+        # inventing a new branch-switch mechanism.
+        # ^ see ActivatedRepoManager.switch_branch; reindex runs inside it
         def switch_branch_job():
             """Background job to switch branch for an activated repository."""
             return activated_manager.switch_branch(

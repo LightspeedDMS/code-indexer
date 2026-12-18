@@ -158,7 +158,7 @@ The catalog covers 150 MCP tools in 12 categories. It uses the YAML frontmatter 
 - [`rename_golden_repo`](repos.md#rename_golden_repo) - [ADMIN ONLY] Rename a golden repository alias without re-cloning or re-embedding (async, returns job_id). Requires MCP elevation when enforcement is on.
 - [`repository_status`](repos.md#repository_status) - Unified repo status: auto-detects global vs activated from alias suffix.
 - [`set_global_config`](repos.md#set_global_config) - Configure auto-refresh interval for ALL global repositories system-wide.
-- [`switch_branch`](repos.md#switch_branch) - Switch YOUR activated repository to different branch and re-index automatically.
+- [`switch_branch`](repos.md#switch_branch) - Switch YOUR activated repository to different branch; re-indexes automatically while its golden repository is registered.
 - [`sync_golden_catalog`](repos.md#sync_golden_catalog) - [ADMIN ONLY] Run the golden catalog sync (GitLab) once, as a dry run or for real (async, returns job_id). Requires MCP elevation when enforcement is on.
 - [`sync_repository`](repos.md#sync_repository) - Synchronize an activated repository with its golden repository source.
 - [`trigger_dependency_analysis`](repos.md#trigger_dependency_analysis) - Manually trigger dependency map analysis (full or delta mode).

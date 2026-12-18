@@ -1022,8 +1022,9 @@ class ActivatedRepoIndexManager:
     ) -> None:
         """Run a synchronous branch-aware incremental semantic reindex.
 
-        Called by ActivatedRepoManager after activation/switch/sync on a
-        non-default branch (Bug #1203).  Uses clear=False so the existing CoW
+        Called by ActivatedRepoManager after every branch switch, the default
+        branch included (#2412), and after activation/sync on a non-default
+        branch (Bug #1203), while the golden repo is registered.  Uses clear=False so the existing CoW
         clone index is treated as a starting point and only changed files are
         re-embedded.
 

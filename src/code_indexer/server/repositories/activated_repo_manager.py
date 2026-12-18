@@ -267,8 +267,10 @@ class ActivatedRepoManager:
             clone_backend: Optional CloneBackend for CoW snapshot operations
                 (Commit 1 injection point — stored, used in later commits).
             index_manager: Optional ActivatedRepoIndexManager for branch-delta
-                reindex after activation/switch/sync on non-default branches
-                (Bug #1203). When None, post-activation reindex is skipped
+                reindex after every branch switch (#2412) and after
+                activation/sync on a non-default branch (Bug #1203). Switch
+                and sync skip it when the golden registration is missing.
+                When None, post-activation reindex is skipped
                 (safe for legacy callers until lifespan wires this in).
             git_backend: the related change git seam. Defaults to the local git backend (git run
                 in-process), i.e. exactly today's behavior; the server injects the
@@ -317,8 +319,7 @@ class ActivatedRepoManager:
         self.golden_repo_manager = golden_repo_manager
         self.background_job_manager = background_job_manager or BackgroundJobManager()
         self._clone_backend = clone_backend
-        # Bug #1203: injected index manager for branch-delta reindex on
-        # non-default branch activations/switches/syncs. None = skip reindex.
+        # ^ coupled _index_manager with src/code_indexer/server/startup/lifespan.py; assigned post-hoc there
         self._index_manager = index_manager
         # Story #1458 AC13: server's QueryTracker, wired post-hoc via
         # set_query_tracker() (mirrors set_connection_pool). None (CLI/
@@ -1754,17 +1755,18 @@ class ActivatedRepoManager:
 
             self._save_metadata(username, user_alias, repo_data)
 
-            # Step 4.5 (Bug #1203): Run branch-aware delta reindex when the
-            # new branch differs from the golden repo's default branch.
-            # _run_branch_delta_index is a no-op when _index_manager is None
-            # or when user_alias ends with '-global'.
+            # ^ why reindex every switch, not only a non-default target; index = branch being left => stale hits; #2412
+            # ^ invariant golden registration missing => no reindex; test:test_switch_without_golden_registration_no_reindex
+            # ^ see _run_branch_delta_index; skips -global and _index_manager None; test:test_switch_back_serves_default_branch_and_embeds_only_changed_content
             golden_repo_alias_sw = repo_data.get("golden_repo_alias")
-            if golden_repo_alias_sw:
-                _gr_sw = self.golden_repo_manager.get_golden_repo(golden_repo_alias_sw)
-                if _gr_sw is not None and branch_name != _gr_sw.default_branch:
-                    self._run_branch_delta_index(
-                        repo_dir, user_alias, **self._publishing_owner(username)
-                    )
+            if (
+                golden_repo_alias_sw
+                and self.golden_repo_manager.get_golden_repo(golden_repo_alias_sw)
+                is not None
+            ):
+                self._run_branch_delta_index(
+                    repo_dir, user_alias, **self._publishing_owner(username)
+                )
 
             # Step 5: Return success with detailed operation information
             message = f"Successfully switched to branch '{branch_name}' in repository '{user_alias}'"
@@ -5380,10 +5382,13 @@ class ActivatedRepoManager:
         """
         Run branch-aware delta semantic reindex on an activated repo (Bug #1203).
 
-        Called after activation/switch/sync when the target branch differs from
-        the golden repo's default branch. The CoW clone inherits the default-
-        branch index byte-for-byte; this corrects it for files that differ on
-        the non-default branch.
+        Called after every branch switch, the default branch included (#2412:
+        the index was last built for the branch being left), and after
+        activation/sync when the target branch differs from the golden repo's
+        default branch, in both cases only while the golden repo is
+        registered. The CoW clone inherits the default-branch index
+        byte-for-byte; this corrects it for files that differ on the checked-out
+        branch, embedding only content not already stored.
 
         Skip conditions (no-op, returns immediately):
         - self._index_manager is None  (not injected — legacy callers)

@@ -284,7 +284,7 @@ Configure auto-refresh interval for ALL global repositories system-wide.
 
 ## `switch_branch`
 
-Switch YOUR activated repository to different branch and re-index automatically.
+Switch YOUR activated repository to different branch; re-indexes automatically while its golden repository is registered.
 
 - Permission: `activate_repos`
 - Source: [repos/switch_branch.md](../../../src/code_indexer/server/mcp/tool_docs/repos/switch_branch.md)

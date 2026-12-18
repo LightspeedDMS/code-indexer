@@ -88,8 +88,10 @@ the right resolver for git and indexing work on the golden repository and the wr
 - The clone gets two remotes: `origin` (the upstream URL) and `golden` (the golden base clone, used for sync).
 - Each activation gets a unique `activation_id`, which is part of the server's index cache keys so a deactivate and
   reactivate at the same path never reuses a cached index.
-- Activating, switching branch or syncing on a non-default branch runs a semantic delta reindex of the clone. Temporal
-  indexes are never built for activations; their temporal queries read the golden repository's temporal index.
+- Switching branch (to any branch, the default included) and activating or syncing on a non-default branch run a
+  semantic delta reindex of the clone, which embeds only content not already indexed. Switch and sync skip it when
+  the activation's golden repository is no longer registered. Temporal indexes are never built for activations;
+  their temporal queries read the golden repository's temporal index.
 
 ## Deactivation and removal
 

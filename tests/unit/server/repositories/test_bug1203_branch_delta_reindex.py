@@ -3,7 +3,8 @@ Unit tests for Bug #1203 — Activation never runs branch-aware reindex.
 
 Tests the THREE wiring sites:
 1. _do_activate_repository: branch-delta reindex runs as final phase for non-default branch
-2. switch_branch: branch-delta reindex runs after checkout for non-default branch
+2. switch_branch: branch-delta reindex runs after every checkout, the default
+   branch included (#2412), while the golden repo is registered
 3. sync_with_golden_repository: branch-delta reindex runs after merge for non-default branch
 
 Skip guards:
@@ -22,7 +23,8 @@ import shutil
 import subprocess
 import tempfile
 from datetime import datetime, timezone
-from typing import Any, Optional
+from pathlib import Path
+from typing import Any, Dict, Optional, Set
 from unittest.mock import MagicMock
 
 import pytest
@@ -35,11 +37,20 @@ from code_indexer.server.repositories.golden_repo_manager import (
     GoldenRepo,
     GoldenRepoManager,
 )
+from tests.utils.cidx_fake_provider_repo import COLLECTION, unique_python_text
+from tests.utils.refresh_fake_provider_env import (
+    fake_provider_refresh_env,
+    index_repo_for_real,
+)
 
 
 # ---------------------------------------------------------------------------
 # Helpers
 # ---------------------------------------------------------------------------
+
+
+def _git(cwd: Any, *args: str) -> None:
+    subprocess.run(["git", *args], cwd=cwd, check=True, capture_output=True)
 
 
 def _make_golden_repo(alias: str, default_branch: str = "main") -> GoldenRepo:
@@ -109,7 +120,7 @@ def real_git_repo(temp_dir):
     os.makedirs(repo_path)
 
     def git(*args, cwd=repo_path):
-        subprocess.run(["git"] + list(args), cwd=cwd, check=True, capture_output=True)
+        _git(cwd, *args)
 
     git("init", "-b", "main")
     git("config", "user.email", "t@test.com")
@@ -456,11 +467,12 @@ class TestSwitchBranchDeltaReindex:
         assert result["success"] is True
         index_manager.run_branch_delta_index.assert_called_once()
 
-    def test_switch_to_default_branch_no_reindex(
+    def test_switch_to_default_branch_triggers_reindex(
         self, temp_dir, real_git_repo, activated_repo
     ):
         """
-        switch_branch to the DEFAULT branch does NOT invoke reindex.
+        switch_branch back to the DEFAULT branch invokes the reindex (#2412):
+        the index still holds the other branch's files and content.
         """
         _, default_branch, _ = real_git_repo
         arm, activated_path, golden_repo = activated_repo
@@ -473,8 +485,28 @@ class TestSwitchBranchDeltaReindex:
         arm.switch_branch("user1", "myrepo", feature_branch)
         index_manager.reset_mock()
 
-        # Now switch back to default — no reindex expected
         result = arm.switch_branch("user1", "myrepo", default_branch)
+
+        assert result["success"] is True
+        index_manager.run_branch_delta_index.assert_called_once()
+
+    def test_switch_without_golden_registration_no_reindex(
+        self, temp_dir, real_git_repo, activated_repo
+    ):
+        """
+        A saved golden alias whose golden registration is gone (e.g. golden
+        removal that could not deactivate this clone) skips the reindex.
+        """
+        _, _, feature_branch = real_git_repo
+        arm, _, _ = activated_repo
+        unregistered = MagicMock(spec=GoldenRepoManager)
+        unregistered.get_golden_repo.return_value = None
+        arm.golden_repo_manager = unregistered
+
+        index_manager = _make_index_manager_mock()
+        arm._index_manager = index_manager
+
+        result = arm.switch_branch("user1", "myrepo", feature_branch)
 
         assert result["success"] is True
         index_manager.run_branch_delta_index.assert_not_called()
@@ -559,6 +591,139 @@ class TestSwitchBranchDeltaReindex:
         index_manager.run_branch_delta_index.assert_not_called()
 
 
+_FAKE_KEY = "issue-2412-fake-key"
+_DEFAULT_BRANCH = "main"
+_FEATURE_BRANCH = "feature/example"
+_FEATURE_ONLY = "only_on_branch"
+_CHANGED = "kept_001"
+
+
+# ^ invariant result keys = file stems; values = content hashes of published HNSW points only
+def _served_content(repo: Path) -> Dict[str, Set[str]]:
+    from code_indexer.storage.sqlite_chunk_store import ChunkStore
+
+    collection = repo / ".code-indexer" / "index" / COLLECTION
+    meta = json.loads((collection / "collection_meta.json").read_text())
+    served = {str(p) for p in meta["hnsw_index"]["id_mapping"].values()}
+    content: Dict[str, Set[str]] = {}
+    found = 0
+    with ChunkStore(collection / "chunks.db", read_only=True) as store:
+        for record in store.stream_all():
+            if str(record["id"]) in served:
+                found += 1
+                payload = record["payload"]
+                content.setdefault(Path(payload["path"]).stem, set()).add(
+                    payload["content_hash"]
+                )
+    assert found == len(served), "a served point has no stored row"
+    return content
+
+
+# ^ invariant feature branch = default + _FEATURE_ONLY; _CHANGED differs; one kept file deleted; checkout ends on _DEFAULT_BRANCH
+def _two_branch_activated_repo(repo: Path) -> None:
+    (repo / "src").mkdir(parents=True)
+    for i in range(3):
+        name = f"kept_{i:03d}"
+        (repo / "src" / f"{name}.py").write_text(unique_python_text(name, 40))
+    (repo / ".gitignore").write_text(".code-indexer/\n")
+    _git(repo, "init", "-q", "-b", _DEFAULT_BRANCH)
+    _git(repo, "config", "user.email", "test@example.com")
+    _git(repo, "config", "user.name", "test")
+    _git(repo, "add", ".")
+    _git(repo, "commit", "-qm", "base")
+    _git(repo, "checkout", "-q", "-b", _FEATURE_BRANCH)
+    (repo / "src" / f"{_FEATURE_ONLY}.py").write_text(
+        unique_python_text(_FEATURE_ONLY, 40)
+    )
+    (repo / "src" / f"{_CHANGED}.py").write_text(
+        unique_python_text("changed_on_branch", 40)
+    )
+    (repo / "src" / "kept_002.py").unlink()
+    _git(repo, "add", "-A")
+    _git(repo, "commit", "-qm", "branch work")
+    _git(repo, "checkout", "-q", _DEFAULT_BRANCH)
+
+
+@pytest.mark.slow
+@pytest.mark.timeout(300)
+class TestSwitchBackToDefaultBranchRealIndex:
+    def test_switch_back_serves_default_branch_and_embeds_only_changed_content(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        from code_indexer.server.repositories.background_jobs import (
+            BackgroundJobManager,
+        )
+        from code_indexer.server.services.activated_repo_index_manager import (
+            ActivatedRepoIndexManager,
+        )
+
+        from code_indexer.server.storage.sqlite_backends import (
+            GoldenRepoMetadataSqliteBackend,
+        )
+
+        data_dir = tmp_path / "server-data"
+        data_dir.mkdir()
+        registry = GoldenRepoMetadataSqliteBackend(str(data_dir / "cidx_server.db"))
+        registry.ensure_table_exists()
+        registry.add_repo(
+            alias="myrepo",
+            repo_url="https://example.com/example/myrepo.git",
+            default_branch=_DEFAULT_BRANCH,
+            clone_path=str(data_dir / "golden-repos" / "myrepo"),
+            created_at=datetime.now(timezone.utc).isoformat(),
+        )
+        bgm = BackgroundJobManager()
+        try:
+            with fake_provider_refresh_env(tmp_path, monkeypatch, _FAKE_KEY) as (
+                fake,
+                env,
+                _,
+            ):
+                arm = ActivatedRepoManager(
+                    data_dir=str(data_dir), background_job_manager=bgm
+                )
+                arm._index_manager = ActivatedRepoIndexManager(
+                    data_dir=str(data_dir),
+                    background_job_manager=bgm,
+                    activated_repo_manager=arm,
+                )
+                user_dir = Path(arm.activated_repos_dir) / "user1"
+                repo = user_dir / "myrepo"
+                _two_branch_activated_repo(repo)
+                index_repo_for_real(repo, fake, env, "myrepo")
+                (user_dir / "myrepo_metadata.json").write_text(
+                    json.dumps(
+                        {
+                            "username": "user1",
+                            "user_alias": "myrepo",
+                            "golden_repo_alias": "myrepo",
+                            "current_branch": _DEFAULT_BRANCH,
+                        }
+                    )
+                )
+                default_content = _served_content(repo)
+                assert sorted(default_content) == [
+                    "kept_000",
+                    "kept_001",
+                    "kept_002",
+                ]
+
+                fake.ledger.begin_run("to-feature")
+                arm.switch_branch("user1", "myrepo", _FEATURE_BRANCH)
+                assert _FEATURE_ONLY in _served_content(repo)
+
+                fake.ledger.begin_run("back-to-default")
+                result = arm.switch_branch("user1", "myrepo", _DEFAULT_BRANCH)
+
+                assert result["success"] is True
+                assert _served_content(repo) == default_content
+                changed_default_chunks = default_content[_CHANGED]
+                sent = fake.ledger.run_key_counts("back-to-default")
+                assert sent == {h: 1 for h in changed_default_chunks}
+        finally:
+            bgm.shutdown()
+
+
 # ===========================================================================
 # 3. sync_with_golden_repository — non-default branch triggers reindex
 # ===========================================================================
@@ -578,9 +743,7 @@ class TestSyncWithGoldenRepositoryDeltaReindex:
         os.makedirs(golden_path)
 
         def git(*args, cwd=golden_path):
-            subprocess.run(
-                ["git"] + list(args), cwd=cwd, check=True, capture_output=True
-            )
+            _git(cwd, *args)
 
         git("init", "-b", "main")
         git("config", "user.email", "t@test.com")
@@ -758,9 +921,7 @@ class TestSyncWithGoldenRepositoryDeltaReindex:
         os.makedirs(golden_path)
 
         def git(*args, cwd=golden_path):
-            subprocess.run(
-                ["git"] + list(args), cwd=cwd, check=True, capture_output=True
-            )
+            _git(cwd, *args)
 
         git("init", "-b", "main")
         git("config", "user.email", "t@test.com")
