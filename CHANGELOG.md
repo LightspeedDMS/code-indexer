@@ -7,6 +7,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [12.112.0] - 2026-12-18
+
 ### Fixed
 
 - Server: a temporal search of a composite repository is refused with "Temporal queries are not supported for composite repositories" instead of answering an empty success. MCP `search_code` (error result) and REST `/api/query` (HTTP 400, also with `async_query`, which previously ran the request as a plain semantic search) refuse any of `time_range`, `time_range_all`, `at_commit`, `diff_type`, `author` or `chunk_type` before catalog handle binding, before any member is read and before any temporal dispatch or job submission. The decision reads the activation's stored registration, so a node that has not served the composite refuses it too. With `async_query`, which matches the caller's activations by their literal alias, an activation whose alias ends in `-global` is checked as well; sync REST and MCP send a `-global` alias to the global repository, which is never a composite. When that registration cannot be read, REST answers the route's structured search error. The Web UI query page is unchanged: the query manager's composite guard refuses it after the page lists repositories and before any member is searched, and the page shows a generic search failure with a correlation id (the refusal message is logged at WARNING, not shown); under a delegated search backend a temporal request is refused with the not-delegated temporal error.
