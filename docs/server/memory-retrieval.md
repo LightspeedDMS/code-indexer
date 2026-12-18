@@ -89,8 +89,8 @@ For a qualifying request, after the code search and its reranking:
    Otherwise the query is embedded with the provider of the indexed `cidx-meta` collection and only the eligible
    memories' stored vectors are scored. Within one request the query is embedded at most once per provider
    configuration, so the code search and the memory lookup share one provider call when they use the same
-   configuration. A composite repository is searched by one `cidx query` process per component, each of which
-   embeds the query itself; those calls are not shared. `no_embedding_cache_shortcut` applies to the memory
+   configuration. The components of a composite repository are searched in process within the same request, so they
+   share that call too. `no_embedding_cache_shortcut` applies to the memory
    lookup's embedding too. The best `max(20, limit x memory_retrieval_k_multiplier)` (at most 200) are kept, where `limit`
    is the search's `limit` parameter.
 3. **Voyage floor.** Memories with a similarity below `memory_voyage_min_score` are dropped (a memory at the

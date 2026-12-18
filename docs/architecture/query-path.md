@@ -12,6 +12,7 @@ the cache key design is archived in [query-embedding-cache-empirical-study.md](.
 
 - [Request flow](#request-flow)
 - [Front doors](#front-doors)
+- [Composite repositories](#composite-repositories)
 - [The query-embedding chokepoint](#the-query-embedding-chokepoint)
 - [Concurrency governor](#concurrency-governor)
 - [Embedding coalescer](#embedding-coalescer)
@@ -69,6 +70,9 @@ bare alias the user has not activated is promoted to its `-global` form when tha
 active (`try_global_fallback`). Searches run through `_execute_tracked_search`, which calls the semantic query
 manager and records OTEL search metrics; results then pass through `_apply_rerank_and_filter`
 (`search/_shared.py`).
+
+**Composite repositories.** MCP `search_code` and REST `/api/query` (semantic, full-text and hybrid) both reach the
+composite search from `_search_single_repository`; see [Composite repositories](#composite-repositories).
 
 **Search event log** (`server/services/search_event_recording.py`). Every search door builds its row through
 `record_search_event` and hands it to the bounded `SearchEventLogWriter` queue: fire-and-forget, it never blocks,
@@ -141,6 +145,79 @@ the count is per server process: `services/search_event_health.py` reports it as
 `/api/system/health`, MCP `check_health` and `/health`, DEGRADED for 15 minutes after the last drop and never
 UNHEALTHY. Each drop also increments the OTEL counter `cidx.search_event_log.dropped_events`, and the export page
 shows the serving process's count.
+
+## Composite repositories
+
+`server/query/composite_search.py`. `_search_single_repository` detects a composite before any provider strategy
+routing and searches each member in process, one after another, with the same single-repository search.
+
+- **Rows.** Rows become `<member>/<path>`, are merged by score, then rank inside the member, then member order, and
+  are cut to `limit`. MCP rows and REST semantic rows also carry `source_repo`; REST full-text rows and both
+  legs of REST hybrid carry only the member-prefixed `path`. Path filters apply inside each member (`src/*`,
+  not `backend-repo/src/*`);
+  as for any repository, the semantic search of REST `/api/query` applies `exclude_path` but not `path_filter`.
+- **All or error.** Any member failure fails the whole search: a missing index, an index that cannot answer, or no
+  embedding provider answering. In REST full-text and hybrid mode an invalid regex answers 400, and an index that cannot
+  be opened or read answers 500 (a timeout 504). Temporal parameters are refused. Exceptions: limit 10, a transient
+  failure of a member that could have answered, and limit 11, a member whose search never reached its HNSW query.
+- **Semantic index check** (`server/services/semantic_index_check.py`). A single repository answers an unusable index
+  with no rows; a member search checks it after searching. When the member's own HNSW query ran during that search
+  (`HNSWIndexManager.query` notes its read in a recorder that `composite_search._search_one` installs for the member,
+  `storage/shared/id_mapping_cache.py` `recording_label_map_reads`), the check decides only from that read: the
+  normalized label map AND the published shape of the same `collection_meta.json` parse (whether labels were
+  expected: a non-empty `id_mapping` or a `vector_count` above 0). It reads no metadata itself and nothing is parsed a
+  second time, so a generation published after the search, populated or empty, never changes the verdict. Any key that
+  is not an integer, or any point id that is not a string, empties that read; a file that cannot be parsed counts as
+  expecting labels. A read that expected labels answers only when its map is non-empty. A read that expected none is an
+  empty index: `vector_count` 0 answers; otherwise a code index answers only while it holds no committed rows, and a
+  multimodal index answers in that state too (it is being built for the first time). Only the search's own reads are
+  recorded: the sampled query-embedding fidelity audit runs its second HNSW query with no recorder
+  (`label_map_reads_unrecorded` in `server/services/embedding_cache_audit.py`), so telemetry never changes the verdict.
+  Every multimodal collection the search read is judged from its read even when its directory is gone or replaced at
+  the check; multimodal directories present at the check that the search did not read are judged as below. When the
+  search returned before its HNSW query (no collection, a stale index without its vector file, or a query vector of
+  length zero), the check reads the current collection metadata instead: it must be readable and have `vector_size`, a
+  label map or a `vector_count` above 0 fails the member, and the empty-index rules above apply (limit 11). The only
+  stored-row read is the committed-rows probe (`has_committed_points`) of an empty index whose `vector_count` is not
+  0, also when the search's read was recorded; a label map without rows never fails the member, because it is a normal
+  state during a refresh and after every file was deleted.
+- **Full-text index check** (`TantivyIndexManager._require_searchable_schema`, member searches only). The schema must be
+  readable, start with the eight fields every index version has, in their order, and each queried text field must be
+  one the query parser accepts.
+- **Providers.** When one of two providers fails, the other one's rows are returned and the failure is only logged, as
+  for a single repository. With an extension filter, its over-fetch time budget is also checked before each member, and
+  a spent budget fails the search as a timeout; it is not the deadline of the whole request, and without an extension
+  filter there is no such check.
+- **Members.** A member must be a plain directory name (`composite_content.plain_member_names`) and not a composite
+  itself; on local storage it must also pass `ProxyConfigManager.validate_repositories` and resolve to a path inside the
+  composite. Under a delegated content backend these two checks are skipped, because the member's files are not on the
+  pod. Discovery also lists an indexed directory inside a member (`<member>/<dir>`); it is not searched on its own,
+  because it belongs to that member. Its files are found through the member's index, unless the member excludes them
+  (for example in `.gitignore`). Any other entry that is not a plain name fails the search.
+
+Known limits (the search succeeds with fewer or no rows unless stated):
+
+1. Rows missing from an otherwise readable index (some or all, in either chunk layout) give fewer or no rows; this
+   cannot be told apart from a refresh in progress or an emptied repository.
+2. A vector file replaced by one of another dimension is not detected.
+3. A full-text index that lists no segments looks empty.
+4. A damaged index in the legacy `multimodal_index` directory is not detected.
+5. With two providers configured, a damaged multimodal index is only logged in semantic search and REST hybrid. MCP
+   hybrid searches with one provider (Bug #1202), so there the member fails as with one provider.
+6. A member that had no indexed content fails semantic and hybrid search while its first files are being indexed, until
+   that run publishes.
+7. Plain full-text query text that the parser rejects returns no rows, as for a single repository.
+8. A regex on an older full-text index without the verbatim field matches single tokens only, until that index is
+   rebuilt.
+9. The types of the line-number fields and of the language facet are not checked.
+10. Under a delegated content backend, a member whose index state is being replaced while its check runs (between the
+    two renames in `server/services/index_materializer.py`) fails the search although its search had succeeded. This
+    is a transient false failure, and a retry succeeds; it is never an empty success.
+11. A member whose search returned before its HNSW query (no collection, a stale index without its vector file, or a
+    query vector of length zero) is judged by the collection metadata current when its check runs, not by what its
+    search saw: a generation published in between can fail a member that had answered empty (transient; a retry
+    succeeds), or let it answer empty because the newly published generation is empty. The committed-rows rule for an empty index (a read without a
+    `vector_count` of 0) also reads the rows current at the check.
 
 ## The query-embedding chokepoint
 

@@ -62,8 +62,7 @@ def _call_sites() -> Dict[str, Set[str]]:
         # Watch mode only; the server's AutoWatchManager refuses to start a
         # watch under a delegated content backend.
         ("process_files_incrementally", {"services/git_aware_watch_handler.py"}),
-        # `cidx query` only, which the server spawns for composite (activated)
-        # repositories alone.
+        # `cidx query` only.
         ("GenericQueryService", {"cli.py"}),
     ],
 )

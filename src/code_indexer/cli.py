@@ -1323,8 +1323,8 @@ def _execute_semantic_search(
         # Check if project uses git-aware indexing
         from .services.git_topology_service import GitTopologyService
 
-        # The server stamps --git-backend=delegated on a query it spawns in a
-        # directory that holds index state only: the branch filter then asks
+        # --git-backend=delegated is for a directory that holds index state
+        # only: the branch filter then asks
         # the git-backend plugin, never local git in an empty directory.
         query_git_backend = _query_git_backend(git_backend)
         git_topology_service = GitTopologyService(
@@ -6038,8 +6038,7 @@ def _annotate_staleness(
     help="Internal: where the repository's files are. 'local' (default): on "
     "this machine, and results are checked for staleness against them. "
     "'delegated': not here (the content-backend plugin holds them), so results "
-    "carry no staleness instead of calling every file deleted. Stamped by the "
-    "server on the queries it spawns.",
+    "carry no staleness instead of calling every file deleted.",
 )
 @click.option(
     "--git-backend",
@@ -6049,8 +6048,7 @@ def _annotate_staleness(
     hidden=True,
     help="Internal: who answers the branch filter's git questions (HEAD's "
     "branch, commit and tree, commit reachability). 'local' (default) runs git "
-    "here; 'delegated' asks the git-backend plugin. Stamped by the "
-    "server on the queries it spawns.",
+    "here; 'delegated' asks the git-backend plugin.",
 )
 @click.pass_context
 @require_mode("local", "remote", "proxy")
@@ -7598,8 +7596,8 @@ def query(
 
         # BranchAwareIndexer removed - using HighThroughputProcessor git-aware methods
 
-        # The server stamps --git-backend=delegated on a query it spawns in a
-        # directory that holds index state only: the branch filter then asks
+        # --git-backend=delegated is for a directory that holds index state
+        # only: the branch filter then asks
         # the git-backend plugin, never local git in an empty directory.
         query_git_backend = _query_git_backend(git_backend)
         git_topology_service = GitTopologyService(

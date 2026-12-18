@@ -49,7 +49,14 @@ outputSchema:
 Perform operations on composite repositories (multi-repo activations).
 
 WHAT IS A COMPOSITE REPOSITORY:
-A composite repository is a virtual repository that combines multiple golden repositories into a single searchable unit. Example: Combine 'backend-repo', 'frontend-repo', 'shared-repo' into one composite 'fullstack' activation. Queries against the composite search across all component repositories simultaneously.
+A composite repository is a virtual repository that combines multiple golden repositories into a single searchable unit. Example: Combine 'backend-repo', 'frontend-repo', 'shared-repo' into one composite 'fullstack' activation. A query against the composite searches every component repository.
+
+SEARCHING A COMPOSITE (search_code with the composite's alias; semantic, fts and hybrid):
+- Components are searched one after another and their results merged by score; `limit` applies to the merged list.
+- `file_path` is `<component>/<path>` (e.g., 'backend-repo/src/app.py'); get_file_content on the composite accepts it as is. `source_repo` names the component.
+- `path_filter` and `exclude_path` are relative to each component: use 'src/*', not 'backend-repo/src/*'.
+- All or error: if any component cannot be searched, or its index cannot answer, the whole search fails naming it; an empty answer means every component's searched index answered or was legitimately empty. A component whose search read its index is judged by that read, not by an index published later. On a delegated content backend, a component whose index is being replaced at that moment can fail a search that would have succeeded; a retry succeeds. A component whose embedding providers answer only in part is searched with those that answer, as a single repository is. Plain full-text query text that the query parser rejects (e.g., 'widget ^') returns no rows, not an error.
+- Temporal parameters (time_range, time_range_all, at_commit, diff_type, author, chunk_type) are refused.
 
 OPERATION TYPES:
 - 'create': Activate a new composite from `golden_repo_aliases` (same as activate_repository with golden_repo_aliases)

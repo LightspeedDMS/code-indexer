@@ -17,6 +17,7 @@ from typing import Any, Dict, List, Optional, Set, Tuple
 from code_indexer.storage.shared.chunk_layout import ChunkLayout
 from code_indexer.storage.shared.id_mapping_cache import (
     get_global_id_mapping_cache,
+    note_label_map_read,
     read_id_mapping,
 )
 from code_indexer.utils.file_locking import (
@@ -632,7 +633,9 @@ class HNSWIndexManager:
             )
 
         # ^ why cached read-only map, not _load_id_mapping; per-query parse = 7.7% of GIL under fan-out; #2226
-        id_mapping = get_global_id_mapping_cache().get(collection_path)
+        published = get_global_id_mapping_cache().get_published(collection_path)
+        id_mapping = published.labels
+        note_label_map_read(collection_path, published)
 
         # Get actual queryable vector count (excludes soft-deleted)
         # Note: get_current_count() includes soft-deleted vectors, causing errors

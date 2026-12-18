@@ -18,26 +18,9 @@ CoW-clones each member into a subdir and writes a proxy config
 door, that:
   * the composite-create job reaches ``completed`` (bounded poll),
   * the composite appears in the caller's repository listing, and
-  * a ``search_code`` against the composite is accepted and routed through the
-    server's composite/proxy code path (HTTP 200, success=True).
-
-EMPIRICAL SCOPING (manual-execution finding, documented honestly -- NOT faked):
-In the in-process Phase-3 harness the CoW-cloned member subrepos carry a STALE
-``codebase_dir`` in their ``.code-indexer/config.json`` -- it still points at the
-original ``golden-repos/{alias}`` path instead of the composite subdir
-(``activated-repos/{user}/{composite}/{alias}``).  The ``cidx fix-config`` step
-of the CoW clone does not rewrite it in this harness.  Consequence: the
-composite's proxy fan-out query (server -> CLI proxy ``cidx query`` per subrepo)
-finds no resolvable index and returns ZERO rows -- a direct per-subrepo
-``cidx query`` also returns zero (returncode 0, only a ``codebase_dir mismatch``
-WARNING).  So the MERGED-rows assertion the AC envisions is NOT retrievable in
-this in-process harness through any front door; it is a real composite CoW-clone
-limitation, not a test artifact.  This test therefore asserts the verifiable
-front-door truth (job completes, proxy is assembled and detected, composite query
-is accepted and routed) and documents the merged-rows limitation rather than
-faking a non-empty result.  When >=1 member row IS returned (e.g. on backends
-where fix-config rewrites codebase_dir), the test additionally asserts member
-attribution.
+  * a semantic ``search_code`` against the composite, which the server runs in
+    process member by member, returns rows of BOTH members, each with its
+    ``source_repo`` and a ``<member>/<path>`` file path.
 
 AC2 -- Provider-index management + reindex
 ------------------------------------------
@@ -444,15 +427,9 @@ class TestAC1CompositeRepository:
     ) -> None:
         """Create a composite from markupsafe + ms1139scip and query it.
 
-        Asserts the verifiable front-door truth: the composite-create job
-        completes, the composite is assembled in proxy mode, it appears in the
-        caller's repository listing, and a composite ``search_code`` is accepted
-        and routed through the server's composite path.
-
-        The MERGED-rows assertion is honestly scoped: in the in-process harness
-        the CoW-cloned member subrepos carry a stale ``codebase_dir`` so the
-        proxy fan-out returns zero rows (see module docstring + Bug-style note).
-        When >=1 member row IS returned, member attribution is asserted.
+        The composite-create job completes, the composite appears in the
+        caller's repository listing, and a semantic ``search_code`` returns
+        rows of both members.
         """
         require_voyage_key()
         client, markupsafe_alias, extras = extra_global_repos
@@ -507,7 +484,7 @@ class TestAC1CompositeRepository:
                     {
                         "query_text": "function",
                         "repository_alias": _COMPOSITE_ALIAS,
-                        "limit": 20,
+                        "limit": 100,
                     },
                     auth_headers,
                 )
@@ -526,40 +503,11 @@ class TestAC1CompositeRepository:
                 f"AC1: composite query results shape unexpected: {parsed}"
             )
 
-            # MERGED-rows assertion -- honestly scoped to the harness reality.
-            if rows:
-                # When the harness DOES return rows, prove >1 member contributed
-                # (merged result) via source_repo / file_path attribution.
-                members = {member_a, member_b}
-                attributed = set()
-                for row in rows:
-                    src = row.get("source_repo") or row.get("repository_alias")
-                    if src:
-                        attributed.add(str(src).removesuffix(_GLOBAL_SUFFIX))
-                    fp = str(row.get("file_path", ""))
-                    for m in members:
-                        if fp.startswith(f"{m}/") or f"/{m}/" in fp:
-                            attributed.add(m)
-                assert attributed & members, (
-                    "AC1: composite returned rows but none attributable to a member "
-                    f"repo {sorted(members)}: {rows[:3]}"
-                )
-            else:
-                # Documented in-harness limitation (stale CoW-clone codebase_dir):
-                # the proxy fan-out finds no resolvable subrepo index, so zero rows.
-                # The composite was nonetheless created, assembled in proxy mode,
-                # listed, and the query was accepted + routed -- the verifiable
-                # front-door truth.  We assert the proxy routing signal instead of
-                # faking a non-empty merged result.
-                qmeta = (
-                    results_block.get("query_metadata", {})
-                    if isinstance(results_block, dict)
-                    else {}
-                )
-                assert qmeta.get("repositories_searched") is not None, (
-                    "AC1: composite query produced no query_metadata -- it was not "
-                    f"routed through the composite/proxy search path: {parsed}"
-                )
+            for row in rows:
+                assert row["file_path"].startswith(f"{row['source_repo']}/"), row
+            assert {row["source_repo"] for row in rows} == {member_a, member_b}, (
+                f"AC1: composite search did not return rows of both members: {rows[:3]}"
+            )
         finally:
             # Delete the composite activated repo (front door, best-effort).
             call_mcp_tool(

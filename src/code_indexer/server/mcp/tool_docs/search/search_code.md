@@ -206,7 +206,8 @@ outputSchema:
             properties:
               file_path:
                 type: string
-                description: Relative path to file
+                description: Relative path to file. For a composite repository it is '<component>/<path>', while path_filter
+                  and exclude_path stay relative to each component.
               line_number:
                 type: integer
                 description: Line number where match found

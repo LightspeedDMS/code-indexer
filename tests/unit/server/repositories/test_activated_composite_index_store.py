@@ -141,13 +141,11 @@ def test_pod_b_queries_the_composite_as_a_composite(
     )
     routed: List[Any] = []
 
-    def cli_query(repo_path: Any, **kwargs: Any) -> List[Any]:
+    def member_search(repo_path: Any, **kwargs: Any) -> List[Any]:
         routed.append(repo_path)
         return []
 
-    # Everything up to the composite's CLI query runs for real; the CLI
-    # query is reached only for a repository detected as a composite.
-    with patch.object(query, "_execute_cli_query", side_effect=cli_query):
+    with patch.object(query, "_execute_fts_search", side_effect=member_search):
         with world.forbid_local_io():
             query._perform_search(
                 username=USER,
@@ -156,8 +154,11 @@ def test_pod_b_queries_the_composite_as_a_composite(
                 limit=5,
                 min_score=None,
                 file_extensions=None,
+                search_mode="fts",
             )
-    assert [str(p) for p in routed] == [str(_pod_composite(world))]
+    assert [str(p) for p in routed] == [
+        str(_pod_composite(world) / member) for member in sorted(MEMBERS)
+    ]
     assert _pod_state(world) == expected
     for member in MEMBERS:
         assert (_pod_composite(world) / member / INDEX_DIR / "config.json").is_file()

@@ -38,8 +38,8 @@ class GenericQueryService:
             project_dir: The project directory path
             config: Optional configuration object
             git_backend: the git seam (git-service ``git_exec``) for a repository
-                this machine does not hold -- the server's per-member query of
-                a composite on a pod whose member directory holds index state
+                this machine does not hold (``cidx query
+                --git-backend=delegated``): the directory holds index state
                 only. Every git question of the branch filter is then asked of
                 it; None keeps local git.
         """

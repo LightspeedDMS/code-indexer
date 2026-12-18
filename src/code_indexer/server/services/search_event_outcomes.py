@@ -82,7 +82,10 @@ def is_rejected_payload(payload: Dict[str, Any]) -> bool:
 
 
 def _is_rejection_error(exc: BaseException) -> bool:
-    from code_indexer.server.query.semantic_query_manager import SearchRequestError
+    from code_indexer.server.query.semantic_query_manager import (
+        CompositeMemberError,
+        SearchRequestError,
+    )
     from code_indexer.server.services.repo_access_guard import (
         AccessFilteringServiceUnavailableError,
     )
@@ -90,6 +93,8 @@ def _is_rejection_error(exc: BaseException) -> bool:
         TemporalAliasRejectedError,
     )
 
+    if isinstance(exc, CompositeMemberError):
+        return False
     return isinstance(
         exc,
         (

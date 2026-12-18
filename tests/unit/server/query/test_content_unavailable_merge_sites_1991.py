@@ -11,7 +11,9 @@ from unittest.mock import MagicMock, patch
 
 import pytest
 
+from code_indexer.config import Config, ConfigManager
 from code_indexer.server.models.api_models import QueryResultItem, SearchResultItem
+from code_indexer.server.query.composite_search import search_composite_members
 from code_indexer.server.query.semantic_query_manager import (
     QueryResult,
     SemanticQueryManager,
@@ -86,23 +88,36 @@ def test_multimodal_supplement_preserves_content_unavailable(tmp_path):
     assert [r.content_unavailable for r in merged] == [True]
 
 
-def test_composite_cli_output_marker_maps_to_flag(tmp_path):
-    cli_output = (
-        "0.95 repo1/Broken.cs:1-3\n"
-        "  [content unavailable: file could not be read]\n"
-        "\n"
-        "0.85 repo2/good.py:5-6\n"
-        "  5: def ok():\n"
-        "  6:     return 1\n"
+def test_composite_merge_preserves_content_unavailable(tmp_path):
+    member_rows = {
+        "repo1": [_row("Broken.cs", True)],
+        "repo2": [_row("good.py", False)],
+    }
+    for member in member_rows:
+        (tmp_path / member / ".code-indexer").mkdir(parents=True)
+    ConfigManager(tmp_path / ".code-indexer" / "config.json").save(
+        Config(
+            codebase_dir=tmp_path,
+            proxy_mode=True,
+            discovered_repos=list(member_rows),
+        )
     )
 
-    results = _manager(tmp_path)._parse_cli_output(cli_output, repo_path=tmp_path)
+    results = search_composite_members(
+        lambda **request: member_rows[Path(request["repo_path"]).name],
+        tmp_path,
+        "example-composite",
+        is_composite=_manager(tmp_path)._is_composite_repository,
+        limit=10,
+        search_mode="fts",
+        temporal=False,
+    )
 
     rows = {r.file_path: r for r in results}
     assert rows["repo1/Broken.cs"].content_unavailable is True
     assert rows["repo1/Broken.cs"].code_snippet == ""
     assert rows["repo2/good.py"].content_unavailable is False
-    assert "def ok" in rows["repo2/good.py"].code_snippet
+    assert rows["repo2/good.py"].code_snippet == "code"
 
 
 def test_rest_result_item_model_keeps_flag():

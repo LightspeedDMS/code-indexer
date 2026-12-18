@@ -12,7 +12,17 @@ import threading
 import time
 from datetime import datetime
 from pathlib import Path
-from typing import TYPE_CHECKING, Any, Collection, Dict, List, Optional, Tuple, cast
+from typing import (
+    TYPE_CHECKING,
+    Any,
+    Collection,
+    Dict,
+    List,
+    Optional,
+    Tuple,
+    Type,
+    cast,
+)
 
 from ..utils.bounded_regex import BoundedPattern, PatternBudgetExhausted
 
@@ -59,6 +69,9 @@ _REGEX_VERBATIM_FIELD = "content_raw_verbatim"
 # (tokenizer_name="raw", same technique as _REGEX_VERBATIM_FIELD), so a
 # Query.term_query() against it matches only the exact path.
 _PATH_EXACT_FIELD = "path_exact_raw"
+
+# ^ why one parse per field, not one for all; the parser accepts a word when any listed field can take it
+_QUERIED_TEXT_FIELDS = ("path", "content", "content_raw", "identifiers", "language")
 
 # Bug #1497: a Tantivy-decided hit with no extracted highlight keeps this position.
 _NO_MATCH_POSITION = -1
@@ -203,6 +216,11 @@ def lowercase_regex_literals(pattern: str) -> str:
                     consumed += 1
 
     return "".join(result)
+
+
+# ^ why raised only with raise_on_failure, not for every caller; the daemon's RPyC transport rebuilds built-in exception types only
+class FullTextQueryError(ValueError):
+    pass
 
 
 class TantivyIndexManager:
@@ -840,6 +858,26 @@ class TantivyIndexManager:
                     query_text, [search_field, "identifiers"]
                 )
 
+    def _physical_field_names(self) -> List[str]:
+        with open(self.index_dir / "meta.json") as f:
+            return [field.get("name") for field in json.load(f).get("schema", [])]
+
+    def _require_searchable_schema(self) -> None:
+        assert self._index is not None
+        physical = self._physical_field_names()
+        # ^ coupled get_schema keys = the fields every index version has, in _create_schema order
+        required = list(self.get_schema())
+        # ^ hazard queries address a field by its number => a missing or moved field searches another one
+        if physical[: len(required)] != required:
+            raise RuntimeError("full-text index has an incompatible schema")
+        for name in _QUERIED_TEXT_FIELDS:
+            try:
+                self._index.parse_query("a", [name])
+            except ValueError as e:
+                raise RuntimeError("full-text index has an incompatible schema") from e
+        self._verbatim_field_available = _REGEX_VERBATIM_FIELD in physical
+        self._exact_path_field_available = _PATH_EXACT_FIELD in physical
+
     def _regex_verbatim_field_available(self) -> bool:
         """
         Bug #1497: check whether the PHYSICAL on-disk index actually has
@@ -862,10 +900,9 @@ class TantivyIndexManager:
 
         meta_path = self.index_dir / "meta.json"
         try:
-            with open(meta_path, "r") as f:
-                meta = json.load(f)
-            field_names = {field.get("name") for field in meta.get("schema", [])}
-            self._verbatim_field_available = _REGEX_VERBATIM_FIELD in field_names
+            self._verbatim_field_available = (
+                _REGEX_VERBATIM_FIELD in self._physical_field_names()
+            )
         except Exception as e:
             logger.warning(
                 "Could not determine verbatim regex field availability "
@@ -905,10 +942,9 @@ class TantivyIndexManager:
 
         meta_path = self.index_dir / "meta.json"
         try:
-            with open(meta_path, "r") as f:
-                meta = json.load(f)
-            field_names = {field.get("name") for field in meta.get("schema", [])}
-            self._exact_path_field_available = _PATH_EXACT_FIELD in field_names
+            self._exact_path_field_available = (
+                _PATH_EXACT_FIELD in self._physical_field_names()
+            )
         except Exception as e:
             logger.warning(
                 "Could not determine exact path field availability "
@@ -1038,7 +1074,11 @@ class TantivyIndexManager:
         return f"{prefix}[\\s\\S]*(?:{pattern})[\\s\\S]*"
 
     def _build_legacy_regex_query(
-        self, query_text: str, search_field: str, TantivyQuery: Any
+        self,
+        query_text: str,
+        search_field: str,
+        TantivyQuery: Any,
+        query_error: Type[ValueError] = ValueError,
     ) -> Any:
         """
         Bug #1497 (follow-up): build a RegexQuery against a TOKENIZED field
@@ -1069,7 +1109,7 @@ class TantivyIndexManager:
         try:
             return TantivyQuery.regex_query(self._schema, search_field, query_text)
         except Exception as e:
-            raise ValueError(f"Invalid regex pattern '{query_text}': {str(e)}") from e
+            raise query_error(f"Invalid regex pattern '{query_text}': {str(e)}") from e
 
     def search(
         self,
@@ -1090,6 +1130,7 @@ class TantivyIndexManager:
         deadline: Optional[float] = None,
         allowed_paths: Optional[Collection[str]] = None,
         completeness_out: Optional[List[bool]] = None,
+        raise_on_failure: bool = False,
     ) -> List[Dict[str, Any]]:
         """
         Search the FTS index with configurable options.
@@ -1133,6 +1174,10 @@ class TantivyIndexManager:
             completeness_out: Receives one bool: True when every document
                 matching the query was inspected (the result is complete for
                 its filters), False when the limit cut matches off.
+            raise_on_failure: Raise a failing index read instead of logging
+                it and returning no results, and raise an invalid pattern or
+                edit_distance as FullTextQueryError (a ValueError). Plain
+                query text the parser rejects still returns no results.
 
         Returns:
             List of dictionaries with keys:
@@ -1181,16 +1226,18 @@ class TantivyIndexManager:
         if self._index is None:
             raise RuntimeError("Index not initialized")
 
+        query_error = FullTextQueryError if raise_on_failure else ValueError
+
         # Validate regex incompatibility with fuzzy matching
         if use_regex and edit_distance > 0:
-            raise ValueError(
+            raise query_error(
                 "Cannot combine regex matching with fuzzy matching (edit_distance > 0). "
                 "Regex provides its own pattern matching capabilities."
             )
 
         # Validate edit_distance
         if not (0 <= edit_distance <= 3):
-            raise ValueError(f"edit_distance must be 0-3, got {edit_distance}")
+            raise query_error(f"edit_distance must be 0-3, got {edit_distance}")
 
         try:
             # Import tantivy for query building
@@ -1200,6 +1247,8 @@ class TantivyIndexManager:
             # Reload index to get latest documents
             self._index.reload()
             searcher = self._index.searcher()
+            if raise_on_failure:
+                self._require_searchable_schema()
 
             # Select field based on case sensitivity
             # "content_raw" preserves case, "content" is lowercased during indexing
@@ -1246,11 +1295,11 @@ class TantivyIndexManager:
                                 e,
                             )
                             text_query = self._build_legacy_regex_query(
-                                query_text, search_field, TantivyQuery
+                                query_text, search_field, TantivyQuery, query_error
                             )
                         else:
                             # Genuine regex syntax error -- wrap with clear message
-                            raise ValueError(
+                            raise query_error(
                                 f"Invalid regex pattern '{query_text}': {str(e)}"
                             ) from e
                 else:
@@ -1259,7 +1308,7 @@ class TantivyIndexManager:
                     # token-based behavior (no crash; Bug #1497 remains
                     # present for this index until it is rebuilt).
                     text_query = self._build_legacy_regex_query(
-                        query_text, search_field, TantivyQuery
+                        query_text, search_field, TantivyQuery, query_error
                     )
             else:
                 # Build query using existing helper method for non-regex searches
@@ -1448,7 +1497,7 @@ class TantivyIndexManager:
                     # Regex compilation failed - raise early before processing results
                     error_msg = f"Invalid regex pattern '{query_text}': {str(e)}"
                     logger.error(error_msg)
-                    raise ValueError(error_msg) from e
+                    raise query_error(error_msg) from e
 
             # Non-regex snippet location candidates, most precise first: the raw
             # query ('HashMap::new' on its own line), the text actually searched
@@ -1660,6 +1709,8 @@ class TantivyIndexManager:
             raise
         except Exception as e:
             logger.error(f"Search failed: {e}")
+            if raise_on_failure:
+                raise
             return []
 
     def _find_fuzzy_match(

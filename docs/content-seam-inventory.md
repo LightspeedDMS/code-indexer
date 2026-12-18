@@ -23,11 +23,11 @@ uses the running server's backend selections, state paths, and mount information
 | repo-read | 0 |
 | repo-write | 0 |
 | cidx-state-in-repo | 988 |
-| migrated | 518 |
+| migrated | 519 |
 | refused | 8 |
 | local-only | 522 |
 | cidx-state | 978 |
-| not-repo | 545 |
+| not-repo | 544 |
 
 ## Modules with open rows
 
@@ -115,6 +115,7 @@ uses the running server's backend selections, state paths, and mount information
 | `server/services/provider_index_service.py` | 0 | 0 | 0 | 6 |
 | `server/services/repository_health_aggregator.py` | 0 | 0 | 0 | 12 |
 | `server/services/semantic_backfill/policy.py` | 0 | 0 | 0 | 8 |
+| `server/services/semantic_index_check.py` | 0 | 0 | 0 | 1 |
 | `server/services/stats_service.py` | 0 | 0 | 0 | 1 |
 | `server/services/temporal_legacy_migration/mover.py` | 0 | 0 | 0 | 54 |
 | `server/services/temporal_legacy_migration/verification.py` | 0 | 0 | 0 | 15 |
@@ -144,7 +145,7 @@ uses the running server's backend selections, state paths, and mount information
 | `services/provider_health_bridge.py` | 0 | 0 | 0 | 13 |
 | `services/provider_metadata_path.py` | 0 | 0 | 0 | 3 |
 | `services/provider_rebuild_check.py` | 0 | 0 | 0 | 2 |
-| `services/tantivy_index_manager.py` | 0 | 0 | 0 | 17 |
+| `services/tantivy_index_manager.py` | 0 | 0 | 0 | 16 |
 | `services/temporal/temporal_blank_out.py` | 0 | 0 | 0 | 4 |
 | `services/temporal/temporal_collection_naming.py` | 0 | 0 | 0 | 12 |
 | `services/temporal/temporal_indexer.py` | 0 | 0 | 0 | 5 |

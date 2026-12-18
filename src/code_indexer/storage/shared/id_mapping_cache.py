@@ -6,6 +6,7 @@
 
 from __future__ import annotations
 
+import contextvars
 import json
 import logging
 import threading
@@ -14,7 +15,16 @@ from collections import OrderedDict
 from contextlib import contextmanager
 from pathlib import Path
 from types import MappingProxyType
-from typing import Callable, Dict, Iterator, Mapping, NamedTuple, Optional, Union
+from typing import (
+    Callable,
+    Dict,
+    Iterator,
+    Mapping,
+    NamedTuple,
+    Optional,
+    Tuple,
+    Union,
+)
 
 from code_indexer.server.services.query_path_cache import (
     is_immutable_versioned_snapshot,
@@ -37,9 +47,24 @@ _MIN_WORKER_BUDGET_BYTES = 64 * 1024 * 1024
 _EMPTY: Mapping[int, str] = MappingProxyType({})
 
 
-def read_id_mapping_strict(meta_file: Path) -> Dict[int, str]:
+class PublishedIdMapping(Dict[int, str]):
+    # ^ why the shape travels with the map, not a second parse; #2090 decides from the search's own read
+    def __init__(
+        self,
+        mapping: Mapping[int, str],
+        *,
+        expects_labels: bool,
+        vector_count: object,
+    ) -> None:
+        super().__init__(mapping)
+        self.expects_labels = expects_labels
+        self.vector_count = vector_count
+
+
+def read_id_mapping_strict(meta_file: Path) -> PublishedIdMapping:
     with open(meta_file) as f:
-        id_mapping_str = json.load(f)["hnsw_index"]["id_mapping"]
+        published = json.load(f)["hnsw_index"]
+    id_mapping_str = published["id_mapping"]
     if not isinstance(id_mapping_str, dict):
         raise TypeError("id_mapping is not an object")
     mapping: Dict[int, str] = {}
@@ -47,24 +72,42 @@ def read_id_mapping_strict(meta_file: Path) -> Dict[int, str]:
         if not isinstance(point_id, str):
             raise TypeError("point id is not a string")
         mapping[int(label)] = point_id
-    return mapping
+    vector_count = published.get("vector_count")
+    return PublishedIdMapping(
+        mapping,
+        expects_labels=bool(id_mapping_str) or bool(vector_count),
+        vector_count=vector_count,
+    )
 
 
-def read_id_mapping(meta_file: Path) -> Dict[int, str]:
+def read_id_mapping(meta_file: Path) -> PublishedIdMapping:
     if not meta_file.exists():
-        return {}
+        return PublishedIdMapping({}, expects_labels=False, vector_count=None)
     try:
         return read_id_mapping_strict(meta_file)
     except (json.JSONDecodeError, KeyError, ValueError, TypeError):
-        return {}
+        # ^ invariant an unparsable map expects labels => its empty read fails a composite member
+        return PublishedIdMapping({}, expects_labels=True, vector_count=None)
 
 
 def _weight(key: _MetaCacheKey) -> int:
     return _WEIGHT_PER_FILE_BYTE * key[2]
 
 
+class PublishedLabelMap(NamedTuple):
+    labels: Mapping[int, str]
+    expects_labels: bool
+    vector_count: object
+
+
+def _published(parsed: PublishedIdMapping) -> PublishedLabelMap:
+    return PublishedLabelMap(
+        MappingProxyType(parsed), parsed.expects_labels, parsed.vector_count
+    )
+
+
 class _Entry(NamedTuple):
-    value: Mapping[int, str]
+    value: PublishedLabelMap
     weight: int
     expires_at: Optional[float]
 
@@ -101,11 +144,14 @@ class IdMappingCache:
             return self._bytes
 
     def get(self, collection_dir: Union[str, Path]) -> Mapping[int, str]:
+        return self.get_published(collection_dir).labels
+
+    def get_published(self, collection_dir: Union[str, Path]) -> PublishedLabelMap:
         key = CollectionMetaCache._stat_key(collection_dir)
         if key is None:
             # ^ hazard returning empty here => EACCES/EIO answers empty results; test:test_unreadable_metadata_raises_instead_of_empty_mapping
             meta_file = Path(collection_dir) / _COLLECTION_META_FILENAME
-            return MappingProxyType(read_id_mapping(meta_file))
+            return _published(read_id_mapping(meta_file))
         hit = self._hit(key)
         if hit is not None:
             return hit
@@ -113,8 +159,9 @@ class IdMappingCache:
             hit = self._hit(key)
             if hit is not None:
                 return hit
-            parsed = read_id_mapping(Path(key[0]) / _COLLECTION_META_FILENAME)
-            value: Mapping[int, str] = MappingProxyType(parsed)
+            value = _published(
+                read_id_mapping(Path(key[0]) / _COLLECTION_META_FILENAME)
+            )
             self._store(key, value, _weight(key))
             return value
 
@@ -132,7 +179,7 @@ class IdMappingCache:
                 if holder.refcount == 0:
                     del self._key_locks[key]
 
-    def _hit(self, key: _MetaCacheKey) -> Optional[Mapping[int, str]]:
+    def _hit(self, key: _MetaCacheKey) -> Optional[PublishedLabelMap]:
         with self._lock:
             entry = self._entries.get(key)
             if entry is None:
@@ -149,7 +196,7 @@ class IdMappingCache:
         if self._key_of_path.get(key[0]) == key:
             del self._key_of_path[key[0]]
 
-    def _store(self, key: _MetaCacheKey, value: Mapping[int, str], weight: int) -> None:
+    def _store(self, key: _MetaCacheKey, value: PublishedLabelMap, weight: int) -> None:
         if weight > self._budget:
             self._log_oversize(key[0], weight)
             return
@@ -206,3 +253,71 @@ def reset_global_id_mapping_cache() -> None:
     global _instance
     with _instance_lock:
         _instance = None
+
+
+class LabelMapRead(NamedTuple):
+    labels: int
+    expects_labels: bool
+    vector_count: object
+
+
+def _severity(read: LabelMapRead) -> Tuple[bool, int]:
+    return (not (read.expects_labels and read.labels == 0), read.labels)
+
+
+class LabelMapReads:
+    def __init__(self) -> None:
+        self._lock = threading.Lock()
+        self._reads: Dict[str, LabelMapRead] = {}
+
+    def note(self, collection_path: Path, read: LabelMapRead) -> None:
+        key = str(collection_path)
+        with self._lock:
+            held = self._reads.get(key)
+            # ^ invariant worst read wins; an expected map read empty once in the search => its rows may be missing
+            if held is None or _severity(read) < _severity(held):
+                self._reads[key] = read
+
+    def read_of(self, collection_path: Path) -> Optional[LabelMapRead]:
+        with self._lock:
+            return self._reads.get(str(collection_path))
+
+
+# ^ invariant one shared mutable recorder => a read in a copied worker context still reaches the caller
+_LABEL_MAP_READS: contextvars.ContextVar[Optional[LabelMapReads]] = (
+    contextvars.ContextVar("cidx_label_map_reads", default=None)
+)
+
+
+@contextmanager
+def recording_label_map_reads() -> Iterator[LabelMapReads]:
+    reads = LabelMapReads()
+    token = _LABEL_MAP_READS.set(reads)
+    try:
+        yield reads
+    finally:
+        _LABEL_MAP_READS.reset(token)
+
+
+@contextmanager
+def label_map_reads_unrecorded() -> Iterator[None]:
+    token = _LABEL_MAP_READS.set(None)
+    try:
+        yield
+    finally:
+        _LABEL_MAP_READS.reset(token)
+
+
+def current_label_map_reads() -> Optional[LabelMapReads]:
+    return _LABEL_MAP_READS.get()
+
+
+def note_label_map_read(collection_path: Path, published: PublishedLabelMap) -> None:
+    reads = _LABEL_MAP_READS.get()
+    if reads is not None:
+        reads.note(
+            collection_path,
+            LabelMapRead(
+                len(published.labels), published.expects_labels, published.vector_count
+            ),
+        )

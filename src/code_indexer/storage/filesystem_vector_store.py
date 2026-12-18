@@ -1591,6 +1591,13 @@ class FilesystemVectorStore:
             return False
         return "vector_size" in meta
 
+    # ^ perf the cached parse, not get_collection_info; that one reads the whole file again
+    def collection_metadata(self, collection_name: str) -> Optional[Dict[str, Any]]:
+        metadata: Optional[Dict[str, Any]] = self._collection_meta_cache.get(
+            self._get_collection_path(collection_name)
+        )
+        return metadata
+
     def list_collections(self) -> List[str]:
         """List all collections.
 

@@ -1,8 +1,6 @@
-"""Composite ``cidx query`` on a pod whose member directory holds index state
-only.
+"""``cidx query`` on a pod whose repository directory holds index state only.
 
-The server spawns ``cidx query`` per composite member. With the repositories
-delegated the member directory on the pod holds ``.code-indexer`` only, so the
+With the repositories delegated the directory holds ``.code-indexer`` only, so the
 branch filter (``GenericQueryService``) asks git-service (``--git-backend``), and
 with ``--content-backend=delegated`` staleness is skipped rather than guessed.
 Pinned here:
@@ -11,8 +9,7 @@ Pinned here:
   over the same repository, with every local access to the pod's
   member directory -- and any subprocess run in it -- raising;
 * the fake git-service enforces git_exec's argv policy for what the filter sends;
-* fail loud: git-service unreachable raises, never an unfiltered result;
-* the server stamps the flags only when delegated (local command unchanged).
+* fail loud: git-service unreachable raises, never an unfiltered result.
 """
 
 from __future__ import annotations
@@ -255,34 +252,6 @@ def test_cidx_query_accepts_the_hidden_backend_options() -> None:
     for name in ("content_backend", "git_backend"):
         assert options[name].hidden is True
         assert options[name].default == "local"
-
-
-# ── the server stamps the flags ─────────────────────────────────────────────
-
-
-def _cli_args(monkeypatch: pytest.MonkeyPatch, content: str, git: str) -> List[str]:
-    from code_indexer.server.query.semantic_query_manager import SemanticQueryManager
-    from code_indexer.server.utils import index_command_layout as layout
-
-    monkeypatch.setattr(layout, "configured_content_backend_name", lambda: content)
-    monkeypatch.setattr(layout, "configured_git_backend_name", lambda: git)
-    manager = SemanticQueryManager.__new__(SemanticQueryManager)
-    args: List[str] = manager._build_cli_args(query="auth", limit=5)
-    return args
-
-
-def test_the_server_stamps_delegated_backends_on_member_queries(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    args = _cli_args(monkeypatch, "delegated", "delegated")
-    assert args[-2:] == ["--content-backend=delegated", "--git-backend=delegated"]
-
-
-def test_the_local_member_query_command_is_unchanged(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    args = _cli_args(monkeypatch, "local", "local")
-    assert args == ["query", "auth", "--quiet", "--limit", "5"]
 
 
 def test_the_pod_path_is_not_resolved_on_this_pod(world: World, tmp_path: Path) -> None:

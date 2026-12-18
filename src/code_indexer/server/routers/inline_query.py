@@ -795,6 +795,8 @@ def register_query_routes(
                 # repositories already established, round 4), never the
                 # possibly-absent request-level alias.
                 fts_repo_alias: Optional[str] = None
+                # ^ why composite errors are raised in hybrid too, not degraded; half an answer hides the failed member
+                composite_request = False
                 for repo in activated_repos:
                     # Construct path - different for global vs user repos
                     if repo.get("is_global"):
@@ -856,8 +858,13 @@ def register_query_routes(
                         )
                     if repo_path is None:
                         continue
+                    composite_request = (
+                        repo["user_alias"] == request.repository_alias
+                        and not repo.get("is_global")
+                        and bool(repo.get("is_composite"))
+                    )
                     fts_index_dir = repo_path / ".code-indexer" / "tantivy_index"
-                    if fts_index_dir.exists():
+                    if composite_request or fts_index_dir.exists():
                         fts_available = True
                         fts_repo_alias = repo.get("user_alias")
                         break
@@ -900,12 +907,14 @@ def register_query_routes(
                     from code_indexer.services.tantivy_index_manager import (
                         TantivyIndexManager,
                     )
+                    from ..query.composite_search import composite_fulltext_rows
                     from ..services.api_metrics_service import api_metrics_service
 
                     # Track FTS search at service layer (Story #4 AC2)
-                    api_metrics_service.increment_other_index_search(
-                        username=current_user.username
-                    )
+                    if not composite_request:
+                        api_metrics_service.increment_other_index_search(
+                            username=current_user.username
+                        )
 
                     # Bug #2111 / Story #2117: without an alias, the FTS
                     # search reads fts_repo_alias's index -- noted before it
@@ -919,11 +928,12 @@ def register_query_routes(
                     # This branch reads Tantivy directly, so it tracks the
                     # repository whose index is read (fts_repo_alias), never
                     # the request alias (None for an alias-less request).
+                    # ^ coupled composite reference is taken in path:src/code_indexer/server/query/semantic_query_manager.py:_perform_search
                     with track_activated_repo_query(
                         getattr(app.state, "query_tracker", None),
                         activated_repo_manager,
                         current_user.username,
-                        fts_repo_alias,
+                        None if composite_request else fts_repo_alias,
                     ):
                         # Story #1586 Finding 2: time this real Tantivy call
                         # and record cidx.fts.* in `finally` (success or
@@ -940,33 +950,41 @@ def register_query_routes(
                                     "repo_path is None despite FTS being available"
                                 )
 
-                            # Initialize Tantivy manager for first available repository
-                            tantivy_manager = TantivyIndexManager(
-                                repo_path / ".code-indexer" / "tantivy_index"
-                            )
-                            tantivy_manager.open_for_search()
+                            if composite_request:
+                                fts_raw_results = composite_fulltext_rows(
+                                    semantic_query_manager,
+                                    request,
+                                    current_user.username,
+                                    extension_deadline,
+                                )
+                            else:
+                                # Initialize Tantivy manager for first available repository
+                                tantivy_manager = TantivyIndexManager(
+                                    repo_path / ".code-indexer" / "tantivy_index"
+                                )
+                                tantivy_manager.open_for_search()
 
-                            from ..query.filtered_search import fts_filter_kwargs
+                                from ..query.filtered_search import fts_filter_kwargs
 
-                            # The filters come from the one shared builder
-                            # (Story #503 Phase 1 excludes, #2047
-                            # file_extensions under the request deadline); a
-                            # restricted catalog search runs per shown document.
-                            fts_raw_results = rest_fulltext_rows(
-                                tantivy_manager,
-                                request,
-                                fts_filter_kwargs(
-                                    language=request.language,
-                                    path_filter=request.path_filter,
-                                    exclude_language=request.exclude_language,
-                                    exclude_path=request.exclude_path,
-                                    file_extensions=request.file_extensions,
-                                    deadline=extension_deadline,
-                                ),
-                                request.repository_alias or fts_repo_alias,
-                                repo_path,
-                                current_user.username,
-                            )
+                                # The filters come from the one shared builder
+                                # (Story #503 Phase 1 excludes, #2047
+                                # file_extensions under the request deadline); a
+                                # restricted catalog search runs per shown document.
+                                fts_raw_results = rest_fulltext_rows(
+                                    tantivy_manager,
+                                    request,
+                                    fts_filter_kwargs(
+                                        language=request.language,
+                                        path_filter=request.path_filter,
+                                        exclude_language=request.exclude_language,
+                                        exclude_path=request.exclude_path,
+                                        file_extensions=request.file_extensions,
+                                        deadline=extension_deadline,
+                                    ),
+                                    request.repository_alias or fts_repo_alias,
+                                    repo_path,
+                                    current_user.username,
+                                )
 
                             # Convert to API response format
                             for result in fts_raw_results:
@@ -1002,7 +1020,7 @@ def register_query_routes(
                                 ),
                                 extra={"correlation_id": get_correlation_id()},
                             )
-                            if request.search_mode == "fts":
+                            if request.search_mode == "fts" or composite_request:
                                 raise HTTPException(
                                     status_code=status.HTTP_400_BAD_REQUEST,
                                     detail={
@@ -1030,7 +1048,7 @@ def register_query_routes(
                                 extra={"correlation_id": get_correlation_id()},
                                 exc_info=True,
                             )
-                            if request.search_mode == "fts":
+                            if request.search_mode == "fts" or composite_request:
                                 _fts_outcome = classify_search_error(e)
                                 raise HTTPException(
                                     status_code=(
@@ -1123,7 +1141,7 @@ def register_query_routes(
                             ),
                             exc_info=True,
                         )
-                        if search_mode_actual == "semantic":
+                        if search_mode_actual == "semantic" or composite_request:
                             raise
                         # Story #2117: the answer carries the FTS hits only;
                         # every repository the semantic half resolved failed

@@ -51,6 +51,7 @@ from code_indexer.server.services.search_embed_event_emit import (
 from code_indexer.server.telemetry.correlation_bridge import (
     get_current_correlation_id,
 )
+from code_indexer.storage.shared.id_mapping_cache import label_map_reads_unrecorded
 
 logger = logging.getLogger(__name__)
 
@@ -244,13 +245,15 @@ def _run_deep_fidelity_audit(
             return
 
         # Second HNSW search
-        second_ids, _ = hnsw_manager.query(
-            index=hnsw_index,
-            query_vector=second_vec,
-            collection_path=collection_path,
-            k=AUDIT_TOP_K,
-            ef=ef,
-        )
+        # ^ invariant telemetry read != search read; a recorded audit read => a healthy composite member fails; test:test_a_sampled_fidelity_audit_never_fails_a_healthy_search
+        with label_map_reads_unrecorded():
+            second_ids, _ = hnsw_manager.query(
+                index=hnsw_index,
+                query_vector=second_vec,
+                collection_path=collection_path,
+                k=AUDIT_TOP_K,
+                ef=ef,
+            )
 
         if not second_ids:
             logger.debug(

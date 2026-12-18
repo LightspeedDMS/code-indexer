@@ -37,6 +37,8 @@ if TYPE_CHECKING:
     # `# type: ignore` (which would silence unrelated real errors too).
     from fastapi import FastAPI
 
+    from ...storage.filesystem_vector_store import FilesystemVectorStore
+
 logger = logging.getLogger(__name__)
 
 # Sentinel: when hnsw_cache is this object, use the server-global _server_hnsw_cache.
@@ -151,6 +153,31 @@ def _report_target_skipped() -> None:
     from .searched_scope import note_target_skipped
 
     note_target_skipped()
+
+
+def _report_searched_index(
+    store: "FilesystemVectorStore",
+    collection_name: str,
+    *,
+    code_rows_found: bool,
+    multimodal_searched: bool,
+) -> None:
+    from code_indexer.storage.shared.id_mapping_cache import current_label_map_reads
+
+    from .searched_scope import note_searched_index
+    from .semantic_index_check import (
+        multimodal_indexes_can_answer,
+        semantic_index_can_answer,
+    )
+
+    reads = current_label_map_reads()
+
+    def can_answer() -> bool:
+        return (
+            code_rows_found or semantic_index_can_answer(store, collection_name, reads)
+        ) and (not multimodal_searched or multimodal_indexes_can_answer(store, reads))
+
+    note_searched_index(can_answer)
 
 
 def _get_golden_repos_dir() -> str:
@@ -680,6 +707,14 @@ class SemanticSearchService:
                         Tuple[List[Dict[str, Any]], Dict[str, Any]],
                         vector_store_client.search(**search_kwargs),
                     )
+                multimodal_searched = multimodal_service is not None
+                _report_searched_index(
+                    vector_store_client,
+                    collection_name,
+                    # ^ hazard merged rows can all come from the multimodal index => they prove nothing about the code index
+                    code_rows_found=bool(search_results) and not multimodal_searched,
+                    multimodal_searched=multimodal_searched,
+                )
             else:
                 # Backend: sequential execution with pre-computed embedding.
                 # #2047: this call cannot apply filter conditions -- refuse a

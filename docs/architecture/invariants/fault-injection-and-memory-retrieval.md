@@ -58,8 +58,8 @@ Operator guide: [Memory Retrieval](../../server/memory-retrieval.md).
 - Memory files are confined to the memories directory with `Path.relative_to()`; memory ids are validated.
 - A candidate that cannot be hydrated (unreadable, unparsable, whole file over 1 MiB, checked before parsing) is
   skipped with a WARNING; hydration reads at most `2 x min(limit, 100)` files, judges them with grants resolved
-  once per request, and never raises into the search. A composite repository embeds once per component
-  `cidx query` subprocess (not shared by the request memo).
+  once per request, and never raises into the search. The components of a composite repository are
+  searched in process and share the request embedding memo.
 - The returned `title` and `body` come from that one live read, after the grant re-check
   (`memory_retrieval_pipeline.compose_title_and_body`): the memory store keeps `summary`, `body` and `evidence` in
   the front matter and leaves the markdown section blank, so the markdown section alone is never the memory's text.

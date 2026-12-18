@@ -11,18 +11,12 @@ from code_indexer.server.logging_utils import format_error_log, get_log_extra
 from code_indexer.storage.filesystem_vector_store import LocalIndexNotFoundError
 from code_indexer.server.services.activated_index_store import serve_activated_index
 from code_indexer.utils.index_store import index_root
-from code_indexer.utils.content_availability import (
-    CONTENT_UNAVAILABLE_KEY,
-    CONTENT_UNAVAILABLE_MARKER,
-)
+from code_indexer.utils.content_availability import CONTENT_UNAVAILABLE_KEY
 
 import contextvars
 import json
 import logging
 import os
-import re
-import io
-import sys
 import time
 import uuid
 from pathlib import Path
@@ -69,8 +63,6 @@ from ..startup.search_backend_wiring import (
     active_search_backend,
 )
 from ...search.query import SearchResult
-from ...proxy.config_manager import ProxyConfigManager
-from ...proxy.cli_integration import _execute_query
 
 logger = logging.getLogger(__name__)
 
@@ -114,6 +106,15 @@ class SearchRepositoryNotFoundError(SearchRequestError):
         self.alias = alias
 
 
+# ^ coupled path:src/code_indexer/server/services/search_event_outcomes.py:_is_rejection_error; recorded as a failed search
+class CompositeMemberError(SearchRequestError):
+    pass
+
+
+class InvalidFullTextQueryError(SemanticQueryError):
+    pass
+
+
 class QueryBudgetExceeded(Exception):
     """Raised when the query latency budget is exhausted (Bug #678)."""
 
@@ -127,7 +128,8 @@ class QueryResult:
     For composite repositories:
         - repository_alias: The composite repository name (parent)
         - source_repo: Which component repo this result came from
-        - file_path: Relative path within source_repo
+        - file_path: Path within source_repo, prefixed with the member name
+          (<source_repo>/<path>)
 
     For single repositories:
         - repository_alias: The repository name
@@ -796,43 +798,15 @@ class SemanticQueryManager:
         file_extensions: Optional[List[str]] = None,
         **kwargs,
     ) -> List[QueryResult]:
-        """
-        Search a composite repository using CLI's _execute_query.
-
-        This is a thin wrapper around the CLI's existing parallel query
-        execution infrastructure. It converts server parameters to CLI args,
-        calls _execute_query, and parses the output.
-
-        Args:
-            repo_path: Path to the composite repository
-            query: Query text
-            limit: Maximum results to return
-            min_score: Minimum similarity score threshold
-            file_extensions: List of file extensions to filter results
-            **kwargs: Additional keyword arguments (language, path, accuracy)
-
-        Returns:
-            List of QueryResult objects from all subrepos
-
-        Raises:
-            Exception: If CLI execution or parsing fails
-        """
-        self.logger.debug(
-            f"Composite repository search for {repo_path} using CLI integration",
-            extra={"correlation_id": get_correlation_id()},
-        )
-
-        # Execute query using CLI integration
-        return self._execute_cli_query(
-            repo_path=repo_path,
-            query=query,
-            limit=limit,
-            min_score=min_score,
-            language=kwargs.get("language"),
-            path=kwargs.get("path_filter"),
-            accuracy=kwargs.get("accuracy"),
-            exclude_language=kwargs.get("exclude_language"),
-            exclude_path=kwargs.get("exclude_path"),
+        return self._search_single_repository(
+            str(repo_path),
+            repo_path.name,
+            query,
+            limit,
+            min_score,
+            file_extensions,
+            is_composite=True,
+            **kwargs,
         )
 
     def query_user_repositories(
@@ -1117,7 +1091,7 @@ class SemanticQueryManager:
             execution_time_ms = int((time.time() - start_time) * 1000)
             timeout_occurred = True
             raise SemanticQueryError(f"Query timed out: {str(e)}") from e
-        except SearchRequestError:
+        except (SearchRequestError, SearchFailedError):
             # A rejected request keeps its type: never a server failure.
             execution_time_ms = int((time.time() - start_time) * 1000)
             raise
@@ -1456,6 +1430,7 @@ class SemanticQueryManager:
 
         all_results: List[QueryResult] = []
         repo_errors: List[str] = []
+        last_failure: Optional[BaseException] = None
         # Bug #1767: repo aliases whose search failed, paired 1:1 with
         # repo_errors -- used to surface a partial-failure indicator
         # (which repo(s), not just the raw error text) to the caller
@@ -1511,7 +1486,9 @@ class SemanticQueryManager:
         for repo_index, repo_info in enumerate(user_repos):
             # #2047: no repository search STARTS after the request's budget
             # (a running one finishes); the short answer is logged.
-            if extension_budget_spent(extension_deadline):
+            # ^ why let a lone composite through; its member loop raises a timeout => never an empty success
+            lone_composite = len(user_repos) == 1 and repo_info.get("is_composite")
+            if extension_budget_spent(extension_deadline) and not lone_composite:
                 logger.info(
                     "file_extensions search time budget ran out: %d of %d "
                     "repositories not searched",
@@ -1651,6 +1628,7 @@ class SemanticQueryManager:
                             golden_repo_alias=golden_repo_alias_for_temporal,
                             activation_id=activation_id,
                             _effective_strategy_out=_strat_out,
+                            is_composite=bool(repo_info.get("is_composite")),
                             **_request_kwargs,
                         ),
                         username=username,
@@ -1699,7 +1677,10 @@ class SemanticQueryManager:
                 if isinstance(e, SearchParameterError):
                     raise
                 # If it's a timeout or other critical error from one repo, propagate it
-                if isinstance(e, TimeoutError) or "timeout" in str(e).lower():
+                if isinstance(e, TimeoutError) or (
+                    not isinstance(e, (CompositeMemberError, SearchFailedError))
+                    and "timeout" in str(e).lower()
+                ):
                     raise TimeoutError(
                         f"Query timed out while searching repository {repo_info['user_alias']}: {str(e)}"
                     )
@@ -1714,12 +1695,15 @@ class SemanticQueryManager:
                     extra=get_log_extra("QUERY-MIGRATE-006"),
                 )
                 repo_errors.append(str(e))
+                last_failure = e
                 failed_repo_aliases.append(repo_info["user_alias"])
                 continue
 
         # If ALL repos failed and we got zero results, propagate the error
         # instead of silently returning empty results
         if not all_results and repo_errors:
+            if isinstance(last_failure, (CompositeMemberError, SearchFailedError)):
+                raise last_failure
             raise Exception(repo_errors[-1])
 
         # Bug #1767: a PARTIAL failure (some repos succeeded, at least one
@@ -1952,6 +1936,8 @@ class SemanticQueryManager:
         _provider_completeness_out: Optional[Dict[str, Any]] = None,
         # #2047: the request-wide time budget for extension over-fetch.
         extension_deadline: Optional[float] = None,
+        is_composite: bool = False,
+        is_composite_member: bool = False,
     ) -> List[QueryResult]:
         """
         Search a single repository using the appropriate search service.
@@ -1965,9 +1951,8 @@ class SemanticQueryManager:
         uses TemporalSearchService; returns empty list with error if temporal
         index not available.
 
-        For composite repositories (proxy_mode=true), delegates to CLI integration
-        which supports all filter parameters (language, exclude_language, path_filter,
-        exclude_path, accuracy).
+        For composite repositories (proxy_mode=true), searches every member with
+        this same method and merges the rows (composite_search.py).
 
         For regular repositories, uses SemanticSearchService with post-search filtering
         for file_extensions and min_score.
@@ -2045,7 +2030,52 @@ class SemanticQueryManager:
         if extension_deadline is None:
             extension_deadline = extension_overfetch_deadline(file_extensions)
 
-        # Story #593: Handle SPECIFIC strategy routing before composite check
+        # ^ order composite members before strategy routing; a provider search of the composite root => empty success
+        config_error: Optional[Exception] = None
+        if not is_composite:
+            try:
+                is_composite = self._is_composite_repository(Path(repo_path))
+            except Exception as e:
+                # ^ order unusable config of an ordinary repository raises in the primary search below, after the provider strategies
+                config_error = e
+        if is_composite:
+            from .composite_search import search_composite_members
+
+            return search_composite_members(
+                self._search_single_repository,
+                Path(repo_path),
+                repository_alias,
+                is_composite=self._is_composite_repository,
+                temporal=any(
+                    [time_range, time_range_all, at_commit]
+                    + [diff_type, author, chunk_type]
+                ),
+                limit=limit,
+                search_mode=search_mode,
+                query_text=query_text,
+                min_score=min_score,
+                file_extensions=file_extensions,
+                language=language,
+                exclude_language=exclude_language,
+                path_filter=path_filter,
+                exclude_path=exclude_path,
+                accuracy=accuracy,
+                case_sensitive=case_sensitive,
+                fuzzy=fuzzy,
+                edit_distance=edit_distance,
+                snippet_lines=snippet_lines,
+                regex=regex,
+                query_strategy=query_strategy,
+                score_fusion=score_fusion,
+                preferred_provider=preferred_provider,
+                precomputed_query_vector=precomputed_query_vector,
+                no_embedding_cache_shortcut=no_embedding_cache_shortcut,
+                activation_id=activation_id,
+                extension_deadline=extension_deadline,
+                _effective_strategy_out=_effective_strategy_out,
+            )
+
+        # Story #593: Handle SPECIFIC strategy routing
         if query_strategy == "specific" or preferred_provider:
             if not preferred_provider:
                 raise SearchParameterError(
@@ -2682,47 +2712,9 @@ class SemanticQueryManager:
             return all_results[:limit]
 
         try:
-            # Check if this is a composite repository
+            if config_error is not None:
+                raise config_error
             repo_path_obj = Path(repo_path)
-            if self._is_composite_repository(repo_path_obj):
-                # Story #1461 salvage item 5 (anti-fallback / anti-silent-
-                # failure): the composite CLI path (_execute_cli_query /
-                # _build_cli_args) has no wiring for time_range/
-                # time_range_all/at_commit -- silently dropping the time
-                # filter while honoring other filters would return HTTP 200
-                # with non-temporal results and no error. Reject the WHOLE
-                # temporal request explicitly instead of partially honoring
-                # it.
-                if time_range or time_range_all or at_commit:
-                    raise SearchRequestError(
-                        "Temporal queries are not supported for composite repositories"
-                    )
-                # Use CLI integration for composite repos (supports all filters)
-                self.logger.debug(
-                    f"Composite repository detected: {repo_path}. Using CLI integration for search.",
-                    extra={"correlation_id": get_correlation_id()},
-                )
-                return self._execute_cli_query(
-                    repo_path=repo_path_obj,
-                    query=query_text,
-                    limit=limit,
-                    min_score=min_score,
-                    language=language,
-                    path=path_filter,
-                    accuracy=accuracy,
-                    exclude_language=exclude_language,
-                    exclude_path=exclude_path,
-                    # FTS-specific parameters (Story #503 Phase 2)
-                    case_sensitive=case_sensitive,
-                    fuzzy=fuzzy,
-                    edit_distance=edit_distance,
-                    snippet_lines=snippet_lines,
-                    regex=regex,
-                    # Temporal filtering parameters (Story #503 Phase 3)
-                    diff_type=diff_type,
-                    author=author,
-                    chunk_type=chunk_type,
-                )
 
             # TEMPORAL QUERY HANDLING (Story #446)
             # Check if temporal parameters are present
@@ -2786,6 +2778,7 @@ class SemanticQueryManager:
                     # #2047: pushed down into Tantivy (fills the limit).
                     file_extensions=file_extensions,
                     deadline=extension_deadline,
+                    raise_on_failure=is_composite_member,
                 )
 
                 if search_mode == "fts":
@@ -2943,325 +2936,6 @@ class SemanticQueryManager:
                     content_unavailable=search_item.content_unavailable,
                 )
             )
-        return results
-
-    def _build_cli_args(
-        self,
-        query: str,
-        limit: int,
-        min_score: Optional[float] = None,
-        language: Optional[str] = None,
-        path: Optional[str] = None,
-        accuracy: Optional[str] = None,
-        exclude_language: Optional[str] = None,
-        exclude_path: Optional[str] = None,
-        # FTS-specific parameters (Story #503 Phase 2)
-        case_sensitive: bool = False,
-        fuzzy: bool = False,
-        edit_distance: int = 0,
-        snippet_lines: int = 5,
-        regex: bool = False,
-        # Temporal filtering parameters (Story #503 Phase 3)
-        diff_type: Optional[Union[str, List[str]]] = None,
-        author: Optional[str] = None,
-        chunk_type: Optional[str] = None,
-    ) -> List[str]:
-        """
-        Convert server parameters to CLI args format.
-
-        Args:
-            query: Query text
-            limit: Result limit
-            min_score: Minimum score threshold
-            language: Programming language filter
-            path: Path pattern filter
-            accuracy: Accuracy level (fast, balanced, high)
-            exclude_language: Exclude specified language
-            exclude_path: Exclude path pattern
-            case_sensitive: Enable case-sensitive FTS matching
-            fuzzy: Enable fuzzy matching
-            edit_distance: Fuzzy match tolerance 0-3
-            snippet_lines: Context lines around FTS matches 0-50
-            regex: Interpret query as regex pattern
-
-        Returns:
-            List of CLI arguments
-        """
-        args = ["query", query]
-
-        # Always set quiet mode for parsing
-        args.append("--quiet")
-
-        # Add limit
-        args.extend(["--limit", str(limit)])
-
-        # Add optional parameters
-        if min_score is not None:
-            args.extend(["--min-score", str(min_score)])
-
-        if language is not None:
-            args.extend(["--language", language])
-
-        if path is not None:
-            args.extend(["--path", path])
-
-        if accuracy is not None:
-            args.extend(["--accuracy", accuracy])
-
-        if exclude_language is not None:
-            args.extend(["--exclude-language", exclude_language])
-
-        if exclude_path is not None:
-            args.extend(["--exclude-path", exclude_path])
-
-        # FTS-specific parameters (Story #503 Phase 2)
-        if case_sensitive:
-            args.append("--case-sensitive")
-
-        if fuzzy:
-            args.append("--fuzzy")
-
-        if edit_distance > 0:
-            args.extend(["--edit-distance", str(edit_distance)])
-
-        if snippet_lines != 5:  # Only add if different from default
-            args.extend(["--snippet-lines", str(snippet_lines)])
-
-        if regex:
-            args.append("--regex")
-
-        # Temporal filtering parameters (Story #503 Phase 3)
-        if diff_type is not None:
-            # Handle diff_type: can be string, array, or comma-separated string
-            if isinstance(diff_type, list):
-                # Array: add --diff-type flag for each value
-                for dt in diff_type:
-                    args.extend(["--diff-type", dt])
-            elif isinstance(diff_type, str):
-                # String: check if comma-separated, split and add multiple flags
-                if "," in diff_type:
-                    for dt in diff_type.split(","):
-                        args.extend(["--diff-type", dt.strip()])
-                else:
-                    # Single value
-                    args.extend(["--diff-type", diff_type])
-
-        if author is not None:
-            args.extend(["--author", author])
-
-        if chunk_type is not None:
-            args.extend(["--chunk-type", chunk_type])
-
-        # each member directory on this pod holds index state only
-        # when the repositories are delegated; the child then asks git-service for
-        # its branch filter and the content backend for staleness. Nothing is
-        # stamped under the local backends (the command line is unchanged).
-        from code_indexer.server.utils.index_command_layout import (
-            server_backend_args,
-        )
-
-        args.extend(server_backend_args())
-
-        return args
-
-    def _execute_cli_query(
-        self,
-        repo_path: Path,
-        query: str,
-        limit: int,
-        min_score: Optional[float] = None,
-        language: Optional[str] = None,
-        path: Optional[str] = None,
-        accuracy: Optional[str] = None,
-        exclude_language: Optional[str] = None,
-        exclude_path: Optional[str] = None,
-        # FTS-specific parameters (Story #503 Phase 2)
-        case_sensitive: bool = False,
-        fuzzy: bool = False,
-        edit_distance: int = 0,
-        snippet_lines: int = 5,
-        regex: bool = False,
-        # Temporal filtering parameters (Story #503 Phase 3)
-        diff_type: Optional[Union[str, List[str]]] = None,
-        author: Optional[str] = None,
-        chunk_type: Optional[str] = None,
-    ) -> List[QueryResult]:
-        """
-        Execute CLI query and parse results.
-
-        This is a thin wrapper that:
-        1. Loads ProxyConfigManager to get repository paths
-        2. Converts parameters to CLI args
-        3. Calls _execute_query from CLI
-        4. Captures stdout and parses results
-        5. Updates repository_alias to composite repo name
-
-        Args:
-            repo_path: Path to composite repository
-            query: Query text
-            limit: Result limit
-            min_score: Score threshold
-            language: Language filter
-            path: Path filter
-            accuracy: Accuracy level
-            exclude_language: Exclude specified language
-            exclude_path: Exclude path pattern
-
-        Returns:
-            List of QueryResult objects with:
-                - repository_alias: Composite repo name (from repo_path)
-                - source_repo: Component repo name (from file path)
-
-        Raises:
-            Exception: If ProxyConfigManager fails or CLI execution fails
-        """
-        # Load proxy configuration to get repository paths
-        proxy_config_manager = ProxyConfigManager(repo_path)
-        config = proxy_config_manager.load_config()
-        discovered_repos = config.discovered_repos
-
-        # Convert relative paths to absolute paths
-        repo_paths = [str(repo_path / repo) for repo in discovered_repos]
-
-        # Build CLI args
-        args = self._build_cli_args(
-            query=query,
-            limit=limit,
-            min_score=min_score,
-            language=language,
-            path=path,
-            accuracy=accuracy,
-            exclude_language=exclude_language,
-            exclude_path=exclude_path,
-            # FTS-specific parameters (Story #503 Phase 2)
-            case_sensitive=case_sensitive,
-            fuzzy=fuzzy,
-            edit_distance=edit_distance,
-            snippet_lines=snippet_lines,
-            regex=regex,
-            # Temporal filtering parameters (Story #503 Phase 3)
-            diff_type=diff_type,
-            author=author,
-            chunk_type=chunk_type,
-        )
-
-        # Capture stdout
-        old_stdout = sys.stdout
-        sys.stdout = captured_output = io.StringIO()
-
-        try:
-            # Execute CLI query (this handles parallel execution, aggregation, etc.)
-            _execute_query(args, repo_paths)
-
-            # Get captured output
-            cli_output = captured_output.getvalue()
-
-        finally:
-            # Restore stdout
-            sys.stdout = old_stdout
-
-        # Parse CLI output to QueryResult objects
-        results = self._parse_cli_output(cli_output, repo_path)
-
-        # Override repository_alias with composite repo name
-        # (parser sets it to source_repo by default)
-        composite_repo_name = repo_path.name
-        for result in results:
-            result.repository_alias = composite_repo_name
-
-        return results
-
-    def _parse_cli_output(self, cli_output: str, repo_path: Path) -> List[QueryResult]:
-        """
-        Parse CLI quiet mode output to QueryResult objects.
-
-        CLI quiet mode format (from QueryResultAggregator):
-            score path:line_range
-              line_num: code
-              line_num: code
-
-            score path:line_range
-              line_num: code
-
-        For composite repositories, file_path includes subrepo prefix: "repo1/auth.py"
-        For single repositories, file_path is just the path: "auth.py"
-
-        Args:
-            cli_output: CLI stdout output in quiet mode
-            repo_path: Repository root path (used to determine composite repo name)
-
-        Returns:
-            List of QueryResult objects with source_repo populated for composite repos
-        """
-        if not cli_output or not cli_output.strip():
-            return []
-
-        results = []
-        lines = cli_output.strip().split("\n")
-        i = 0
-
-        while i < len(lines):
-            line = lines[i]
-
-            # Skip empty lines
-            if not line.strip():
-                i += 1
-                continue
-
-            # Parse result header: "score path:line_range"
-            # Example: "0.95 repo1/auth.py:10-20" (composite)
-            # Example: "0.95 auth.py:10-20" (single)
-            header_match = re.match(r"^([\d.]+)\s+(.+):(\d+)-(\d+)\s*$", line)
-
-            if header_match:
-                score = float(header_match.group(1))
-                file_path = header_match.group(2)
-                line_start = int(header_match.group(3))
-                # line_end is part of the match but not used in QueryResult
-                # (stored in code_snippet instead)
-
-                # Extract source_repo from file path for composite repos
-                # Format: "repo1/auth.py" -> source_repo is "repo1"
-                # Format: "auth.py" -> source_repo is None (single repo)
-                if "/" in file_path:
-                    source_repo = file_path.split("/")[0]
-                else:
-                    source_repo = None
-
-                # repository_alias will be set by calling context (search_composite)
-                # For now, use source_repo as placeholder (will be updated by caller)
-                repo_alias = source_repo if source_repo else repo_path.name
-
-                # Collect code snippet lines
-                code_lines = []
-                i += 1
-
-                # Read indented code lines
-                while i < len(lines) and lines[i].startswith("  "):
-                    code_lines.append(lines[i])
-                    i += 1
-
-                # Combine code snippet
-                code_snippet = "\n".join(code_lines) if code_lines else ""
-                # Bug #1991: the CLI prints a marker for unreadable content.
-                unavailable = code_snippet.strip() == CONTENT_UNAVAILABLE_MARKER
-
-                # Create QueryResult with source_repo populated
-                result = QueryResult(
-                    file_path=file_path,
-                    line_number=line_start,
-                    code_snippet="" if unavailable else code_snippet,
-                    similarity_score=score,
-                    repository_alias=repo_alias,
-                    source_repo=source_repo,  # NEW: Extract from file path
-                    content_unavailable=unavailable,
-                )
-                results.append(result)
-
-            else:
-                # Non-matching line, skip it
-                i += 1
-
         return results
 
     def _resolve_temporal_index_dir(
@@ -3536,6 +3210,7 @@ class SemanticQueryManager:
         regex: bool = False,
         file_extensions: Optional[List[str]] = None,
         deadline: Optional[float] = None,
+        raise_on_failure: bool = False,
     ) -> List[QueryResult]:
         """
         Execute FTS search using TantivyIndexManager.
@@ -3560,6 +3235,8 @@ class SemanticQueryManager:
             file_extensions: #2047 extension filter, pushed down into Tantivy
             deadline: #2047 request-wide time budget for the extension
                 refetch (a time.monotonic() reading, shared by every repo)
+            raise_on_failure: Raise a failing index read (a timeout as
+                TimeoutError) instead of returning no results
 
         Returns:
             List of QueryResult objects from FTS search
@@ -3602,7 +3279,10 @@ class SemanticQueryManager:
 
         try:
             # Import TantivyIndexManager (lazy import to avoid startup overhead)
-            from ...services.tantivy_index_manager import TantivyIndexManager
+            from ...services.tantivy_index_manager import (
+                FullTextQueryError,
+                TantivyIndexManager,
+            )
 
             # Initialize Tantivy manager
             tantivy_manager = TantivyIndexManager(fts_index_dir)
@@ -3622,6 +3302,7 @@ class SemanticQueryManager:
                 snippet_lines=snippet_lines,
                 limit=limit,
                 use_regex=regex,
+                raise_on_failure=raise_on_failure,
                 **fts_filter_kwargs(
                     language=language,
                     path_filter=path_filter,
@@ -3658,7 +3339,14 @@ class SemanticQueryManager:
                 ),
                 extra=get_log_extra("QUERY-MIGRATE-012"),
             )
-            raise SemanticQueryError(f"FTS search failed: {str(e)}")
+            if raise_on_failure and isinstance(e, TimeoutError):
+                raise
+            failure = (
+                InvalidFullTextQueryError
+                if isinstance(e, FullTextQueryError)
+                else SemanticQueryError
+            )
+            raise failure(f"FTS search failed: {str(e)}") from e
 
     def _merge_hybrid_results(
         self,

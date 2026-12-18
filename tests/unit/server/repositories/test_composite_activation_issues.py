@@ -15,7 +15,7 @@ import os
 import shutil
 import tempfile
 from pathlib import Path
-from unittest.mock import MagicMock, patch
+from unittest.mock import MagicMock
 
 import pytest
 
@@ -372,92 +372,6 @@ class TestIssue3QueryExecutionAnomaly:
     Root Cause: Query routing not correctly identifying composite repos
                 (likely due to empty discovered_repos from Issue #1).
     """
-
-    def test_composite_query_searches_only_component_repos(
-        self, activated_repo_manager, temp_data_dir
-    ):
-        """
-        Test that querying composite repo searches only component repos.
-
-        This test will FAIL initially because:
-        1. discovered_repos is empty (Issue #1)
-        2. Query routing falls back to searching all user repos
-
-        Expected behavior:
-        - Query should detect composite repository
-        - Search only the 2 component repos: click, hello-world-test
-        - repositories_searched should be 2, not 19
-        """
-        # Import SemanticQueryManager here to avoid circular imports
-        from code_indexer.server.query.semantic_query_manager import (
-            SemanticQueryManager,
-        )
-
-        # Create query manager
-        query_manager = SemanticQueryManager(
-            data_dir=temp_data_dir, activated_repo_manager=activated_repo_manager
-        )
-
-        # Activate composite repository
-        activated_repo_manager._do_activate_composite_repository(
-            username="testuser",
-            golden_repo_aliases=["click", "hello-world-test"],
-            user_alias="composite-test",
-        )
-
-        # Get composite repo path
-        composite_path = (
-            Path(temp_data_dir) / "activated-repos" / "testuser" / "composite-test"
-        )
-
-        # Check if repository is detected as composite
-        is_composite = query_manager._is_composite_repository(composite_path)
-        assert is_composite is True, (
-            "Composite repository should be detected by query manager"
-        )
-
-        # Mock ProxyConfigManager to return component repos
-        with patch(
-            "code_indexer.server.query.semantic_query_manager.ProxyConfigManager"
-        ) as mock_proxy:
-            # Mock config loading
-            mock_config = MagicMock()
-            mock_config.discovered_repos = ["click", "hello-world-test"]
-            mock_proxy.return_value.load_config.return_value = mock_config
-
-            # Mock _execute_query to track which repos are searched
-            with patch(
-                "code_indexer.server.query.semantic_query_manager._execute_query"
-            ) as mock_execute:
-                mock_execute.return_value = None  # No output
-
-                # Execute query. search_composite is a synchronous method
-                # (a thin wrapper over CLI's _execute_cli_query), not a
-                # coroutine -- call it directly.
-                query_manager.search_composite(
-                    repo_path=composite_path, query="authentication", limit=10
-                )
-
-                # Verify _execute_query was called
-                assert mock_execute.called, "CLI query should be executed"
-
-                # Verify it was called with correct repo paths
-                call_args = mock_execute.call_args
-                repo_paths = call_args[0][1]  # Second positional arg is repo_paths
-
-                # CRITICAL ASSERTION: Should search only 2 component repos
-                assert len(repo_paths) == 2, (
-                    f"Should search 2 component repos, got {len(repo_paths)}"
-                )
-
-                # Verify repo paths are correct
-                expected_paths = [
-                    str(composite_path / "click"),
-                    str(composite_path / "hello-world-test"),
-                ]
-                assert set(repo_paths) == set(expected_paths), (
-                    f"Should search component repos, got {repo_paths}"
-                )
 
     def test_composite_repo_metadata_includes_correct_discovered_repos(
         self, activated_repo_manager, temp_data_dir
