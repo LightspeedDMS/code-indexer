@@ -206,9 +206,12 @@ routing and searches each member in process, one after another, with the same si
 - **Members.** A member must be a plain directory name (`composite_content.plain_member_names`) and not a composite
   itself; on local storage it must also pass `ProxyConfigManager.validate_repositories` and resolve to a path inside the
   composite. Under a delegated content backend these two checks are skipped, because the member's files are not on the
-  pod. Discovery also lists an indexed directory inside a member (`<member>/<dir>`); it is not searched on its own,
-  because it belongs to that member. Its files are found through the member's index, unless the member excludes them
-  (for example in `.gitignore`). Any other entry that is not a plain name fails the search.
+  pod. Discovery also lists an indexed directory inside a member (`<member>/<dir>`, such as the member's SCIP index
+  directory `<member>/.code-indexer/scip`); it is not searched on its own, because it belongs to that member, and it is
+  skipped without a log entry (`composite_content.is_or_is_inside_a_member`, the one rule for every member list). Its
+  files are found through the member's index, unless the member excludes them (for example in `.gitignore`). Any other
+  entry that is not a plain name is logged and fails the search; that includes a nested entry containing a backslash,
+  which earlier releases logged and ignored.
 
 Known limits (the search succeeds with fewer or no rows unless stated):
 

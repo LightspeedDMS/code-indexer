@@ -769,31 +769,48 @@ def test_a_member_that_is_not_a_repository_inside_the_composite_is_refused(
     assert "/" not in str(refused.value)
 
 
-def test_a_nested_indexed_directory_belongs_to_its_member(env, tmp_path) -> None:
+@pytest.mark.parametrize("nested", ["packages/inner", ".code-indexer/scip"])
+def test_a_nested_indexed_directory_belongs_to_its_member(
+    env, tmp_path, caplog, nested
+) -> None:
     _, shared = env
     composite = _compose(tmp_path, shared / "alpha")
-    shutil.copytree(shared / "alpha", composite / "alpha" / "packages" / "inner")
+    shutil.copytree(shared / "alpha", composite / "alpha" / nested)
     proxy = ProxyConfigManager(composite)
     proxy.refresh_repositories()
-    assert proxy.get_repositories() == ["alpha", "alpha/packages/inner", "beta"]
+    assert proxy.get_repositories() == ["alpha", f"alpha/{nested}", "beta"]
 
-    rows = _search(composite, tmp_path)
+    with caplog.at_level("WARNING"):
+        rows = _search(composite, tmp_path)
 
     assert [r.file_path for r in rows] == _expected(composite, "semantic", ["js"])
     assert {r.source_repo for r in rows} == set(MEMBERS)
+    assert not [r for r in caplog.records if "not a plain name" in r.getMessage()]
 
 
 @pytest.mark.parametrize(
-    "entry", ["alpha/../beta", "alpha/./src", "alpha//src", "alpha/", "other/src"]
+    "entry",
+    [
+        "alpha/../beta",
+        "alpha/./src",
+        "alpha//src",
+        "alpha/",
+        "other/src",
+        "alpha/..\\beta",
+        "alpha/x\\y",
+    ],
 )
-def test_a_malformed_nested_entry_is_refused(env, tmp_path, entry) -> None:
+def test_a_malformed_nested_entry_is_refused(env, tmp_path, caplog, entry) -> None:
     _, shared = env
     composite = _compose(tmp_path, shared / "alpha")
     ProxyConfigManager(composite).set_repositories([*MEMBERS, entry])
 
-    with pytest.raises(SearchRequestError, match="not a plain name") as refused:
-        _search(composite, tmp_path)
+    with caplog.at_level("WARNING"):
+        with pytest.raises(SearchRequestError, match="not a plain name") as refused:
+            _search(composite, tmp_path)
 
+    warned = [r for r in caplog.records if "not a plain name" in r.getMessage()]
+    assert len(warned) == 1 and warned[0].levelname == "WARNING"
     assert "/" not in str(refused.value)
 
 

@@ -3133,7 +3133,8 @@ class ActivatedRepoManager:
         (no config, or the config of a single, non-proxy copy).
 
         A member name that is not one plain path component is skipped (and
-        logged): removal must never reach outside the composite's directory.
+        logged, unless it lies inside a listed member): removal must never
+        reach outside the composite's directory.
         """
         config_file = index_root(composite_path) / "config.json"
         try:

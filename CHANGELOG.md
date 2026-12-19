@@ -7,6 +7,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed
+
+- Server: composite search no longer logs a "not a plain name" warning for each indexed directory inside a member (such as the member's SCIP index directory); a member entry that is not safe is still refused and logged, and an entry containing a backslash now fails the search too (it was logged and ignored before).
+
 ## [12.112.0] - 2026-12-18
 
 ### Fixed

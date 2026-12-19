@@ -18,7 +18,7 @@ from __future__ import annotations
 import logging
 from datetime import datetime
 from pathlib import Path
-from typing import Iterable, List, Optional, Tuple, Union
+from typing import Collection, Iterable, List, Optional, Tuple, Union
 
 from code_indexer.server.services.file_service import (
     ContentSeamSource,
@@ -55,21 +55,33 @@ def plain_member_names(members: Iterable[object], composite_path: object) -> Lis
     """*members* that are one plain path component, in order.
 
     A member name joins onto the composite's path; anything else (``..``, a
-    separator, empty) would reach outside the composite, so it is skipped and
-    logged rather than used.
+    separator, empty) would reach outside the composite, so it is skipped
+    rather than used, and logged unless it lies inside a listed member.
     """
-    safe: List[str] = []
-    for member in members:
-        name = str(member)
-        if name in ("", ".", "..") or "/" in name or "\\" in name:
+    listed = [str(member) for member in members]
+    safe = [
+        name
+        for name in listed
+        if name not in ("", ".", "..") and "/" not in name and "\\" not in name
+    ]
+    safe_set = set(safe)
+    for name in listed:
+        if name not in safe_set and not is_or_is_inside_a_member(name, safe_set):
             logger.warning(
                 "Skipping composite member %r of %s: not a plain name",
                 name,
                 composite_path,
             )
-            continue
-        safe.append(name)
     return safe
+
+
+def is_or_is_inside_a_member(entry: str, names: Collection[str]) -> bool:
+    # ^ external ProxyInitializer.discover_repositories also lists an indexed directory inside a member; the member's own index covers it
+    # ^ security split the raw text, not Path.parts; Path drops "." and empty parts
+    if "\\" in entry:
+        return False
+    parts = entry.split("/")
+    return parts[0] in names and not {"", ".", ".."}.intersection(parts)
 
 
 def member_entries(

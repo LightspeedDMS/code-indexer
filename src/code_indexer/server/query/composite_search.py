@@ -10,7 +10,11 @@ from ...storage.shared.id_mapping_cache import recording_label_map_reads
 from ..models.query import SemanticQueryRequest
 from ..repositories.activated_repo_manager import ActivatedRepoError
 from ..services.cidx_meta_access.catalog_fulltext import InvalidFTSQuery
-from ..services.composite_content import composite_seam_source, plain_member_names
+from ..services.composite_content import (
+    composite_seam_source,
+    is_or_is_inside_a_member,
+    plain_member_names,
+)
 from ..services.searched_scope import TargetOutcome, searching_target
 from .filtered_search import extension_budget_spent
 from .semantic_query_manager import (
@@ -169,7 +173,7 @@ def _members(
         )
     # ^ security rejected name may be a disk path => logged by plain_member_names, never in the error text
     names = plain_member_names(listed, composite_path)
-    if not all(_is_or_is_inside_a_member(entry, names) for entry in listed):
+    if not all(is_or_is_inside_a_member(entry, names) for entry in listed):
         raise CompositeMemberError(
             f"Composite repository '{repository_alias}' lists a member that is "
             "not a plain name"
@@ -199,13 +203,6 @@ def _members(
             )
         members.append((member, member_path))
     return members
-
-
-def _is_or_is_inside_a_member(entry: str, names: List[str]) -> bool:
-    # ^ external ProxyInitializer.discover_repositories also lists an indexed directory inside a member; the member's own index covers it
-    # ^ security split the raw text, not Path.parts; Path drops "." and empty parts
-    parts = entry.split("/")
-    return parts[0] in names and not {"", ".", ".."}.intersection(parts)
 
 
 def _search_one(
