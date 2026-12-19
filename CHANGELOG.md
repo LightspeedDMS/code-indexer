@@ -7,6 +7,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [12.113.0] - 2026-12-19
+
+### Upgrade notes
+
+- Cluster deployments with CoW storage: upgrade cow-storage-daemon to 0.4.0 before or with this release. Deleting a repository releases its clones through the daemon's conditional release route; with an older daemon the deletion fails with nothing moved, and completes when retried after the daemon upgrade.
+- REST `/api/query` with `async_query` now refuses, with 400 naming every field, the request fields it cannot apply; it previously ignored them.
+- No new settings and no manual steps.
+
 ### Fixed
 
 - Server: REST `/api/query` with `async_query` applies every filter of the request, running the same search, reranking and result shaping as the synchronous semantic search (which now also applies `path_filter`), or refuses with HTTP 400 naming every field it cannot apply (a non-semantic `search_mode`, temporal parameters including `temporal_embedder`, `exclude_patterns`, `aggregation_mode`, full-text options); it previously dropped every filter except `file_extensions`. The job result is truncated when it is read, so large rows keep their preview and every read gets a fresh handle.
