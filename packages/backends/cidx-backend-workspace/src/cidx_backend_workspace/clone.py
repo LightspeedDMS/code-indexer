@@ -36,9 +36,10 @@ import re
 import shutil
 import subprocess
 import time
+from dataclasses import dataclass
 from pathlib import Path
 from types import ModuleType
-from typing import TYPE_CHECKING, Callable, List, Optional, Tuple
+from typing import TYPE_CHECKING, Callable, List, NoReturn, Optional, Tuple
 
 from cidx_sdk.seams.clone import (
     RETRYABLE_DELETE_ERRNOS,
@@ -61,6 +62,48 @@ if TYPE_CHECKING:
     from requests import Response
 
 logger = logging.getLogger(__name__)
+
+
+class CloneRegistrationConflictError(CloneDestinationExistsError):
+    # ^ security text names no path and no identity; the row may be another user's (#2430)
+    def __init__(self) -> None:
+        super().__init__(
+            "The clone registration for this copy changed or belongs to another "
+            "copy; it was left in place"
+        )
+
+
+class CloneRegistrationChangedError(CloneRegistrationConflictError):
+    # ^ invariant a release answered CLONE_REGISTRATION_CHANGED; never skipped as an unrelated foreign row (#2430)
+    pass
+
+
+@dataclass(frozen=True)
+class ObservedCloneRegistration:
+    namespace: str
+    name: str
+    clone_path: str
+    created_at: str
+
+
+class CowDaemonReleaseUnsupportedError(RuntimeError):
+    # ^ security text names no path and no host; a pre-0.4.0 daemon has no release route => its registration is kept (#2430)
+    def __init__(self) -> None:
+        super().__init__(
+            "The CoW storage daemon does not support conditional clone release "
+            "(daemon version 0.4.0 or later is required); the clone "
+            "registration was kept"
+        )
+
+
+def _destination_present(path: str) -> bool:
+    # ^ security only ENOENT proves absence; EIO/EACCES read as absent => self-heal releases a live clone
+    try:
+        os.lstat(path)
+    except FileNotFoundError:
+        return False
+    return True
+
 
 _default_services: Optional[CloneServices] = None
 
@@ -458,6 +501,7 @@ class CowDaemonBackend:
         # trip so a lost/dropped daemon response fails loudly and fast
         self._request_timeout = config.request_timeout_seconds
         self._daemon_storage_path = (config.daemon_storage_path or "").rstrip("/")
+        self._release_supported = False
         # Bug #1084 read-after-create barrier: the daemon creates the snapshot
         # on its local XFS; this (scheduler) node reaches it over NFS and may
         # have a NEGATIVE dcache entry for the brand-new canonical parent chain.
@@ -493,6 +537,15 @@ class CowDaemonBackend:
         Every disallowed character maps to a single underscore.
         """
         return re.sub(r"[^A-Za-z0-9_-]", "_", alias)
+
+    @classmethod
+    def _clone_identity(cls, clone_path: str) -> Tuple[str, str]:
+        # ^ invariant create and delete share this rule; a second copy => delete misses the row and recreate answers 409 (#2430)
+        path = Path(clone_path)
+        return (
+            cls._sanitize_identifier(path.parent.name),
+            cls._sanitize_identifier(path.name),
+        )
 
     def _translate_to_daemon_path(self, cidx_path: str) -> str:
         """Translate CIDX-view path (under mount_point) to daemon-local path (under daemon_storage_path).
@@ -675,12 +728,10 @@ class CowDaemonBackend:
                 f"CowDaemonBackend.create_clone_at_path: source '{source_path}' "
                 "is a regular file -- the CoW daemon clones directories only"
             )
-        requests = self._requests()
         # Translate CIDX-view paths to daemon-local paths so daemon validation passes and reflink works
         daemon_source = self._translate_to_daemon_path(source_path)
         daemon_dest = self._translate_to_daemon_path(dest_path)
-        namespace = self._sanitize_identifier(Path(dest_path).parent.name)
-        name = self._sanitize_identifier(Path(dest_path).name)
+        namespace, name = self._clone_identity(dest_path)
         body = {
             "source_path": daemon_source,
             "namespace": namespace,
@@ -702,12 +753,15 @@ class CowDaemonBackend:
             source_path,
             daemon_source,
         )
-        response = requests.post(
-            f"{self._daemon_url}/api/v1/clones",
-            json=body,
-            headers=self._headers(),
-            timeout=self._request_timeout,
-        )
+        response = self._post_clone(body)
+        if response.status_code == 409:
+            # ^ invariant one create per dest at a time; activation jobs claim idx_active_job_per_repo (operation_type, repo_alias)
+            # ^ security dest present or unreadable at self-heal => maybe live, no release; test:test_self_heal_fails_closed_when_destination_lookup_errors
+            if _destination_present(dest_path):
+                raise CloneRegistrationConflictError()
+            self.release_clone_at_path(dest_path)
+            # ^ invariant at most one release + retry per create; a second 409 raises below (#2430)
+            response = self._post_clone(body)
         response.raise_for_status()
 
         job_id = response.json()["job_id"]
@@ -780,6 +834,117 @@ class CowDaemonBackend:
             f"CoW daemon job {job_id} did not complete within {effective_timeout}s"
         )
 
+    def _post_clone(self, body: dict) -> "Response":
+        response: "Response" = self._requests().post(
+            f"{self._daemon_url}/api/v1/clones",
+            json=body,
+            headers=self._headers(),
+            timeout=self._request_timeout,
+        )
+        return response
+
+    def release_clone_at_path(self, clone_path: str) -> bool:
+        observed = self.observe_clone_at_path(clone_path)
+        return observed is None or self.release_observed_clone(observed)
+
+    def require_release_support(self) -> None:
+        # ^ why cache only a supported answer, not a refusal; an upgraded daemon must work without a server restart
+        if self._release_supported:
+            return
+        resp = self._requests().get(
+            f"{self._daemon_url}/api/v1/health",
+            headers=self._headers(),
+            timeout=self._request_timeout,
+        )
+        resp.raise_for_status()
+        version = re.match(r"(\d+)\.(\d+)", str(resp.json().get("version") or ""))
+        if version is None or (int(version[1]), int(version[2])) < (0, 4):
+            raise CowDaemonReleaseUnsupportedError()
+        self._release_supported = True
+
+    def observe_clone_at_path(
+        self, clone_path: str
+    ) -> Optional[ObservedCloneRegistration]:
+        # ^ security a row registered to another path => refuse, never release (#2430)
+        self.require_release_support()
+        namespace, name = self._clone_identity(clone_path)
+        resp = self._requests().get(
+            f"{self._daemon_url}/api/v1/clones/{namespace}/{name}",
+            headers=self._headers(),
+            timeout=self._request_timeout,
+        )
+        if resp.status_code == 404:
+            if self._error_code(resp) != "NOT_FOUND":
+                raise RuntimeError(
+                    "The CoW storage daemon answered a clone lookup with an "
+                    "unrecognised not-found response; nothing was released"
+                )
+            return None
+        resp.raise_for_status()
+        observed = resp.json()
+        registered = os.path.normpath("/" + str(observed["clone_path"]).lstrip("/"))
+        ours = self._own_daemon_paths(clone_path)
+        if registered not in ours:
+            logger.warning(
+                "CowDaemonBackend: clone registration '%s/%s' belongs to another "
+                "path; not releasing it for '%s'",
+                namespace,
+                name,
+                min(ours),
+            )
+            raise CloneRegistrationConflictError()
+        return ObservedCloneRegistration(
+            namespace=namespace,
+            name=name,
+            clone_path=str(observed["clone_path"]),
+            created_at=str(observed["created_at"]),
+        )
+
+    def _own_daemon_paths(self, clone_path: str) -> set:
+        # ^ external the daemon stores Path(dest).resolve(); a symlinked daemon_storage_path differs from our lexical dest
+        ours = os.path.normpath(self._translate_to_daemon_path(clone_path))
+        paths = {ours}
+        base = self._daemon_storage_path
+        if base and ours.startswith(base + "/") and os.path.isdir(base):
+            paths.add(os.path.realpath(base) + ours[len(base) :])
+        return paths
+
+    def release_observed_clone(self, observed: ObservedCloneRegistration) -> bool:
+        identity = f"{observed.namespace}/{observed.name}"
+        logger.info("CowDaemonBackend: releasing clone registration '%s'", identity)
+        # ^ security conditional on the (clone_path, created_at) read before the caller moved anything
+        resp = self._requests().post(
+            f"{self._daemon_url}/api/v1/clones/{identity}/release",
+            json={
+                "expected_clone_path": observed.clone_path,
+                "expected_created_at": observed.created_at,
+            },
+            headers=self._headers(),
+            timeout=self._request_timeout,
+        )
+        code = self._error_code(resp)
+        if resp.ok or (resp.status_code == 404 and code == "NOT_FOUND"):
+            return True
+        # ^ external daemon < 0.4.0 answers 404 without a code or 405; doc:cow-storage-daemon/docs/api/clone-release.md
+        if resp.status_code in (404, 405):
+            raise CowDaemonReleaseUnsupportedError()
+        if resp.status_code == 409 and code == "CLONE_REGISTRATION_CHANGED":
+            logger.warning(
+                "CowDaemonBackend: clone registration '%s' changed since it was "
+                "observed; not releasing it",
+                identity,
+            )
+            raise CloneRegistrationChangedError()
+        self._raise_delete_refusal(resp, observed.namespace, observed.name, "release")
+
+    @staticmethod
+    def _error_code(resp: "Response") -> Optional[str]:
+        try:
+            body = resp.json()
+        except ValueError:
+            return None
+        return body.get("code") if isinstance(body, dict) else None
+
     def delete_clone(self, clone_path: str) -> bool:
         """DELETE /api/v1/clones/{namespace}/{name}. 404 counts as success (idempotent).
 
@@ -789,29 +954,28 @@ class CowDaemonBackend:
         skipped) and the legacy shape ``{mount}/{ns}/{name}`` (transition).
         """
         requests = self._requests()
-        mount = Path(self._mount_point)
-        path = Path(clone_path)
-
-        # Derive namespace/name from path relative to mount point
-        try:
-            relative = path.relative_to(mount)
-        except ValueError:
+        # ^ why realpath, not the lexical path; activated-repos = symlink into the CoW mount
+        resolved = Path(os.path.realpath(clone_path))
+        roots = [r for r in (self._mount_point, self._daemon_storage_path) if r]
+        relative = next(
+            (resolved.relative_to(r) for r in roots if resolved.is_relative_to(r)),
+            None,
+        )
+        if relative is None:
             raise ValueError(
-                f"clone_path '{clone_path}' is not under mount_point '{self._mount_point}'"
+                f"clone_path '{clone_path}' is not under mount_point "
+                f"'{self._mount_point}' or daemon_storage_path "
+                f"'{self._daemon_storage_path}'"
             )
-
-        parts = list(relative.parts)
-        # Bug #1084: canonical snapshots live under a leading ".versioned"
-        # segment. Strip it so (namespace, name) match the daemon registry
-        # identity, which is keyed on the dest parent-dir / leaf names.
-        if parts and parts[0] == ".versioned":
-            parts = parts[1:]
-        if len(parts) < 2:
+        segments = list(relative.parts)
+        # Bug #1084: canonical snapshots live under a leading ".versioned" segment.
+        if segments and segments[0] == ".versioned":
+            segments = segments[1:]
+        if len(segments) < 2:
             raise ValueError(
                 f"clone_path '{clone_path}' must have at least namespace/name under mount_point"
             )
-        namespace = parts[0]
-        name = parts[1]
+        namespace, name = self._clone_identity(clone_path)
 
         resp = requests.delete(
             f"{self._daemon_url}/api/v1/clones/{namespace}/{name}",
@@ -820,7 +984,11 @@ class CowDaemonBackend:
         )
         if resp.status_code == 404 or resp.ok:
             return True
+        self._raise_delete_refusal(resp, namespace, name, "DELETE")
 
+    def _raise_delete_refusal(
+        self, resp: "Response", namespace: str, name: str, operation: str
+    ) -> NoReturn:
         # Bug #1844: classify instead of raise_for_status(). That call
         # produced an HTTPError carrying only the status line and the URL,
         # so the daemon's real cause never left the daemon host -- which is
@@ -830,7 +998,7 @@ class CowDaemonBackend:
         # budget and the snapshot was abandoned either way.
         errno_name, detail = self._parse_daemon_error(resp)
         message = (
-            f"CoW daemon refused DELETE of clone '{namespace}/{name}' "
+            f"CoW daemon refused {operation} of clone '{namespace}/{name}' "
             f"(HTTP {resp.status_code}, errno={errno_name}): {detail}"
         )
         if resp.status_code == 409:

@@ -96,7 +96,33 @@ the right resolver for git and indexing work on the golden repository and the wr
 ## Deactivation and removal
 
 - Deactivation waits a bounded time for in-flight queries on the repository to finish, then moves the clone aside and
-  deletes it.
+  deletes it. It also releases each clone through the clone backend that created it (the cow-daemon registration of
+  the repository, or of every member of a composite) before the activation record is deleted.
+- Before anything is moved, a cow-daemon deactivation checks that the daemon supports conditional release
+  (`GET /api/v1/health` reports 0.4.0 or later; a supported answer is remembered per backend) and reads each
+  registration (clone path and creation time). A daemon older than 0.4.0, a registration that points at another path,
+  or a clone entry that is a symbolic link fails the deactivation with nothing moved: the copy, the registration and the
+  activation record are kept. The too-old error says "daemon version 0.4.0 or later is required"; deactivating again
+  after the upgrade finishes it.
+- After the move it calls the daemon's conditional release route (`POST /api/v1/clones/{namespace}/{name}/release`)
+  with exactly the values read before the move, so the daemon deletes nothing that changed in between. It never sends
+  a plain `DELETE`.
+- If the release answers that the registration changed since it was read (or that the route is missing), the copy is
+  moved back to its path and the deactivation fails with a conflict that names no path and keeps the activation
+  record. If that path was taken again meanwhile, the copy stays in `.trash` and an error is logged; the trash sweeper
+  removes it later. Any other failed release (daemon unreachable, removal refused) also fails the deactivation and
+  keeps the record and the registration, but the moved copy is removed; deactivating again releases the registration.
+- A copy with no activation record releases its registrations before it is removed. It skips a registration that
+  points at another path, but a registration that changed while it was being released fails the cleanup and keeps
+  the directory. An entry that is, or lies under, a symbolic link inside the activated-repos directory releases nothing
+  (the activated-repos directory itself may be a symlink).
+- When `cow_daemon.daemon_storage_path` is a symlink this node can see, its resolved path also counts as ours, since
+  the daemon stores resolved paths.
+- Activation that finds a registration left behind for the same path releases it once through the same route, then
+  creates the clone again. It does so only when the directory is provably absent (a lookup error refuses), and it
+  refuses a registration that points at another path.
+- Known limit: a composite member's cow-daemon identity is (composite alias, member) without the user, so two users
+  cannot hold the same composite alias with the same member at once.
 - Removing a golden repository (`remove_golden_repo` in `golden_repo_manager.py`) runs in this order: delete every
   user activation of it, delete the registry row, delete its versioned snapshots (`_cleanup_versioned_snapshots`,
   deliberately before the `-global` pointer goes), deactivate the global alias and detach the description, group

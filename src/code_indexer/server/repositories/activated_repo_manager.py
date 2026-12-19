@@ -24,6 +24,8 @@ from code_indexer.server.storage.shared.snapshot_manager import (
 )
 from code_indexer.server.storage.shared.clone_backend import (
     CloneDestinationExistsError,
+    CowDaemonBackend,
+    OntapCloneBackend,
 )
 from code_indexer.server.services.clone_backend_plugin import local_clone_backend
 from code_indexer.server.repositories.activated_working_copy import (
@@ -49,6 +51,7 @@ from code_indexer.validation.user_validation import RESERVED_ACTIVATED_REPOS_DIR
 import json
 import os
 import shutil
+import functools
 import subprocess
 import logging
 import time
@@ -121,6 +124,20 @@ _MAX_REPORTED_CONFLICT_PATHS = 10
 
 #: ``git status --porcelain`` XY codes of an unmerged path (git-status(1)).
 _UNMERGED_PORCELAIN_CODES = frozenset({"DD", "AU", "UD", "UA", "DU", "AA", "UU"})
+
+
+def _keeps_copy(err: Optional[BaseException]) -> bool:
+    # ^ security these release refusals mean the copy may be live or still registered => keep it, never purge (#2430)
+    if err is None:
+        return False
+    from cidx_backend_workspace.clone import (
+        CloneRegistrationConflictError,
+        CowDaemonReleaseUnsupportedError,
+    )
+
+    return isinstance(
+        err, (CloneRegistrationConflictError, CowDaemonReleaseUnsupportedError)
+    )
 
 
 class ActivatedRepoCloneNotStartedError(ActivatedRepoError):
@@ -1276,7 +1293,10 @@ class ActivatedRepoManager:
                         extra={"correlation_id": get_correlation_id()},
                     )
                     self._discard_failed_composite(
-                        composite_path, delegated, golden_repo_aliases
+                        composite_path,
+                        delegated,
+                        golden_repo_aliases,
+                        cloned=golden_repo_aliases[:idx],
                     )
                     raise ActivatedRepoError(
                         f"Failed to clone repository '{alias}': {str(e)}"
@@ -1309,7 +1329,10 @@ class ActivatedRepoManager:
                     extra={"correlation_id": get_correlation_id()},
                 )
                 self._discard_failed_composite(
-                    composite_path, delegated, golden_repo_aliases
+                    composite_path,
+                    delegated,
+                    golden_repo_aliases,
+                    cloned=golden_repo_aliases,
                 )
                 raise ActivatedRepoError(
                     f"Failed to refresh repository configuration: {str(e)}"
@@ -1347,7 +1370,10 @@ class ActivatedRepoManager:
                     str(composite_path),
                     metadata,
                     discard=lambda: self._discard_failed_composite(
-                        composite_path, delegated, golden_repo_aliases
+                        composite_path,
+                        delegated,
+                        golden_repo_aliases,
+                        cloned=golden_repo_aliases,
                     ),
                 )
             )
@@ -1367,7 +1393,10 @@ class ActivatedRepoManager:
                     extra={"correlation_id": get_correlation_id()},
                 )
                 self._discard_failed_composite(
-                    composite_path, delegated, golden_repo_aliases
+                    composite_path,
+                    delegated,
+                    golden_repo_aliases,
+                    cloned=golden_repo_aliases,
                 )
                 raise ActivatedRepoError(f"Failed to create metadata: {str(e)}")
 
@@ -3093,7 +3122,11 @@ class ActivatedRepoManager:
         composite_path.mkdir(parents=True, exist_ok=True)
 
     def _discard_failed_composite(
-        self, composite_path: Path, delegated: bool, members: List[str]
+        self,
+        composite_path: Path,
+        delegated: bool,
+        members: List[str],
+        cloned: Optional[List[str]] = None,
     ) -> None:
         """Roll back a composite activation that failed before registration.
 
@@ -3107,8 +3140,18 @@ class ActivatedRepoManager:
             assert isinstance(working_copies, DelegatedWorkingCopies)
             working_copies.discard(composite_path)
             self._remove_pod_composite_index_state(str(composite_path), members)
-        elif composite_path.exists():
-            shutil.rmtree(composite_path, ignore_errors=True)
+        else:
+            if composite_path.exists():
+                shutil.rmtree(composite_path, ignore_errors=True)
+            from code_indexer.server.services.composite_content import (
+                plain_member_names,
+            )
+
+            # ^ security only members THIS attempt cloned; (alias, member) omits the user, another user's row can match (#2430)
+            owned = plain_member_names(cloned or [], composite_path)
+            self._release_clones_after_failed_activation(
+                [str(composite_path / member) for member in owned]
+            )
 
     @classmethod
     def _remove_pod_composite_index_state(
@@ -3156,6 +3199,145 @@ class ActivatedRepoManager:
 
         return plain_member_names(members, composite_path)
 
+    def _owned_clone_paths(
+        self, username: str, user_alias: str, metadata: Dict[str, Any]
+    ) -> Tuple[str, List[str]]:
+        # ^ security root = validated (username, user_alias), never metadata path; test:test_composite_metadata_outside_its_root_is_refused_before_mutation
+        from code_indexer.server.services.composite_content import (
+            plain_member_names,
+        )
+
+        root = self._safe_user_scoped_path(username, user_alias)
+        if not metadata.get("is_composite", False):
+            return root, [root]
+        members = list(metadata.get("golden_repo_aliases") or [])
+        stored = str(metadata.get("path") or "")
+        if os.path.realpath(stored) != os.path.realpath(root) or (
+            plain_member_names(members, root) != members
+        ):
+            raise ActivatedRepoError(
+                f"Composite repository '{user_alias}' has metadata that does not "
+                "match its location; refusing to remove it"
+            )
+        return root, [os.path.join(root, member) for member in members]
+
+    def _plan_clone_release(
+        self, clone_paths: List[str], skip_foreign: bool = False
+    ) -> List[Callable[[], bool]]:
+        # ^ order runs before any file moves; a refusal here leaves the copy untouched (#2430)
+        backend = self._clone_backend
+        # ^ why skip ONTAP, not release; create_clone_at_path raises there and its delete_clone drops a volume named by basename
+        if backend is None or isinstance(backend, OntapCloneBackend):
+            return []
+        if not isinstance(backend, CowDaemonBackend):
+            return [functools.partial(backend.delete_clone, p) for p in clone_paths]
+        from cidx_backend_workspace.clone import CloneRegistrationConflictError
+
+        plan: List[Callable[[], bool]] = []
+        for clone_path in clone_paths:
+            # ^ security a symlinked entry translates to the live copy it points at => never released (#2430)
+            if self._has_symlink_below_root(clone_path):
+                if skip_foreign:
+                    continue
+                raise ActivatedRepoError(
+                    "A clone of this repository is a symbolic link; refusing to "
+                    "release it"
+                )
+            backend.require_release_support()
+            try:
+                observed = backend.observe_clone_at_path(clone_path)
+            except CloneRegistrationConflictError:
+                if not skip_foreign:
+                    raise
+                continue
+            if observed is not None:
+                plan.append(functools.partial(backend.release_observed_clone, observed))
+        return plan
+
+    def _run_clone_release(self, plan: List[Callable[[], bool]]) -> None:
+        # ^ invariant a removed copy's clone-backend registration is released too; a kept daemon row => recreate answers 409 (#2430)
+        failures: List[Exception] = []
+        for release in plan:
+            try:
+                if not release():
+                    raise ActivatedRepoError(
+                        "The clone backend did not release a clone of this repository"
+                    )
+            except Exception as e:  # noqa: BLE001 — every clone is attempted; a failure is raised below
+                self.logger.error(
+                    "Failed to release a clone: %s",
+                    e,
+                    extra={"correlation_id": get_correlation_id()},
+                )
+                failures.append(e)
+        if failures:
+            keep = [e for e in failures if _keeps_copy(e)]
+            raise (keep or failures)[0]
+
+    def _release_clones(
+        self, clone_paths: List[str], skip_foreign: bool = False
+    ) -> None:
+        self._run_clone_release(self._plan_clone_release(clone_paths, skip_foreign))
+
+    def _has_symlink_below_root(self, path: str) -> bool:
+        root = self.activated_repos_dir
+        if not path.startswith(root + os.sep):
+            return False
+        current = root
+        for part in path[len(root) + 1 :].split(os.sep):
+            current = os.path.join(current, part)
+            if os.path.islink(current):
+                return True
+        return False
+
+    def _restore_refused_copy(self, trash_path: str, repo_dir: str) -> None:
+        # ^ security a refused release keeps the copy; a free original name gets it back, else it stays in trash
+        if os.path.lexists(repo_dir):
+            self.logger.error(
+                "Release refused and the original path is taken again; the copy "
+                "was kept at %s",
+                trash_path,
+                extra={"correlation_id": get_correlation_id()},
+            )
+            return
+        os.rename(trash_path, repo_dir)
+
+    def _release_orphan_clones(self, repo_dir: str) -> None:
+        # ^ why daemon only, not every backend; LocalCloneBackend.delete_clone = path rmtree before the fd-anchored rename
+        backend = self._clone_backend
+        if not isinstance(backend, CowDaemonBackend) or not os.path.isdir(repo_dir):
+            return
+        if self._has_symlink_below_root(repo_dir):
+            self.logger.warning(
+                "Orphan cleanup: %s is a symbolic link; no clone is released",
+                repo_dir,
+                extra={"correlation_id": get_correlation_id()},
+            )
+            return
+        from code_indexer.server.services.composite_content import (
+            plain_member_names,
+        )
+
+        with os.scandir(repo_dir) as entries:
+            names = sorted(e.name for e in entries if e.is_dir(follow_symlinks=False))
+        members = plain_member_names(names, repo_dir)
+        # ^ security a guessed member registered elsewhere = not ours => skipped, never deleted (#2430)
+        self._release_clones(
+            [os.path.join(repo_dir, member) for member in members] + [repo_dir],
+            skip_foreign=True,
+        )
+
+    def _release_clones_after_failed_activation(self, clone_paths: List[str]) -> None:
+        try:
+            self._release_clones(clone_paths)
+        except Exception as e:  # noqa: BLE001 — the activation's own error stays the one raised
+            self.logger.error(
+                "Failed to release clone registration after a failed activation "
+                "(the next activation at this path releases it): %s",
+                e,
+                extra={"correlation_id": get_correlation_id()},
+            )
+
     def _discard_failed_activation(self, activated_repo_path: str) -> None:
         """Remove the copy of an activation that failed after cloning."""
         working_copies = self._working_copies()
@@ -3163,6 +3345,7 @@ class ActivatedRepoManager:
             self._discard_delegated_copy(working_copies, activated_repo_path)
         else:
             shutil.rmtree(activated_repo_path, ignore_errors=True)
+            self._release_clones_after_failed_activation([activated_repo_path])
 
     def _do_activate_repository(
         self,
@@ -3551,6 +3734,8 @@ class ActivatedRepoManager:
                 # orphan-cleanup existence check act on/report a path
                 # outside activated_repos_dir.
                 repo_dir = self._safe_user_scoped_path(username, user_alias)
+                # ^ order release before the discard; a failure raises and keeps the dir for a retry (#2430)
+                self._release_orphan_clones(repo_dir)
                 if os.path.exists(repo_dir):
                     trash_root = os.path.join(self.activated_repos_dir, ".trash")
                     try:
@@ -3796,6 +3981,9 @@ class ActivatedRepoManager:
             # would re-open the ghost-state attack window.
             rename_was_attempted = False
             phase1_succeeded = False
+            clones_released = False
+            release_error: Optional[Exception] = None
+            release_plan = self._plan_clone_release([repo_dir])
             if os.path.exists(repo_dir):
                 rename_was_attempted = True
                 trash_root = os.path.join(self.activated_repos_dir, ".trash")
@@ -3835,6 +4023,12 @@ class ActivatedRepoManager:
                     )
                     phase1_succeeded = True  # Only set after rename returns.
                     trash_path = os.path.join(trash_root, trash_name)
+                    # ^ order release after the rename, before the metadata delete; its error is re-raised after the finally (#2430)
+                    try:
+                        self._run_clone_release(release_plan)
+                        clones_released = True
+                    except Exception as err:  # noqa: BLE001 — re-raised as-is after the finally below
+                        release_error = err
                     # Phase 1 done — source dir is gone from user-visible space.
                     # HIGH #2 fix: delete metadata immediately after Phase 1 rename,
                     # BEFORE Phase 2 purge.  In PG/cluster mode, _list_user_repos_pg
@@ -3842,39 +4036,43 @@ class ActivatedRepoManager:
                     # metadata row is removed.  If Phase 2 later fails, metadata is
                     # already gone (repo is logically deactivated); the orphan sweeper
                     # handles the leftover trash entry.
-                    try:
-                        self._delete_metadata(username, user_alias)
-                    except (OSError, IOError) as meta_err:
-                        cleanup_warnings.append(
-                            f"Failed to remove metadata after Phase 1: {str(meta_err)}"
-                        )
-                        self.logger.warning(
-                            "Metadata cleanup issue after Phase 1 rename",
-                            extra={
-                                "username": username,
-                                "user_alias": user_alias,
-                                "error": str(meta_err),
-                                "impact": "minor",
-                            },
-                        )
+                    if clones_released:
+                        try:
+                            self._delete_metadata(username, user_alias)
+                        except (OSError, IOError) as meta_err:
+                            cleanup_warnings.append(
+                                f"Failed to remove metadata after Phase 1: {str(meta_err)}"
+                            )
+                            self.logger.warning(
+                                "Metadata cleanup issue after Phase 1 rename",
+                                extra={
+                                    "username": username,
+                                    "user_alias": user_alias,
+                                    "error": str(meta_err),
+                                    "impact": "minor",
+                                },
+                            )
 
                     # Phase 2: slow recursive delete via fd-anchored helper.
-                    try:
-                        _safe_purge_trash_entry(trash_root, trash_name)
-                    except Exception as purge_err:  # noqa: BLE001 — phase 2 is best-effort
-                        cleanup_warnings.append(
-                            f"Trash purge incomplete (will be retried by startup sweeper): {purge_err}"
-                        )
-                        self.logger.warning(
-                            "Trash purge incomplete -- orphan sweeper will retry",
-                            extra={
-                                "username": username,
-                                "user_alias": user_alias,
-                                "trash_path": trash_path,
-                                "error": str(purge_err),
-                            },
-                        )
-                    resource_summary["directories_removed"] = 1
+                    if _keeps_copy(release_error):
+                        self._restore_refused_copy(trash_path, repo_dir)
+                    else:
+                        try:
+                            _safe_purge_trash_entry(trash_root, trash_name)
+                        except Exception as purge_err:  # noqa: BLE001 — phase 2 is best-effort
+                            cleanup_warnings.append(
+                                f"Trash purge incomplete (will be retried by startup sweeper): {purge_err}"
+                            )
+                            self.logger.warning(
+                                "Trash purge incomplete -- orphan sweeper will retry",
+                                extra={
+                                    "username": username,
+                                    "user_alias": user_alias,
+                                    "trash_path": trash_path,
+                                    "error": str(purge_err),
+                                },
+                            )
+                        resource_summary["directories_removed"] = 1
                 except (OSError, IOError, ValueError) as e:
                     cleanup_warnings.append(
                         f"Failed to remove repository directory: {str(e)}"
@@ -3916,6 +4114,9 @@ class ActivatedRepoManager:
                     if self._query_tracker is not None:
                         self._query_tracker.clear_quiescing(repo_dir)
 
+            if release_error is not None:
+                raise release_error
+
             # Remove metadata via dual-mode helper.
             # GHOST REPO PREVENTION (codex RED-review fix): use the explicit
             # phase1_succeeded flag, NOT os.path.exists() — which returns False
@@ -3950,6 +4151,8 @@ class ActivatedRepoManager:
                     },
                 )
             else:
+                if not clones_released:
+                    self._run_clone_release(release_plan)
                 try:
                     self._delete_metadata(username, user_alias)
                 except (OSError, IOError) as e:
@@ -4038,7 +4241,10 @@ class ActivatedRepoManager:
         components_removed = 0
 
         try:
-            repo_path = Path(metadata["path"])
+            root, member_clones = self._owned_clone_paths(
+                username, user_alias, metadata
+            )
+            repo_path = Path(root)
 
             self.logger.info(
                 f"Starting composite repository deactivation for '{user_alias}'"
@@ -4059,6 +4265,9 @@ class ActivatedRepoManager:
             # in the outer guard. See _do_deactivate_single for full rationale.
             rename_was_attempted = False
             phase1_succeeded = False
+            clones_released = False
+            release_error: Optional[Exception] = None
+            release_plan = self._plan_clone_release(member_clones)
             if repo_path.exists():
                 rename_was_attempted = True
                 trash_root = os.path.join(self.activated_repos_dir, ".trash")
@@ -4096,39 +4305,49 @@ class ActivatedRepoManager:
                     self.logger.info(
                         f"Phase 1 complete: composite repo renamed to trash: {trash_path}"
                     )
+                    # ^ order release after the rename, before the metadata delete; see _do_deactivate_single (#2430)
+                    try:
+                        self._run_clone_release(release_plan)
+                        clones_released = True
+                    except Exception as err:  # noqa: BLE001 — re-raised as-is after the finally below
+                        release_error = err
                     # HIGH #2 fix: delete metadata immediately after Phase 1 rename,
                     # BEFORE Phase 2 purge.  In PG/cluster mode, _list_user_repos_pg
                     # reads from PG, so the UI sees the repo gone as soon as the
                     # metadata row is removed.  If Phase 2 later fails, metadata is
                     # already gone (repo is logically deactivated); the orphan sweeper
                     # handles the leftover trash entry.
-                    try:
-                        self._delete_metadata(username, user_alias)
-                        self.logger.info(
-                            f"Removed metadata for '{user_alias}' after Phase 1",
-                            extra={"correlation_id": get_correlation_id()},
-                        )
-                    except (OSError, IOError) as meta_err:
-                        cleanup_warnings.append(
-                            f"Failed to remove metadata after Phase 1: {str(meta_err)}"
-                        )
-                        self.logger.warning(
-                            "Composite metadata cleanup issue after Phase 1 rename",
-                            extra={
-                                "username": username,
-                                "user_alias": user_alias,
-                                "error": str(meta_err),
-                                "impact": "minor",
-                            },
-                        )
+                    if clones_released:
+                        try:
+                            self._delete_metadata(username, user_alias)
+                            self.logger.info(
+                                f"Removed metadata for '{user_alias}' after Phase 1",
+                                extra={"correlation_id": get_correlation_id()},
+                            )
+                        except (OSError, IOError) as meta_err:
+                            cleanup_warnings.append(
+                                f"Failed to remove metadata after Phase 1: {str(meta_err)}"
+                            )
+                            self.logger.warning(
+                                "Composite metadata cleanup issue after Phase 1 rename",
+                                extra={
+                                    "username": username,
+                                    "user_alias": user_alias,
+                                    "error": str(meta_err),
+                                    "impact": "minor",
+                                },
+                            )
 
                     # Phase 2: fd-anchored recursive delete.
                     try:
-                        _safe_purge_trash_entry(trash_root, trash_name)
-                        components_removed = 1  # whole composite dir removed
-                        self.logger.info(
-                            f"Phase 2 complete: composite repository directory purged: {repo_path}"
-                        )
+                        if _keeps_copy(release_error):
+                            self._restore_refused_copy(trash_path, str(repo_path))
+                        else:
+                            _safe_purge_trash_entry(trash_root, trash_name)
+                            components_removed = 1  # whole composite dir removed
+                            self.logger.info(
+                                f"Phase 2 complete: composite repository directory purged: {repo_path}"
+                            )
                     except Exception as purge_err:  # noqa: BLE001 — phase 2 best-effort
                         cleanup_warnings.append(
                             f"Trash purge incomplete (will be retried by startup sweeper): {purge_err}"
@@ -4178,6 +4397,9 @@ class ActivatedRepoManager:
                     if self._query_tracker is not None:
                         self._query_tracker.clear_quiescing(str(repo_path))
 
+            if release_error is not None:
+                raise release_error
+
             # Step 4: Remove metadata via dual-mode helper.
             # GHOST REPO PREVENTION (codex RED-review fix): use explicit
             # phase1_succeeded flag — NOT Path.exists() which false-negatives
@@ -4203,6 +4425,8 @@ class ActivatedRepoManager:
                     },
                 )
             else:
+                if not clones_released:
+                    self._run_clone_release(release_plan)
                 try:
                     self._delete_metadata(username, user_alias)
                     self.logger.info(
@@ -4576,6 +4800,7 @@ class ActivatedRepoManager:
                 )
             _lock_acquired = True
 
+        clone_created = False
         try:
             # Step 1: Perform CoW clone to copy EVERYTHING including .code-indexer/
             self.logger.info(
@@ -4639,6 +4864,7 @@ class ActivatedRepoManager:
                 timeout=clone_timeout,
                 cancel_check=cancel_check,
             )
+            clone_created = True
 
             self.logger.info(
                 f"CoW clone successful: {source_path} -> {dest_path}",
@@ -4762,7 +4988,9 @@ class ActivatedRepoManager:
             # and the clone never completed so no metadata row was
             # committed — the deactivation rename-to-trash pattern does not
             # apply here either.
-            self._discard_clone_after_failure(working_copies, dest_path)
+            self._discard_clone_after_failure(
+                working_copies, dest_path, created=clone_created
+            )
             raise ActivatedRepoError(
                 f"Clone operation timed out: {source_path} -> {dest_path}"
             )
@@ -4774,7 +5002,9 @@ class ActivatedRepoManager:
             # frame with no user-controlled traversal.  The clone never
             # completed so no metadata row was committed; the deactivation
             # rename-to-trash pattern does not apply.
-            self._discard_clone_after_failure(working_copies, dest_path)
+            self._discard_clone_after_failure(
+                working_copies, dest_path, created=clone_created
+            )
             raise ActivatedRepoError(f"Clone operation failed: {str(e)}")
         finally:
             # Bug #1393: always release a lock we acquired, regardless of
@@ -4995,13 +5225,17 @@ class ActivatedRepoManager:
         self._fix_cloned_cidx_config(dest_path)
 
     def _discard_clone_after_failure(
-        self, working_copies: WorkingCopies, dest_path: str
+        self, working_copies: WorkingCopies, dest_path: str, created: bool = False
     ) -> None:
         """Remove a partial clone of THIS attempt (never a pre-existing one)."""
         if isinstance(working_copies, DelegatedWorkingCopies):
             self._discard_delegated_copy(working_copies, dest_path)
-        elif os.path.exists(dest_path):
+            return
+        if os.path.exists(dest_path):
             shutil.rmtree(dest_path, ignore_errors=True)
+        # ^ security release only a clone create_clone_at_path returned for; a failed create may have hit another row (#2430)
+        if created:
+            self._release_clones_after_failed_activation([dest_path])
 
     def _setup_origin_remote_for_local_repo(
         self, source_path: str, dest_path: str

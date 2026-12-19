@@ -11,6 +11,7 @@ Mocking policy:
 from __future__ import annotations
 
 import errno
+import os
 import subprocess
 import sys
 from pathlib import Path
@@ -895,6 +896,265 @@ class TestCowDaemonBackendDeleteClone:
 
         url = mock_req.delete.call_args[0][0]
         assert url.endswith("/api/v1/clones/legacy_ns/v_1699999999")
+
+    def test_delete_clone_activated_path_uses_create_identity(self):
+        backend = _make_cow_backend()
+        mock_req = _mock_requests_module(delete_resp=_make_response(204))
+
+        with patch.dict(sys.modules, {"requests": mock_req}):
+            backend.delete_clone(
+                "/mnt/example-index/activated-repos/jane.doe@example.com/my.repo"
+            )
+
+        url = mock_req.delete.call_args[0][0]
+        assert url.endswith("/api/v1/clones/jane_doe_example_com/my_repo")
+
+
+class TestCowDaemonBackendStaleRegistration:
+    @staticmethod
+    def _setup(tmp_path: Path):
+        from code_indexer.server.storage.shared.clone_backend import CowDaemonBackend
+        from code_indexer.server.utils.config_manager import CowDaemonConfig
+        from tests.utils.cow_daemon_registry import CowDaemonRegistry
+
+        mount = str(tmp_path)
+        backend = CowDaemonBackend(
+            config=CowDaemonConfig(
+                daemon_url="http://daemon:8081",
+                api_key="test-api-key",
+                mount_point=mount,
+                daemon_storage_path=mount,
+            ),
+            visibility_waiter=_noop_visibility_waiter,
+        )
+        source = tmp_path / "golden" / "repo"
+        source.mkdir(parents=True)
+        (source / "f.txt").write_text("content")
+        dest = tmp_path / "activated-repos" / "alice" / "repo"
+        dest.parent.mkdir(parents=True)
+        return backend, CowDaemonRegistry(), str(source), str(dest)
+
+    @staticmethod
+    def _observed(registry, key=("alice", "repo")) -> dict:
+        clone = registry.clones[key]
+        return {
+            "expected_clone_path": clone["clone_path"],
+            "expected_created_at": clone["created_at"],
+        }
+
+    def test_leaked_row_for_same_dest_is_released_and_create_succeeds(
+        self, tmp_path: Path
+    ):
+        backend, registry, source, dest = self._setup(tmp_path)
+        registry.register("alice", "repo", dest, source)
+        observed = self._observed(registry)
+
+        with patch.dict(sys.modules, {"requests": registry.module()}):
+            backend.create_clone_at_path(source, dest)
+
+        assert (Path(dest) / "f.txt").read_text() == "content"
+        assert registry.clones[("alice", "repo")]["clone_path"] == dest
+        assert registry.releases == [(("alice", "repo"), observed)]
+        assert registry.deletes == []
+
+    @pytest.mark.parametrize("operation", ["create", "release"])
+    def test_row_registered_to_another_path_is_refused_and_kept(
+        self, tmp_path: Path, operation: str
+    ):
+        from cidx_backend_workspace.clone import CloneRegistrationConflictError
+
+        backend, registry, source, dest = self._setup(tmp_path)
+        foreign = str(tmp_path / "activated-repos" / "bob" / "alice" / "repo")
+        registry.register("alice", "repo", foreign, source)
+
+        with patch.dict(sys.modules, {"requests": registry.module()}):
+            with pytest.raises(CloneRegistrationConflictError) as refused:
+                if operation == "create":
+                    backend.create_clone_at_path(source, dest)
+                else:
+                    backend.release_clone_at_path(dest)
+
+        assert "/" not in str(refused.value) and "bob" not in str(refused.value)
+        assert registry.clones[("alice", "repo")]["clone_path"] == foreign
+        assert registry.deletes == [] and registry.releases == []
+        assert not os.path.exists(dest)
+
+    @pytest.mark.parametrize("registered", [False, True], ids=["absent", "own"])
+    def test_release_drops_only_its_own_row(self, tmp_path: Path, registered: bool):
+        backend, registry, source, dest = self._setup(tmp_path)
+        if registered:
+            registry.register("alice", "repo", dest, source)
+        expected = [(("alice", "repo"), self._observed(registry))] if registered else []
+
+        with patch.dict(sys.modules, {"requests": registry.module()}):
+            assert backend.release_clone_at_path(dest) is True
+
+        assert registry.clones == {}
+        assert registry.releases == expected
+        assert registry.deletes == []
+
+    def test_registration_changed_after_lookup_is_left_in_place(self, tmp_path: Path):
+        from cidx_backend_workspace.clone import CloneRegistrationConflictError
+
+        backend, registry, source, dest = self._setup(tmp_path)
+        registry.register("alice", "repo", dest, source)
+
+        def recreated_meanwhile(key) -> None:
+            del registry.clones[key]
+            os.makedirs(dest)
+            Path(dest, "winner.txt").write_text("live")
+            registry.register(key[0], key[1], dest, source)
+
+        registry.on_release = recreated_meanwhile
+        with patch.dict(sys.modules, {"requests": registry.module()}):
+            with pytest.raises(CloneRegistrationConflictError) as refused:
+                backend.release_clone_at_path(dest)
+
+        assert "/" not in str(refused.value)
+        assert ("alice", "repo") in registry.clones and registry.deletes == []
+        assert Path(dest, "winner.txt").read_text() == "live"
+
+    def test_registration_gone_at_release_counts_as_released(self, tmp_path: Path):
+        backend, registry, source, dest = self._setup(tmp_path)
+        registry.register("alice", "repo", dest, source)
+        registry.on_release = registry.clones.pop
+
+        with patch.dict(sys.modules, {"requests": registry.module()}):
+            assert backend.release_clone_at_path(dest) is True
+
+        assert len(registry.releases) == 1 and registry.deletes == []
+
+    @pytest.mark.parametrize("status", [404, 405])
+    @pytest.mark.parametrize("operation", ["release", "create"])
+    def test_daemon_without_release_route_fails_loudly_and_deletes_nothing(
+        self, tmp_path: Path, status: int, operation: str
+    ):
+        from cidx_backend_workspace.clone import CowDaemonReleaseUnsupportedError
+
+        backend, registry, source, dest = self._setup(tmp_path)
+        if operation == "release":
+            os.makedirs(dest)
+            Path(dest, "kept.txt").write_text("kept")
+        registry.register("alice", "repo", dest, source)
+        registry.release_unsupported_status = status
+
+        with patch.dict(sys.modules, {"requests": registry.module()}):
+            with pytest.raises(CowDaemonReleaseUnsupportedError) as refused:
+                if operation == "create":
+                    backend.create_clone_at_path(source, dest)
+                else:
+                    backend.release_clone_at_path(dest)
+
+        message = str(refused.value)
+        assert "0.4.0" in message
+        assert "/" not in message and "daemon:8081" not in message
+        assert ("alice", "repo") in registry.clones and registry.deletes == []
+        assert os.path.exists(dest) == (operation == "release")
+
+    def test_symlinked_daemon_base_still_recognises_its_own_row(self, tmp_path: Path):
+        from code_indexer.server.storage.shared.clone_backend import CowDaemonBackend
+        from code_indexer.server.utils.config_manager import CowDaemonConfig
+
+        _unused, registry, source, dest = self._setup(tmp_path)
+        link = tmp_path / "base-link"
+        link.symlink_to(tmp_path)
+        backend = CowDaemonBackend(
+            config=CowDaemonConfig(
+                daemon_url="http://daemon:8081",
+                api_key="test-api-key",
+                mount_point=str(tmp_path),
+                daemon_storage_path=str(link),
+            ),
+            visibility_waiter=_noop_visibility_waiter,
+        )
+        registry.resolve_paths = True
+        registry.register(
+            "alice", "repo", str(link / "activated-repos/alice/repo"), source
+        )
+
+        with patch.dict(sys.modules, {"requests": registry.module()}):
+            assert backend.release_clone_at_path(dest) is True
+
+        assert registry.clones == {} and len(registry.releases) == 1
+
+    def test_lookup_404_without_a_code_is_not_read_as_released(self, tmp_path: Path):
+        from tests.utils.cow_daemon_registry import _response
+
+        backend, registry, source, dest = self._setup(tmp_path)
+        registry.register("alice", "repo", dest, source)
+        daemon = registry.module()
+        real_get = daemon.get
+        setattr(
+            daemon,
+            "get",
+            lambda url, **kw: (
+                _response(404, {"detail": "Not Found"})
+                if "/clones/" in url
+                else real_get(url, **kw)
+            ),
+        )
+
+        with patch.dict(sys.modules, {"requests": daemon}):
+            with pytest.raises(RuntimeError, match="nothing was released") as e:
+                backend.release_clone_at_path(dest)
+
+        assert "/" not in str(e.value) and registry.releases == []
+
+    def test_release_support_is_checked_once_and_an_old_daemon_rechecked(
+        self, tmp_path: Path
+    ):
+        from cidx_backend_workspace.clone import CowDaemonReleaseUnsupportedError
+
+        backend, registry, source, dest = self._setup(tmp_path)
+        registry.version = "0.3.0"
+        with patch.dict(sys.modules, {"requests": registry.module()}):
+            with pytest.raises(CowDaemonReleaseUnsupportedError):
+                backend.observe_clone_at_path(dest)
+            registry.version = "0.4.0"
+            assert backend.release_clone_at_path(dest) is True
+            assert backend.release_clone_at_path(dest) is True
+
+        assert registry.health_checks == 2
+
+    def test_self_heal_fails_closed_when_destination_lookup_errors(
+        self, tmp_path: Path
+    ):
+        backend, registry, source, dest = self._setup(tmp_path)
+        registry.register("alice", "repo", dest, source)
+        real_lstat = os.lstat
+
+        def eio_on_dest(path, *args, **kwargs):
+            if os.fspath(path) == dest:
+                raise OSError(errno.EIO, "I/O error")
+            return real_lstat(path, *args, **kwargs)
+
+        with patch.dict(sys.modules, {"requests": registry.module()}):
+            with patch.object(os, "lstat", side_effect=eio_on_dest):
+                with pytest.raises(OSError):
+                    backend.create_clone_at_path(source, dest)
+
+        assert registry.releases == [] and registry.deletes == []
+        assert ("alice", "repo") in registry.clones
+
+    def test_self_heal_refuses_when_destination_exists_at_self_heal_time(
+        self, tmp_path: Path
+    ):
+        from cidx_backend_workspace.clone import CloneRegistrationConflictError
+
+        backend, registry, source, dest = self._setup(tmp_path)
+        registry.register("alice", "repo", dest, source)
+
+        def winner_lands(_body: dict) -> None:
+            os.makedirs(dest)
+            Path(dest, "winner.txt").write_text("live")
+
+        registry.on_post = winner_lands
+        with patch.dict(sys.modules, {"requests": registry.module()}):
+            with pytest.raises(CloneRegistrationConflictError):
+                backend.create_clone_at_path(source, dest)
+
+        assert registry.deletes == [] and registry.releases == []
+        assert Path(dest, "winner.txt").read_text() == "live"
 
 
 class TestCowDaemonBackendListClones:

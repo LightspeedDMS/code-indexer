@@ -294,6 +294,11 @@ All paths are under `/api/v1`; authentication is `Authorization: Bearer <api_key
 | GET | `/clones` | List clones |
 | GET | `/clones/{namespace}/{name}` | One clone |
 | DELETE | `/clones/{namespace}/{name}` | Delete a clone |
+| POST | `/clones/{namespace}/{name}/release` | Delete a clone only if its registration still has the given path and creation time (daemon 0.4.0+) |
+
+The server starts against daemon 0.2.0 or later, but deactivating a repository releases its clones through the
+release route, so it needs daemon 0.4.0 or later
+([Deactivation and removal](../architecture/repository-lifecycle.md#deactivation-and-removal)).
 
 ## Troubleshooting
 
@@ -301,6 +306,7 @@ All paths are under `/api/v1`; authentication is `Authorization: Bearer <api_key
 |---------|-------|-----|
 | `RuntimeError: CoW daemon not reachable at ...` at startup | Daemon down, wrong `daemon_url`, or firewall | Start the daemon; check `daemon_url` and port 8081 |
 | `CoW Daemon at ... is version ...; CIDX requires 0.2.0+` | Daemon too old | Upgrade the daemon |
+| Deactivation fails with `does not support conditional clone release` | Daemon older than 0.4.0 | Upgrade the daemon, then deactivate again |
 | `RuntimeError: NFS mount is not healthy at ...` | Mount missing or not writable | `sudo mount -a`; check the export and permissions |
 | Activation fails with `cannot translate to daemon view` | `golden-repos` or `activated-repos` is a real directory or its own mount, not a symlink into `mount_point` | Remove the separate mount; let the installer or the next auto-update create the symlink |
 | Per-user activation AND versioned-snapshot publish both fail with `CoW daemon_storage_path is not configured` | `cow_daemon.daemon_storage_path` unset (typical on an NFS client node installed without `--cow-daemon-storage-path`) | Re-run the installer with the full flag set plus `--cow-daemon-storage-path <daemon base_path>`, or set the field in `config.json` and restart |
