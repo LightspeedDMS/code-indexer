@@ -42,6 +42,13 @@ def _make_user() -> User:
 
 
 def _build_app_and_client(semantic_query_manager, activated_repo_manager):
+    from pathlib import Path
+
+    from tests.utils.repository_config import write_repository_config
+
+    write_repository_config(
+        Path(activated_repo_manager.activated_repos_dir) / "alice" / "activated-repo"
+    )
     app = FastAPI()
     register_query_routes(
         app,
@@ -345,10 +352,12 @@ class TestCompositeRepositoryRefusal:
         self, tmp_path
     ):
         alias = "example-repo-global"
+        from tests.utils.repository_config import write_repository_config
+
         app, client = _cold_pod_with_composite_activation(tmp_path, alias, MagicMock())
         golden_repos_dir = tmp_path / "golden-repos"
         global_repo_dir = golden_repos_dir / "example-repo"
-        global_repo_dir.mkdir(parents=True)
+        write_repository_config(global_repo_dir)
         AliasManager(str(golden_repos_dir / "aliases")).create_alias(
             alias, str(global_repo_dir)
         )

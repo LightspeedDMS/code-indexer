@@ -122,7 +122,11 @@ class Env(SimpleNamespace):
 
 @pytest.fixture(params=_KINDS)
 def env(request, tmp_path) -> Iterator[Env]:
+    from tests.utils.repository_config import write_repository_config
+
     repos = _ActivatedRepos(tmp_path / "activated")
+    for username in ("alice", "carol"):
+        write_repository_config(tmp_path / "activated" / username / "example-repo")
     jobs = _Jobs()
     with ExitStack() as stack:
         rec = stack.enter_context(recorder(request.param, tmp_path))

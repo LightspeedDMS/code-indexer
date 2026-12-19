@@ -2,6 +2,7 @@ from __future__ import annotations
 
 from types import SimpleNamespace
 from tests.unit.server.app_state_patch import patch_app_state
+from tests.utils.repository_config import write_repository_config
 
 
 # ---------------------------------------------------------------------------
@@ -173,7 +174,7 @@ class TestInlineQueryTemporalRepoPathFallback:
 
         backend = _build_registry(tmp_path)
         index_dir = tmp_path / "index-temporal"
-        index_dir.mkdir()
+        write_repository_config(index_dir)
         backend.register_repo("trepo-global", "trepo", None, str(index_dir))
 
         golden_repos_dir = tmp_path / "golden-repos"
@@ -200,7 +201,7 @@ class TestInlineQueryTemporalRepoPathFallback:
         stale_index = tmp_path / "stale-temporal"
         stale_index.mkdir()
         current_target = tmp_path / "current-temporal"
-        current_target.mkdir()
+        write_repository_config(current_target)
         backend.register_repo("trepo-global", "trepo", None, str(stale_index))
 
         golden_repos_dir = tmp_path / "golden-repos"

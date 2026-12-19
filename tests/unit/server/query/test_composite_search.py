@@ -1116,8 +1116,11 @@ def test_an_ordinary_repository_reports_an_unusable_config_as_a_failed_search(
     config = tmp_path / ".code-indexer" / "config.json"
     config.parent.mkdir()
     config.write_text("[]")
+    from code_indexer.server.query.semantic_query_manager import (
+        SearchRepositoryNotFoundError,
+    )
 
-    with pytest.raises(AttributeError):
+    with pytest.raises(SearchRepositoryNotFoundError):
         _search(tmp_path, tmp_path)
 
     assert "Failed to search repository" in caplog.text

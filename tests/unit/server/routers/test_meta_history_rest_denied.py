@@ -38,6 +38,7 @@ from tests.shared.cidx_meta_visibility_fixture import (
     CidxMetaFixture,
     build_cidx_meta_fixture,
 )
+from tests.utils.repository_config import write_repository_config
 
 CATALOG_CLONE = "team-notes"
 GIT_REFUSAL = CatalogSurface.GIT_HISTORY.refusal
@@ -80,6 +81,7 @@ def _activate(data_dir: Path, source: Path, username: str) -> None:
         check=True,
         capture_output=True,
     )
+    write_repository_config(user_dir / CATALOG_CLONE)
     metadata = {
         "user_alias": CATALOG_CLONE,
         "golden_repo_alias": "cidx-meta",

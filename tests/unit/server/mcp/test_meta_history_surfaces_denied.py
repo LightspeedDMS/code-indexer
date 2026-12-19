@@ -88,6 +88,9 @@ def _activate(data_dir: Path, source: Path, username: str, alias: str) -> None:
         check=True,
         capture_output=True,
     )
+    from tests.utils.repository_config import write_repository_config
+
+    write_repository_config(user_dir / alias)
     metadata = {
         "user_alias": alias,
         "golden_repo_alias": "cidx-meta",
@@ -136,6 +139,10 @@ def _build_server(
     )
     alpha = tmp_path / "sources" / ALPHA
     _make_repo(alpha, {"main.py": "print('alpha')\n"}, delete_after=[])
+    from tests.utils.repository_config import write_repository_config
+
+    for served_target in (catalog, alpha):
+        write_repository_config(served_target)
 
     golden_dir = tmp_path / "server" / "data" / "golden-repos"
     aliases = golden_dir / "aliases"

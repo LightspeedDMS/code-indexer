@@ -364,9 +364,21 @@ def search_code(
                 total_latency_ms=elapsed_ms(_search_start),
                 correlation_id=get_correlation_id(),
             )
-        return _mcp_response(
-            {"success": False, "error": outcome.message, "results": []}
+        from code_indexer.server.query.semantic_query_manager import (
+            SearchRepositoryNotFoundError,
         )
+        from code_indexer.server.services.search_event_outcomes import (
+            REPOSITORY_NOT_FOUND_CODE,
+        )
+
+        failure: Dict[str, Any] = {
+            "success": False,
+            "error": outcome.message,
+            "results": [],
+        }
+        if isinstance(e, SearchRepositoryNotFoundError):
+            failure["error_code"] = REPOSITORY_NOT_FOUND_CODE
+        return _mcp_response(failure)
     finally:
         # Issue #1159: always reset ContextVar so it never leaks into the next request.
         _search_event_ctx.reset(_ctx_token)

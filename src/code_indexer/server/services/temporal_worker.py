@@ -302,10 +302,14 @@ def _build_temporal_backend(
 ) -> Tuple[Any, Any, Any]:
     """Reconstruct the temporal backend rooted at the resolved location, with
     the golden repo's own temporal config applied."""
+    from code_indexer.server.query.repository_not_found import load_repository_config
+
+    alias = worker_input.repository_alias
     config, index_path, vector_store = reconstruct_temporal_backend(
         Path(worker_input.repo_path),
-        worker_input.repository_alias,
+        alias,
         temporal_index_dir=golden_ctx.temporal_index_dir,
+        load_config=lambda path: load_repository_config(alias, path),
     )
     config = _apply_golden_temporal_config(
         config, golden_ctx.alias, golden_ctx.activated_repo_manager, job_id

@@ -49,12 +49,25 @@ def _resolve_temporal_repo_path(
 
     Returns (repo_path, None) on success, (None, error_envelope) on failure.
     """
+    from code_indexer.server.query.repository_not_found import (
+        repository_not_found,
+        require_activated_repository,
+        require_served_repository_config,
+    )
+    from code_indexer.server.query.semantic_query_manager import (
+        SearchRepositoryNotFoundError,
+    )
+
     if repository_alias.endswith("-global"):
         _repo_entry, target_path, err = _resolve_global_repo_target(
             repository_alias, user
         )
         if err is not None:
             return None, err
+        try:
+            require_served_repository_config(repository_alias, str(target_path))
+        except SearchRepositoryNotFoundError as exc:
+            return None, _not_found_response(exc)
         return str(target_path), None
 
     _arm = getattr(_utils.app_module, "activated_repo_manager", None)
@@ -70,15 +83,23 @@ def _resolve_temporal_repo_path(
     try:
         repo_path = _arm.get_activated_repo_path(user.username, repository_alias)
     except Exception as exc:
-        return None, _mcp_response(
-            {
-                "success": False,
-                "error": str(exc),
-                "error_code": REPOSITORY_NOT_FOUND_CODE,
-                "results": [],
-            }
-        )
+        return None, _not_found_response(repository_not_found(repository_alias, exc))
+    try:
+        require_activated_repository(_arm, user.username, repository_alias, repo_path)
+    except SearchRepositoryNotFoundError as exc:
+        return None, _not_found_response(exc)
     return str(repo_path), None
+
+
+def _not_found_response(error: Exception) -> Dict[str, Any]:
+    return _mcp_response(
+        {
+            "success": False,
+            "error": str(error),
+            "error_code": REPOSITORY_NOT_FOUND_CODE,
+            "results": [],
+        }
+    )
 
 
 @reads_served_indexes

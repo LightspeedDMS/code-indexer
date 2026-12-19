@@ -24,6 +24,7 @@ TDD: written BEFORE implementation.
 """
 
 import inspect
+import os
 
 import pytest
 
@@ -38,6 +39,12 @@ from code_indexer.services.temporal.temporal_search_service import (
     TemporalSearchResults,
 )
 from code_indexer.services.temporal.temporal_worker_input import TemporalWorkerInput
+from tests.utils.repository_config import (
+    INVALID_ENCODING_CONFIG,
+    SCHEMA_INVALID_CONFIG,
+    SYNTHETIC_CONFIG_PATH,
+    write_repository_config,
+)
 
 
 @pytest.fixture
@@ -281,6 +288,83 @@ class TestRunTemporalWorkerFinalWriteFailureIsJobFatal:
 
         with pytest.raises(TemporalSnapshotPersistenceError):
             run_temporal_worker(worker_input, payload_cache, job_id="job-5")
+
+
+def _write_repository_config(repo_path, state):
+    if state == "missing":
+        return
+    content = {
+        "corrupt": "{not json",
+        "invalid-encoding": INVALID_ENCODING_CONFIG,
+        "schema-invalid": SCHEMA_INVALID_CONFIG,
+    }.get(state, "{}")
+    config_file = write_repository_config(repo_path, content)
+    if state == "unreadable":
+        os.chmod(config_file, 0)
+
+
+class TestRunTemporalWorkerUnknownRepository:
+    @pytest.mark.parametrize(
+        "state",
+        [
+            "missing",
+            "corrupt",
+            "invalid-encoding",
+            "schema-invalid",
+            pytest.param(
+                "unreadable",
+                marks=pytest.mark.skipif(
+                    os.geteuid() == 0, reason="root reads a file whatever its mode"
+                ),
+            ),
+        ],
+    )
+    def test_unknown_repository_fails_not_found_without_server_paths(
+        self, payload_cache, tmp_path, state
+    ):
+        from code_indexer.server.query.semantic_query_manager import (
+            SearchRepositoryNotFoundError,
+        )
+        from code_indexer.server.repositories.activated_repo_manager import (
+            ActivatedRepoManager,
+        )
+        from code_indexer.server.services.temporal_poll_job_status import (
+            poll_temporal_job_status,
+        )
+
+        data_dir = tmp_path / "data"
+        manager = ActivatedRepoManager(data_dir=str(data_dir))
+        repo_path = data_dir / "activated-repos" / "alice" / "unknown-repo"
+        _write_repository_config(repo_path, state)
+        worker_input = _make_worker_input(
+            tmp_path, repo_path=str(repo_path), repository_alias="unknown-repo"
+        )
+
+        try:
+            with pytest.raises(SearchRepositoryNotFoundError) as raised:
+                run_temporal_worker(
+                    worker_input,
+                    payload_cache,
+                    job_id="job-6",
+                    activated_repo_manager=manager,
+                )
+        finally:
+            if state == "unreadable":
+                os.chmod(repo_path / ".code-indexer" / "config.json", 0o600)
+
+        polled = poll_temporal_job_status(
+            {"status": "failed", "error": str(raised.value)},
+            lambda: None,
+            None,
+            "alice",
+            False,
+        )
+        text = polled["error"]
+        assert polled["status"] == "failed"
+        assert "unknown-repo" in text
+        assert str(tmp_path) not in text
+        assert f"{os.sep}activated-repos{os.sep}" not in text
+        assert SYNTHETIC_CONFIG_PATH not in text
 
 
 if __name__ == "__main__":

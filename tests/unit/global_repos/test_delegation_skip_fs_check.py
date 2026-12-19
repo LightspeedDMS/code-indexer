@@ -247,7 +247,7 @@ class TestResolveGlobalRepoTargetDelegated:
         assert repo_entry["alias_name"] == "example-router-global"
 
     def test_raises_repository_not_found_when_not_delegated_and_missing(
-        self, tmp_path: Path, bind_server_app_attr
+        self, tmp_path: Path, bind_server_app_attr, caplog
     ) -> None:
         """A local target missing on disk is the caller's unknown repository
         (SearchRepositoryNotFoundError, whose text reaches the client), never a
@@ -287,6 +287,13 @@ class TestResolveGlobalRepoTargetDelegated:
             pytest.raises(SearchRepositoryNotFoundError),
         ):
             _resolve_global_repo_target("example-router-global", _test_user())
+
+        [record] = [
+            r
+            for r in caplog.records
+            if r.name == "code_indexer.server.query.repository_not_found"
+        ]
+        assert record.levelname == "ERROR"
 
 
 class TestResolveGlobalRepoPathOrIndexDelegated:

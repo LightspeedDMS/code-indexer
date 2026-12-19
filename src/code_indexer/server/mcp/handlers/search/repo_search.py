@@ -140,16 +140,15 @@ def _resolve_global_repo_target(repository_alias: str, user: User) -> tuple:
         return None, None, err
 
     if not delegated and not Path(target_path).exists():
-        from code_indexer.server.query.semantic_query_manager import (
-            SearchRepositoryNotFoundError,
+        from code_indexer.server.query.repository_not_found import (
+            repository_not_found,
         )
 
-        logger.error(
-            "Global repository %r target is missing on disk: %s",
+        raise repository_not_found(
             repository_alias,
-            target_path,
+            f"global repository target is missing on disk: {target_path}",
+            level=logging.ERROR,
         )
-        raise SearchRepositoryNotFoundError(repository_alias)
 
     return repo_entry, target_path, None
 

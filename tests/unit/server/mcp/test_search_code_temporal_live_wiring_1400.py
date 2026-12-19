@@ -57,12 +57,13 @@ def _base_params(**overrides: Any) -> Dict[str, Any]:
 @pytest.fixture(autouse=True)
 def _patch_app_module(monkeypatch, tmp_path):
     """Minimal real-shaped app_module stand-in: activated_repo_manager
-    resolves a real (but empty) directory as the repo path; no golden
+    resolves a real directory holding only a repository config; no golden
     repo manager needed for the activated-repo case tested here."""
     import code_indexer.server.mcp.handlers._utils as utils_module
+    from tests.utils.repository_config import write_repository_config
 
     repo_dir = tmp_path / "activated-repo"
-    repo_dir.mkdir()
+    write_repository_config(repo_dir)
 
     mock_app_module = MagicMock()
     mock_app_module.activated_repo_manager.get_activated_repo_path.return_value = str(
@@ -259,13 +260,14 @@ class TestCompositeRepositoryRefusal:
         self, _patch_app_module, bind_server_app_attr, tmp_path
     ):
         from code_indexer.server.mcp.handlers.search import search_code
+        from tests.utils.repository_config import write_repository_config
 
         alias = "example-repo-global"
         manager = _patch_app_module.app.state.activated_repo_manager
         manager.registration.return_value = {"is_composite": True}
         golden_repos_dir = tmp_path / "golden-repos"
         global_repo_dir = golden_repos_dir / "example-repo"
-        global_repo_dir.mkdir(parents=True)
+        write_repository_config(global_repo_dir)
         AliasManager(str(golden_repos_dir / "aliases")).create_alias(
             alias, str(global_repo_dir)
         )

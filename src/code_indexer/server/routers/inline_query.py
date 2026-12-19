@@ -291,12 +291,24 @@ def _resolve_temporal_repo_path_rest(
                     "error_code": REPOSITORY_NOT_FOUND_CODE,
                 },
             )
+        from code_indexer.server.query.repository_not_found import (
+            require_served_repository_config,
+        )
+
+        require_served_repository_config(repository_alias, str(resolved_path))
         return str(resolved_path), None
+
+    from code_indexer.server.query.repository_not_found import (
+        require_activated_repository,
+    )
 
     repo_path = (
         PathLib(activated_repo_manager.activated_repos_dir)
         / current_user.username
         / repository_alias
+    )
+    require_activated_repository(
+        activated_repo_manager, current_user.username, repository_alias, str(repo_path)
     )
     return str(repo_path), None
 

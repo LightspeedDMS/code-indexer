@@ -259,6 +259,7 @@ def reconstruct_temporal_backend(
     repository_alias: str,
     shard_ownership: Optional[Any] = None,
     temporal_index_dir: Optional[Path] = None,
+    load_config: Optional[Callable[[Path], Any]] = None,
 ) -> Tuple[Any, Path, Any]:
     """Reconstruct (config, index_path, vector_store) for a temporal query.
 
@@ -302,7 +303,7 @@ def reconstruct_temporal_backend(
     # create_with_backtrack()'s silent ancestor-backtrack / bare-Config()
     # defaulting -- which would otherwise feed the temporal fusion
     # dispatch the WRONG embedder/config settings for this repo.
-    config = ConfigManager.load_verified_config(repo_path)
+    config = (load_config or ConfigManager.load_verified_config)(repo_path)
 
     # This function only ever runs in server context (the inline temporal
     # query path and the standalone temporal worker), so the
@@ -1676,6 +1677,11 @@ class SemanticQueryManager:
                 # (e.g. a missing FTS index) is logged and skipped below.
                 if isinstance(e, SearchParameterError):
                     raise
+                # ^ invariant one requested target not found => rejection type kept (404, no event row) before the timeout text check; test:test_single_activation_answers_not_found_and_records_no_event
+                if len(user_repos) == 1 and isinstance(
+                    e, SearchRepositoryNotFoundError
+                ):
+                    raise
                 # If it's a timeout or other critical error from one repo, propagate it
                 if isinstance(e, TimeoutError) or (
                     not isinstance(e, (CompositeMemberError, SearchFailedError))
@@ -2037,7 +2043,12 @@ class SemanticQueryManager:
                 is_composite = self._is_composite_repository(Path(repo_path))
             except Exception as e:
                 # ^ order unusable config of an ordinary repository raises in the primary search below, after the provider strategies
-                config_error = e
+                from .repository_not_found import repository_not_found
+
+                # ^ security unreadable or invalid config => alias-only not-found, detail log only; test:test_failed_job_names_only_the_alias_on_every_reader
+                config_error = repository_not_found(
+                    repository_alias, f"{type(e).__name__}: {e}"
+                )
         if is_composite:
             from .composite_search import search_composite_members
 

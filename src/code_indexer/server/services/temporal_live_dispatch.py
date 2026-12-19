@@ -287,6 +287,10 @@ def _parse_completed_at_epoch(completed_at_iso: Optional[str]) -> Optional[float
         return None
 
 
+def temporal_search_delegated() -> bool:
+    return active_search_backend() is not None
+
+
 @reads_served_indexes
 def execute_live_temporal_search(
     worker_input: TemporalWorkerInput,
@@ -356,7 +360,7 @@ def execute_live_temporal_search(
     """
     # Fail loud under search delegation: no temporal query is submitted to a
     # worker that would read local temporal indexes this pod does not have.
-    if active_search_backend() is not None:
+    if temporal_search_delegated():
         logger.error(TEMPORAL_NOT_DELEGATED_MESSAGE)
         return {
             "status": "failed",

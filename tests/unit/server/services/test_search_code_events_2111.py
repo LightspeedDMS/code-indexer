@@ -346,6 +346,7 @@ class TestRejections:
             )
 
         assert body["success"] is False
+        assert body["error_code"] == "REPOSITORY_NOT_FOUND", body
         assert _rows(rec) == []
 
 
