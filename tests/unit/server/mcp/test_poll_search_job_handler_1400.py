@@ -109,6 +109,79 @@ class TestHandlePollSearchJobDelegatesToCoreLogic:
         assert payload["shards_completed"] == 2
         assert payload["shards_total"] == 2
 
+    def test_semantic_query_job_is_delivered_truncated_with_stored_rows_untouched(
+        self, tmp_path, monkeypatch
+    ):
+        from code_indexer.server.cache.payload_cache import (
+            PayloadCache,
+            PayloadCacheConfig,
+        )
+        from code_indexer.server.mcp.handlers import search as search_module
+        from code_indexer.server.mcp.handlers.search import (
+            cached_content as cached_content_module,
+        )
+        from tests.unit.server.app_state_patch import patch_app_state
+
+        snippet = "def example():\n" + "x" * 60
+        job_status: dict = {
+            "status": "completed",
+            "operation_type": "semantic_query",
+            "repo_alias": "example-repo",
+            "result": {
+                "results": [
+                    {
+                        "file_path": "a.py",
+                        "code_snippet": snippet,
+                        "repository_alias": "example-repo",
+                    }
+                ],
+                "total_results": 1,
+            },
+        }
+        mock_bgm = MagicMock()
+        mock_bgm.get_job_status.return_value = job_status
+        cache = PayloadCache(
+            db_path=tmp_path / "payload.db",
+            config=PayloadCacheConfig(preview_size_chars=12),
+        )
+        cache.initialize()
+        app_state = search_module._utils.app_module.app.state
+        patch_app_state(monkeypatch, app_state, "payload_cache", cache)
+        try:
+            with (
+                patch.object(
+                    search_module._utils.app_module,
+                    "background_job_manager",
+                    mock_bgm,
+                ),
+                patch.object(
+                    cached_content_module,
+                    "read_temporal_snapshot",
+                    return_value=None,
+                ),
+                patch.object(
+                    cached_content_module,
+                    "_get_access_filtering_service",
+                    return_value=MagicMock(is_admin_user=lambda u: True),
+                ),
+            ):
+                response = search_module.handle_poll_search_job(
+                    {"job_id": "job-3"}, _make_user()
+                )
+            payload = json.loads(response["content"][0]["text"])
+            row = payload["results"][0]
+            assert payload["status"] == "completed"
+            assert "code_snippet" not in row
+            assert row["preview"] == snippet[:12]
+            assert cache.retrieve_full(row["cache_handle"]) == snippet
+            assert job_status["result"]["results"][0] == {
+                "file_path": "a.py",
+                "code_snippet": snippet,
+                "repository_alias": "example-repo",
+            }
+        finally:
+            cache.close()
+
 
 if __name__ == "__main__":
     pytest.main([__file__, "-v"])

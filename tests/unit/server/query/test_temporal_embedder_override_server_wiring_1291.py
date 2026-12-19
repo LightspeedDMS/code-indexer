@@ -38,6 +38,8 @@ from contextlib import ExitStack
 from pathlib import Path
 from unittest.mock import MagicMock, patch
 
+import pytest
+
 
 # ---------------------------------------------------------------------------
 # 1. SemanticQueryManager._execute_temporal_query forwards temporal_embedder
@@ -280,19 +282,53 @@ class TestSemanticQueryRequestTemporalEmbedderField:
 
 
 class TestInlineQueryRouteThreadsEmbedderOverride:
-    def _route_source(self) -> str:
-        from code_indexer.server.routers import inline_query
+    @pytest.mark.parametrize("search_mode", ["semantic", "hybrid"])
+    def test_query_user_repositories_call_site_passes_temporal_embedder(
+        self, search_mode
+    ):
+        from fastapi import FastAPI
+        from fastapi.testclient import TestClient
 
-        return inspect.getsource(inline_query.register_query_routes)
+        from code_indexer.server.auth import dependencies
+        from code_indexer.server.auth.user_manager import User, UserRole
+        from code_indexer.server.routers.inline_query import register_query_routes
 
-    def test_both_query_user_repositories_call_sites_pass_temporal_embedder(self):
-        source = self._route_source()
-        occurrences = source.count("temporal_embedder=request.temporal_embedder")
-        assert occurrences >= 2, (
-            "Both query_user_repositories() call sites (hybrid mode and "
-            "default semantic mode) must pass temporal_embedder=request."
-            f"temporal_embedder. Found {occurrences} occurrence(s)."
+        manager = MagicMock()
+        manager.query_user_repositories.return_value = {
+            "results": [],
+            "total_results": 0,
+            "query_metadata": {},
+        }
+        arm = MagicMock()
+        # ^ why an activation with no FTS index, not one with it; hybrid then degrades into its own semantic leg
+        arm.list_activated_repositories.return_value = [
+            {"user_alias": "example-repo", "username": "alice"}
+        ]
+        app = FastAPI()
+        app.state.payload_cache = None
+        app.state.access_filtering_service = None
+        app.state.search_event_log_writer = None
+        register_query_routes(
+            app, semantic_query_manager=manager, activated_repo_manager=arm
         )
+        user = MagicMock(spec=User)
+        user.username = "alice"
+        user.role = UserRole.NORMAL_USER
+        app.dependency_overrides[dependencies.get_current_user] = lambda: user
+
+        response = TestClient(app).post(
+            "/api/query",
+            json={
+                "query_text": "find auth",
+                "search_mode": search_mode,
+                "temporal_embedder": "embed-v4.0",
+            },
+        )
+
+        assert response.status_code == 200, response.text
+        manager.query_user_repositories.assert_called_once()
+        call = manager.query_user_repositories.call_args
+        assert call.kwargs["temporal_embedder"] == "embed-v4.0"
 
 
 # ---------------------------------------------------------------------------

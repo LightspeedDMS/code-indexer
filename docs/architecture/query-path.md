@@ -155,7 +155,8 @@ routing and searches each member in process, one after another, with the same si
   are cut to `limit`. MCP rows and REST semantic rows also carry `source_repo`; REST full-text rows and both
   legs of REST hybrid carry only the member-prefixed `path`. Path filters apply inside each member (`src/*`,
   not `backend-repo/src/*`);
-  as for any repository, the semantic search of REST `/api/query` applies `exclude_path` but not `path_filter`.
+  as for any repository, the semantic search of REST `/api/query` (sync and `async_query`) applies both `path_filter`
+  and `exclude_path`.
 - **All or error.** Any member failure fails the whole search: a missing index, an index that cannot answer, or no
   embedding provider answering. In REST full-text and hybrid mode an invalid regex answers 400, and an index that cannot
   be opened or read answers 500 (a timeout 504). A temporal search is refused ("Temporal queries are not supported for
@@ -168,7 +169,8 @@ routing and searches each member in process, one after another, with the same si
   `search_code` (an error
   result) and REST `/api/query` (400, sync and `async_query`) refuse any of `time_range`, `time_range_all`,
   `at_commit`, `diff_type`, `author` or `chunk_type` before catalog handle binding, before any member is read and
-  before temporal dispatch or job submission; a registration that cannot be read answers the REST route's structured
+  before temporal dispatch or job submission (on `async_query` the 400 detail keeps this explanation and also names
+  every field `async_query` does not apply); a registration that cannot be read answers the REST route's structured
   search error. The Web UI query page is refused by the query manager's composite guard, after the page lists
   repositories and before any member is searched; the page shows a generic search failure with a correlation id (the
   refusal message is logged at WARNING, not shown). Under a delegated search backend a temporal request is refused with
@@ -390,6 +392,11 @@ stored in `PayloadCache` (`server/cache/payload_cache.py`), installed as `app.st
 `server/startup/lifespan.py`: SQLite at `<golden_repos_dir>/.cache/payload_cache.db` in solo mode, the PostgreSQL
 `payload_cache` table in a cluster, so a handle written on one node can be read on another. All oversized results of
 one response are stored with one `store_batch()` call. Entries expire after `payload_cache_ttl_seconds` (default 900).
+A REST `async_query` job stores its rows whole; every read of it (`GET /api/jobs/{job_id}`,
+`GET /api/query/result/{job_id}`, MCP `poll_search_job`) first re-projects catalog rows for the caller, then truncates
+and mints fresh handles (`server/services/semantic_job_delivery.py`). Those handles expire after
+`payload_cache_ttl_seconds` like any other; the stored job result does not expire with them, so a client holding a
+handle past that TTL polls the job again for a fresh one.
 Clients fetch the rest of a search result with the MCP tool `get_cached_content`
 (`server/mcp/handlers/search/cached_content.py`); truncated X-Ray results use `cidx_fetch_cached_payload`.
 

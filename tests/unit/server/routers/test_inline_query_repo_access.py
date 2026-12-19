@@ -12,7 +12,6 @@ from __future__ import annotations
 
 import json
 import shutil
-import time
 from contextlib import contextmanager
 from pathlib import Path
 from typing import Any, Dict, Iterator, List, Optional, Set
@@ -41,8 +40,7 @@ from tests.unit.server.query.query_repo_access_env import (
     build_server_db_template,
     global_alias,
 )
-
-_TERMINAL = {"completed", "failed", "cancelled"}
+from tests.unit.server.job_polling import poll_job
 
 
 def _user(username: str, role: UserRole) -> User:
@@ -160,19 +158,6 @@ def _post(env: QueryAccessEnv, user: User, body: Dict[str, Any]) -> Any:
         return client.post("/api/query", json=body)
 
 
-def _poll_job(client: TestClient, job_id: str) -> Dict[str, Any]:
-    """Poll GET /api/jobs/{id} until terminal (bounded)."""
-    deadline = time.monotonic() + 30
-    while time.monotonic() < deadline:
-        resp = client.get(f"/api/jobs/{job_id}")
-        assert resp.status_code == 200, resp.text
-        body: Dict[str, Any] = resp.json()
-        if body["status"] in _TERMINAL:
-            return body
-        time.sleep(0.05)
-    raise AssertionError(f"job {job_id} did not finish within 30s")
-
-
 def _repos_of(rows: List[Dict[str, Any]]) -> Set[str]:
     return {r["repository_alias"] for r in rows}
 
@@ -230,7 +215,7 @@ class TestAsyncFrontDoor:
             )
             assert submit.status_code == 202, submit.text
             job_id = submit.json()["job_id"]
-            job = _poll_job(client, job_id)
+            job = poll_job(client, job_id)
             result_resp = client.get(f"/api/query/result/{job_id}")
 
         assert job["status"] == "completed", job
@@ -255,7 +240,7 @@ class TestAsyncFrontDoor:
             )
             assert submit.status_code == 202, submit.text
             job_id = submit.json()["job_id"]
-            assert _poll_job(owner, job_id)["status"] == "completed"
+            assert poll_job(owner, job_id)["status"] == "completed"
 
         with _client(env, OTHER_NON_ADMIN, env.access_service) as other:
             jobs_resp = other.get(f"/api/jobs/{job_id}")
@@ -413,7 +398,7 @@ class TestMissingAccessServiceRest:
                 "/api/query", json={"query_text": "find", "async_query": True}
             )
             assert submit.status_code == 202, submit.text
-            job = _poll_job(client, submit.json()["job_id"])
+            job = poll_job(client, submit.json()["job_id"])
 
         assert job["status"] == "failed", job
         assert job["result"] is None
@@ -427,7 +412,7 @@ class TestMissingAccessServiceRest:
             )
             assert submit.status_code == 202, submit.text
             job_id = submit.json()["job_id"]
-            job = _poll_job(client, job_id)
+            job = poll_job(client, job_id)
             jobs_resp = client.get(f"/api/jobs/{job_id}")
             result_resp = client.get(f"/api/query/result/{job_id}")
 
@@ -456,7 +441,7 @@ class TestMissingAccessServiceRest:
                 },
             )
             assert submit.status_code == 202, submit.text
-            job = _poll_job(client, submit.json()["job_id"])
+            job = poll_job(client, submit.json()["job_id"])
 
         assert job["status"] == "completed", job
         assert _repos_of(job["result"]["results"]) == {OWN_ACTIVATION}

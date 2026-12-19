@@ -209,21 +209,31 @@ class TestSemanticQueryEndpoint:
         assert "message" in data
         assert data["job_id"] == "job-123"
 
-        from unittest.mock import ANY
-
         from code_indexer.server.services.search_event_recording import (
             PendingSearchEvent,
         )
 
-        mock_submit.assert_called_once_with(
-            username="testuser",
-            query_text="complex query",
-            repository_alias=None,
-            limit=10,
-            min_score=None,
-            file_extensions=None,
-            search_event=ANY,
-        )
+        mock_submit.assert_called_once()
+        submitted = mock_submit.call_args.kwargs
+        assert {
+            k: submitted[k]
+            for k in (
+                "username",
+                "query_text",
+                "repository_alias",
+                "limit",
+                "min_score",
+                "file_extensions",
+            )
+        } == {
+            "username": "testuser",
+            "query_text": "complex query",
+            "repository_alias": None,
+            "limit": 10,
+            "min_score": None,
+            "file_extensions": None,
+        }
+        assert callable(submitted["finish"])
         # Bug #2113: the job records the search when it completes.
         search_event = mock_submit.call_args.kwargs["search_event"]
         assert isinstance(search_event, PendingSearchEvent)

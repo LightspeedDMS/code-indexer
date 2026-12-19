@@ -195,6 +195,36 @@ def ranked_store_search(
             del app_module.app.state.http_client_factory
 
 
+def _reverse_rerank(
+    self: Any,
+    query: str,
+    documents: List[str],
+    top_k: Optional[int] = None,
+    instruction: Optional[str] = None,
+) -> List[Any]:
+    from code_indexer.server.clients.reranker_clients import RerankResult
+
+    order = list(reversed(range(len(documents))))
+    ranked = [
+        RerankResult(index=i, relevance_score=1.0 - n / len(order))
+        for n, i in enumerate(order)
+    ]
+    return ranked[:top_k] if top_k else ranked
+
+
+def reversing_reranker(monkeypatch: Any) -> None:
+    from code_indexer.server.clients.reranker_clients import VoyageRerankerClient
+    from code_indexer.server.services.config_service import get_config_service
+    from code_indexer.server.utils.config_manager import RerankConfig
+
+    monkeypatch.setattr(
+        get_config_service().get_config(),
+        "rerank_config",
+        RerankConfig(voyage_reranker_model="example-rerank-model"),
+    )
+    monkeypatch.setattr(VoyageRerankerClient, "rerank", _reverse_rerank)
+
+
 # ---------------------------------------------------------------- oracles
 
 

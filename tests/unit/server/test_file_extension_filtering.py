@@ -377,21 +377,30 @@ class TestFileExtensionFiltering:
         data = response.json()
         assert data["job_id"] == "job-456"
 
-        from unittest.mock import ANY
-
         from code_indexer.server.services.search_event_recording import (
             PendingSearchEvent,
         )
 
-        mock_submit.assert_called_once_with(
-            username="testuser",
-            query_text="async test",
-            repository_alias=None,
-            limit=15,
-            min_score=None,
-            file_extensions=[".py", ".ts"],
-            search_event=ANY,
-        )
+        mock_submit.assert_called_once()
+        submitted = mock_submit.call_args.kwargs
+        assert {
+            k: submitted[k]
+            for k in (
+                "username",
+                "query_text",
+                "repository_alias",
+                "limit",
+                "min_score",
+                "file_extensions",
+            )
+        } == {
+            "username": "testuser",
+            "query_text": "async test",
+            "repository_alias": None,
+            "limit": 15,
+            "min_score": None,
+            "file_extensions": [".py", ".ts"],
+        }
         # Bug #2113: the job records the search when it completes.
         assert isinstance(
             mock_submit.call_args.kwargs["search_event"], PendingSearchEvent

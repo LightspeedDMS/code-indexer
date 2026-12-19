@@ -1193,6 +1193,9 @@ class SemanticQueryManager:
         min_score: Optional[float] = None,
         file_extensions: Optional[List[str]] = None,
         search_event: Optional["PendingSearchEvent"] = None,
+        # ^ hazard dropping search_filters or finish => job ignores request filters; test:test_rest_async_job_filters_like_sync
+        finish: Optional[Callable[[Dict[str, Any]], Dict[str, Any]]] = None,
+        **search_filters: Any,
     ) -> str:
         """
         Submit a semantic query as a background job.
@@ -1221,6 +1224,10 @@ class SemanticQueryManager:
         # cancel_check: BackgroundJobManager injects its cancellation check
         # into any job that declares it; it is passed to record_result below
         # (Bug #2113: a job cancelled while it ran records no search event).
+        def _search(kwargs: Dict[str, Any]) -> Dict[str, Any]:
+            result = self.query_user_repositories(**kwargs)
+            return result if finish is None else finish(result)
+
         def _tracked_query_user_repositories(
             cancel_check: Optional[Callable[[], bool]] = None, **kwargs: Any
         ) -> Dict[str, Any]:
@@ -1231,7 +1238,7 @@ class SemanticQueryManager:
                 kwargs.get("repository_alias"),
             ):
                 if search_event is None:
-                    return self.query_user_repositories(**kwargs)
+                    return _search(kwargs)
                 from code_indexer.server.services.search_event_context import (
                     _search_event_ctx,
                 )
@@ -1241,7 +1248,7 @@ class SemanticQueryManager:
                 # captured, then record the result unless it was cancelled.
                 token = _search_event_ctx.set(search_event.context)
                 try:
-                    result = self.query_user_repositories(**kwargs)
+                    result = _search(kwargs)
                 except Exception as exc:
                     # Story #2117: a job that failed is recorded as a failure.
                     search_event.record_failure(exc, cancel_check)
@@ -1251,9 +1258,13 @@ class SemanticQueryManager:
                 search_event.record_result(result, cancel_check)
                 return result
 
+        from code_indexer.server.services.semantic_job_delivery import (
+            SEMANTIC_QUERY_OPERATION,
+        )
+
         # Submit background job
         job_id = self.background_job_manager.submit_job(
-            "semantic_query",
+            SEMANTIC_QUERY_OPERATION,
             _tracked_query_user_repositories,  # type: ignore[arg-type]
             username=username,
             query_text=query_text,
@@ -1261,6 +1272,7 @@ class SemanticQueryManager:
             limit=limit,
             min_score=min_score,
             file_extensions=file_extensions,
+            **search_filters,
             submitter_username=username,
             repo_alias=repository_alias,  # AC5: Fix unknown repo bug
         )
@@ -2036,19 +2048,30 @@ class SemanticQueryManager:
         if extension_deadline is None:
             extension_deadline = extension_overfetch_deadline(file_extensions)
 
+        has_temporal = any(
+            [time_range, time_range_all, at_commit] + [diff_type, author, chunk_type]
+        )
         # ^ order composite members before strategy routing; a provider search of the composite root => empty success
         config_error: Optional[Exception] = None
+        ordinary_semantic = search_mode == "semantic" and not (
+            is_composite_member or has_temporal
+        )
         if not is_composite:
             try:
                 is_composite = self._is_composite_repository(Path(repo_path))
             except Exception as e:
-                # ^ order unusable config of an ordinary repository raises in the primary search below, after the provider strategies
                 from .repository_not_found import repository_not_found
 
                 # ^ security unreadable or invalid config => alias-only not-found, detail log only; test:test_failed_job_names_only_the_alias_on_every_reader
                 config_error = repository_not_found(
                     repository_alias, f"{type(e).__name__}: {e}"
                 )
+            if is_composite and ordinary_semantic:
+                from .repository_not_found import unreadable_config_error
+
+                # ^ security inferred proxy flag trusted only from a loadable config; invalid => alias-only not-found; test:test_failed_job_names_only_the_alias_on_every_reader
+                config_error = unreadable_config_error(repository_alias, repo_path)
+                is_composite = config_error is None
         if is_composite:
             from .composite_search import search_composite_members
 
@@ -2057,10 +2080,7 @@ class SemanticQueryManager:
                 Path(repo_path),
                 repository_alias,
                 is_composite=self._is_composite_repository,
-                temporal=any(
-                    [time_range, time_range_all, at_commit]
-                    + [diff_type, author, chunk_type]
-                ),
+                temporal=has_temporal,
                 limit=limit,
                 search_mode=search_mode,
                 query_text=query_text,
@@ -2085,6 +2105,15 @@ class SemanticQueryManager:
                 extension_deadline=extension_deadline,
                 _effective_strategy_out=_effective_strategy_out,
             )
+
+        if config_error is None and ordinary_semantic:
+            from .repository_not_found import unreadable_config_error
+
+            config_error = unreadable_config_error(repository_alias, repo_path)
+        # ^ order mapped config error raises before every provider strategy re-reads the config; test:test_unusable_config_fails_not_found_before_any_provider
+        if config_error is not None:
+            self._log_search_failure(repository_alias, repo_path, config_error)
+            raise config_error
 
         # Story #593: Handle SPECIFIC strategy routing
         if query_strategy == "specific" or preferred_provider:
@@ -2723,8 +2752,6 @@ class SemanticQueryManager:
             return all_results[:limit]
 
         try:
-            if config_error is not None:
-                raise config_error
             repo_path_obj = Path(repo_path)
 
             # TEMPORAL QUERY HANDLING (Story #446)
@@ -2852,18 +2879,23 @@ class SemanticQueryManager:
             return semantic_results
 
         except Exception as e:
-            logger.error(
-                format_error_log(
-                    "QUERY-MIGRATE-008",
-                    "Failed to search repository",
-                    repository_alias=repository_alias,
-                    repo_path=str(repo_path),
-                    error=str(e),
-                ),
-                extra=get_log_extra("QUERY-MIGRATE-008"),
-            )
+            self._log_search_failure(repository_alias, repo_path, e)
             # Re-raise exception to be handled by calling method
             raise
+
+    def _log_search_failure(
+        self, repository_alias: str, repo_path: str, error: Exception
+    ) -> None:
+        logger.error(
+            format_error_log(
+                "QUERY-MIGRATE-008",
+                "Failed to search repository",
+                repository_alias=repository_alias,
+                repo_path=str(repo_path),
+                error=str(error),
+            ),
+            extra=get_log_extra("QUERY-MIGRATE-008"),
+        )
 
     def _search_with_provider(
         self,

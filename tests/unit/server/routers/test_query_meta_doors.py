@@ -12,9 +12,8 @@ from __future__ import annotations
 import os
 import shlex
 import sys
-import time
 from pathlib import Path
-from typing import Any, Dict, Iterator, List
+from typing import Any, Dict, Iterator, List, Optional
 
 import pytest
 from fastapi.testclient import TestClient
@@ -29,11 +28,14 @@ from tests.unit.server.query.catalog_search_env import (
     catalog_app,
     dump,
 )
-from tests.unit.server.query.extension_filter_env_2047 import ranked_store_search
+from tests.unit.server.query.extension_filter_env_2047 import (
+    ranked_store_search,
+    reversing_reranker,
+)
 from tests.unit.server.app_state_patch import patch_app_state
+from tests.unit.server.job_polling import poll_job
 
 pytestmark = pytest.mark.timeout(90)
-_JOB_POLL_SECONDS = 30.0
 
 
 @pytest.fixture(scope="module")
@@ -172,14 +174,51 @@ def test_multi_query_catalog_rows_are_projected(
         assert catalog_rows == []
 
 
-def _wait_job(client: TestClient, job_id: str) -> Dict[str, Any]:
-    deadline = time.monotonic() + _JOB_POLL_SECONDS
-    while time.monotonic() < deadline:
-        status = dict(client.get(f"/api/jobs/{job_id}").json())
-        if status.get("status") in ("completed", "failed"):
-            return status
-        time.sleep(0.2)
-    raise AssertionError(f"job {job_id} did not finish")
+def _row_text(row: Dict[str, Any], cache: PayloadCache) -> str:
+    if "code_snippet" in row:
+        return str(row["code_snippet"])
+    assert row.get("cache_handle"), row
+    return cache.retrieve_full(row["cache_handle"])
+
+
+# ^ invariant rerank limit x5 rerank x2 access over-fetch <= 200; InternalSemanticSearchRequest.limit
+@pytest.mark.parametrize(
+    ("rerank_query", "limit"), [(None, 40), ("example rerank", 20)]
+)
+def test_async_job_delivers_catalog_content_like_sync(
+    client: TestClient,
+    env: CatalogEnv,
+    monkeypatch: pytest.MonkeyPatch,
+    rerank_query: Optional[str],
+    limit: int,
+) -> None:
+    body: Dict[str, Any] = dict(
+        query_text="talks", repository_alias=CATALOG_ALIAS, limit=limit
+    )
+    if rerank_query:
+        reversing_reranker(monkeypatch)
+        body["rerank_query"] = rerank_query
+    cache = env.app.state.payload_cache
+    sync_rows = _post(client, **body)["results"]
+    sync = {r["file_path"]: _row_text(r, cache) for r in sync_rows}
+    assert sync
+    if rerank_query:
+        assert all(isinstance(r.get("rerank_score"), float) for r in sync_rows)
+    job_id = _post(client, **body, async_query=True)["job_id"]
+    job = poll_job(client, job_id)
+    assert job["status"] == "completed", job
+    polled = client.get(f"/api/query/result/{job_id}").json()
+    for rows in (job["result"]["results"], polled["results"]):
+        assert {r["file_path"]: _row_text(r, cache) for r in rows} == sync
+        # ^ why compare without cache_handle, not with it; every read mints its own handles
+        assert [dict(r, cache_handle=None) for r in rows] == [
+            dict(r, cache_handle=None) for r in sync_rows
+        ]
+    stored = env.app.state.semantic_query_manager.background_job_manager.get_job_status(
+        job_id, RESTRICTED.username
+    )["result"]["results"]
+    # ^ invariant stored job rows hold no cache_handle; #2429
+    assert not _handles(stored)
 
 
 def test_async_job_results_are_rechecked_on_read(
@@ -192,7 +231,7 @@ def test_async_job_results_are_rechecked_on_read(
         limit=40,
         async_query=True,
     )["job_id"]
-    status = _wait_job(client, job_id)
+    status = poll_job(client, job_id)
     assert status["status"] == "completed", status
     assert CANARY not in dump(status["result"])
     assert f"{ALPHA}.md" in dump(status["result"])

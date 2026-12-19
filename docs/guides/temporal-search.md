@@ -163,6 +163,9 @@ The server's REST `POST /api/query` and MCP `search_code` accept `time_range`, `
 `author`, `chunk_type`, `diff_type` and `temporal_embedder` (see the
 [Query Parameter Inventory](query.md#query-parameter-inventory)). `at_commit` takes a commit hash or ref, resolves it
 with git and limits results to commits at or before it; an unresolvable ref is an error (HTTP 400 on REST).
+REST `async_query: true` does not run temporal searches: a request with any of these parameters is refused with
+HTTP 400 naming them; send it without `async_query` (see the `async_query` row of the
+[Query Parameter Inventory](query.md#query-parameter-inventory)).
 A temporal search of a composite repository is refused, see
 [Composite repositories](../architecture/query-path.md#composite-repositories).
 

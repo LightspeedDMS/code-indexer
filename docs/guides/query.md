@@ -335,7 +335,7 @@ One table for all three interfaces. The CLI is `cidx query`; REST is `POST /api/
 | preferred provider | - | - | `preferred_provider` | none | `specific` strategy only |
 | response format | - | - | `response_format` | `flat` | multi-repo: `flat` or `grouped` |
 | skip embedding cache | - | `no_embedding_cache_shortcut` | `no_embedding_cache_shortcut` | false | skip the server's query-embedding cache read |
-| asynchronous | - | `async_query` | - | false | returns a job; fetch it with `GET /api/query/result/{job_id}` |
+| asynchronous | - | `async_query` | - | false | semantic only; returns a job; fetch it with `GET /api/query/result/{job_id}` or `GET /api/jobs/{job_id}`; the job applies the same filters, reranking and result shaping as the synchronous search, and each read cuts large content to a preview with a fresh handle ([Payload truncation](../architecture/query-path.md#payload-truncation)); a request with another `search_mode`, or that sets `time_range`, `time_range_all`, `at_commit`, `diff_type`, `author`, `chunk_type`, `temporal_embedder`, `exclude_patterns`, `aggregation_mode`, `case_sensitive`, `fuzzy`, `edit_distance`, `regex` or `snippet_lines` to a non-default value is refused with 400 naming every such field |
 | quiet output | `--quiet` | - | - | false | |
 
 The temporal parameters (time range through chunk type) are refused for a composite repository, see

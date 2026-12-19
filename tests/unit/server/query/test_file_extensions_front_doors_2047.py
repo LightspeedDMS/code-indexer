@@ -29,6 +29,7 @@ from fastapi.testclient import TestClient
 
 from code_indexer.server.auth.user_manager import User, UserRole
 from tests.unit.server._isolated_app import isolated_app
+from tests.unit.server.job_polling import poll_job
 from tests.unit.server.query.extension_filter_env_2047 import (
     LIMIT,
     QUERY,
@@ -40,6 +41,7 @@ from tests.unit.server.query.extension_filter_env_2047 import (
     passes,
     paths,
     ranked_store_search,
+    reversing_reranker,
 )
 
 ADMIN = User(
@@ -88,7 +90,10 @@ def _user_repos(repo: Path) -> List[Dict[str, Any]]:
 def rest(
     env: Tuple[Any, Path], tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> Iterator[Tuple[TestClient, Path]]:
-    from code_indexer.server.auth.dependencies import get_current_user
+    from code_indexer.server.auth.dependencies import (
+        get_current_user,
+        get_current_user_hybrid,
+    )
     from code_indexer.server.services.access_filtering_service import (
         AccessFilteringService,
     )
@@ -102,6 +107,7 @@ def rest(
     service = AccessFilteringService(groups)
     monkeypatch.setattr(app.state, "access_filtering_service", service, raising=False)
     app.dependency_overrides[get_current_user] = lambda: ADMIN
+    app.dependency_overrides[get_current_user_hybrid] = lambda: ADMIN
     arm = app.state.semantic_query_manager.activated_repo_manager
     try:
         with (
@@ -114,6 +120,7 @@ def rest(
             yield TestClient(app), repo
     finally:
         app.dependency_overrides.pop(get_current_user, None)
+        app.dependency_overrides.pop(get_current_user_hybrid, None)
 
 
 def _rest_post(
@@ -173,6 +180,114 @@ def test_rest_rejects_value_that_is_never_a_suffix(rest) -> None:
     response = _rest_post(client, "semantic", ["py", "tar.gz"], None)
     assert response.status_code == 422, response.text
     assert NEVER_A_SUFFIX in response.text
+
+
+def _rest_async_result(client: TestClient, body: Dict[str, Any]) -> Dict[str, Any]:
+    submitted = client.post("/api/query", json={**body, "async_query": True})
+    assert submitted.status_code == 202, submitted.text
+    job = poll_job(client, submitted.json()["job_id"])
+    assert job["status"] == "completed", job
+    result: Dict[str, Any] = job["result"]
+    return result
+
+
+def _shape(rows: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
+    # ^ why compare without cache_handle, not with it; each delivery mints its own handle
+    return [{k: v for k, v in row.items() if k != "cache_handle"} for row in rows]
+
+
+def _assert_delivered_like_sync(job: Dict[str, Any], sync: Dict[str, Any]) -> None:
+    assert _shape(job["results"]) == _shape(sync["results"])
+    assert job["total_results"] == sync["total_results"]
+
+
+ASYNC_FILTER_CASES = [
+    ("language", {"language": "python"}),
+    ("exclude-language", {"exclude_language": "javascript"}),
+    ("path-filter", {"path_filter": "docs/*"}),
+    ("exclude-path", {"exclude_path": "src/*"}),
+]
+
+
+@pytest.mark.parametrize(
+    "filters", [pytest.param(f, id=cid) for cid, f in ASYNC_FILTER_CASES]
+)
+def test_rest_async_job_filters_like_sync(rest, filters) -> None:
+    client, _ = rest
+    base = {"query_text": QUERY, "repository_alias": REPO_ALIAS, "limit": LIMIT}
+    unfiltered = client.post("/api/query", json=base).json()
+    response = client.post("/api/query", json={**base, **filters})
+    assert response.status_code == 200, response.text
+    filtered = response.json()
+
+    assert paths(filtered["results"]) != paths(unfiltered["results"])
+    _assert_delivered_like_sync(_rest_async_result(client, base), unfiltered)
+    _assert_delivered_like_sync(
+        _rest_async_result(client, {**base, **filters}), filtered
+    )
+
+
+def test_rest_async_rerank_matches_sync(
+    rest, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from tests.unit.server.services.search_event_recording_harness import recorder
+
+    client, _ = rest
+    reversing_reranker(monkeypatch)
+    limit = 2
+    base = {"query_text": QUERY, "repository_alias": REPO_ALIAS, "limit": limit}
+    pool = paths(
+        client.post("/api/query", json={**base, "limit": 5 * limit}).json()["results"]
+    )
+    expected = list(reversed(pool))[:limit]
+    assert len(pool) > limit and expected[0] not in pool[:limit]
+
+    reranked = {**base, "rerank_query": "example rerank"}
+    with recorder("sqlite", tmp_path) as rec:
+        monkeypatch.setattr(
+            client.app.state, "search_event_log_writer", rec.writer, raising=False
+        )
+        sync = client.post("/api/query", json=reranked).json()
+        job = _rest_async_result(client, reranked)
+        counts = [row["result_count"] for row in rec.rows()]
+
+    assert paths(sync["results"]) == expected
+    _assert_delivered_like_sync(job, sync)
+    assert counts == [limit, limit]
+
+
+@pytest.mark.parametrize(
+    "refused",
+    [
+        {"time_range_all": True},
+        {"author": "example-author"},
+        {"exclude_patterns": ["^example"]},
+        {"aggregation_mode": "per_repo"},
+        {"case_sensitive": True},
+        {"temporal_embedder": "example-embedder"},
+        {
+            "time_range_all": True,
+            "temporal_embedder": "example-embedder",
+            "fuzzy": True,
+        },
+        {"search_mode": "fts", "fuzzy": True, "snippet_lines": 1},
+        {"search_mode": "fts", "regex": True, "snippet_lines": 1},
+    ],
+    ids=lambda refused: "+".join(refused),
+)
+def test_rest_async_refuses_field_it_cannot_apply(rest, refused) -> None:
+    client, _ = rest
+    manager = client.app.state.semantic_query_manager
+    body = {"query_text": QUERY, "repository_alias": REPO_ALIAS, **refused}
+    with patch.object(
+        manager, "submit_query_job", wraps=manager.submit_query_job
+    ) as submit:
+        response = client.post("/api/query", json={**body, "async_query": True})
+
+    assert response.status_code == 400, response.text
+    for field in refused:
+        assert field in response.json()["detail"]
+    submit.assert_not_called()
 
 
 # ---------------------------------------------------------------------- MCP

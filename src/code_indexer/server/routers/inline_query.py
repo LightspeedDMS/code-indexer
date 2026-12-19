@@ -232,6 +232,112 @@ def _is_temporal_query_request(request: "SemanticQueryRequest") -> bool:
     return any(getattr(request, f, None) for f in _TEMPORAL_REQUEST_FIELDS)
 
 
+# ^ why refuse temporal, not run it in the job; sync answers temporal through live dispatch, the job would run another search
+_ASYNC_REFUSED_FIELDS = _TEMPORAL_REQUEST_FIELDS + (
+    "temporal_embedder",
+    "exclude_patterns",
+    "aggregation_mode",
+    "case_sensitive",
+    "fuzzy",
+    "edit_distance",
+    "regex",
+    "snippet_lines",
+)
+
+
+def _async_refused_fields(request: "SemanticQueryRequest") -> list[str]:
+    fields = SemanticQueryRequest.model_fields
+    mode = ["search_mode"] if request.search_mode != "semantic" else []
+    return mode + [
+        name
+        for name in _ASYNC_REFUSED_FIELDS
+        if getattr(request, name) not in (fields[name].default, None, [])
+    ]
+
+
+def _async_refusal_detail(refused: list[str]) -> str:
+    return (
+        f"async_query does not support: {', '.join(refused)}; "
+        "send the request without async_query"
+    )
+
+
+# ^ invariant one request->search mapping for sync, async and the hybrid semantic leg; test:test_rest_async_job_filters_like_sync
+def _rest_semantic_filter_kwargs(request: "SemanticQueryRequest") -> dict[str, Any]:
+    return {
+        "query_text": request.query_text,
+        "repository_alias": request.repository_alias,
+        "min_score": request.min_score,
+        "file_extensions": request.file_extensions,
+        # #2047: intersect with language, as FTS does.
+        "language": request.language,
+        "exclude_language": request.exclude_language,
+        "exclude_path": request.exclude_path,
+        "accuracy": request.accuracy,
+        "time_range": request.time_range,
+        "time_range_all": request.time_range_all,
+        "at_commit": request.at_commit,
+        "diff_type": request.diff_type,
+        "author": request.author,
+        "chunk_type": request.chunk_type,
+        "no_embedding_cache_shortcut": request.no_embedding_cache_shortcut,
+        "temporal_embedder": request.temporal_embedder,
+    }
+
+
+def _rest_semantic_search_kwargs(request: "SemanticQueryRequest") -> dict[str, Any]:
+    from code_indexer.server.services.config_service import get_config_service
+
+    fetch_limit = request.limit
+    if request.rerank_query:
+        # Bug #1209: the reranker gets a larger candidate pool than the limit.
+        rerank_config = get_config_service().get_config().rerank_config
+        fetch_limit = _rest_calculate_overfetch_limit(
+            request.limit,
+            rerank_config.overfetch_multiplier
+            if rerank_config
+            else _REST_DEFAULT_OVERFETCH_MULTIPLIER,
+        )
+    # ^ why over-fetch limit and path_filter here, not in the hybrid leg; hybrid never reranks or path-filters its semantic half
+    return {
+        **_rest_semantic_filter_kwargs(request),
+        "limit": fetch_limit,
+        "path_filter": request.path_filter,
+    }
+
+
+# ^ coupled untruncated rows with src/code_indexer/server/services/semantic_job_delivery.py:deliverable_job_result; each delivery truncates
+def _rest_semantic_body(
+    app: Any,
+    request: "SemanticQueryRequest",
+    username: str,
+    results: dict[str, Any],
+) -> dict[str, Any]:
+    from code_indexer.server.services.config_service import get_config_service
+
+    rows = rest_rows_for_caller(
+        getattr(app.state, "access_filtering_service", None),
+        username,
+        results["results"],
+    )
+    # Bug #1209: rerank after fusion and before truncation, as MCP does.
+    if request.rerank_query:
+        rows, _rerank_meta = _rest_apply_reranking_sync(
+            results=rows,
+            rerank_query=request.rerank_query,
+            rerank_instruction=request.rerank_instruction,
+            content_extractor=_rest_extract_rerank_document,
+            requested_limit=request.limit,
+            config_service=get_config_service(),
+        )
+    return {
+        "results": rows,
+        "total_results": len(rows),
+        "query_metadata": results["query_metadata"],
+        "warning": results.get("warning"),
+    }
+
+
 def _resolve_temporal_repo_path_rest(
     repository_alias: str,
     current_user,
@@ -568,8 +674,12 @@ def register_query_routes(
                     global_suffix_names_activation=bool(request.async_query),
                 )
             except SearchRequestError as e:
+                _refused = _async_refused_fields(request) if request.async_query else []
                 raise HTTPException(
-                    status_code=status.HTTP_400_BAD_REQUEST, detail=str(e)
+                    status_code=status.HTTP_400_BAD_REQUEST,
+                    detail=f"{e}; {_async_refusal_detail(_refused)}"
+                    if _refused
+                    else str(e),
                 ) from e
             except Exception as e:
                 raise _unified_search_failure(e) from e
@@ -580,7 +690,6 @@ def register_query_routes(
             SearchEventContext,
             _search_event_ctx,
         )
-        from code_indexer.server.services.config_service import get_config_service
         from ..services.shard_router import FORWARD_HEADER
 
         # Cluster sharding: if this is a concrete single-repo query for a repo this
@@ -648,10 +757,11 @@ def register_query_routes(
         try:
             # Handle background job submission (semantic mode only)
             if request.async_query:
-                if request.search_mode != "semantic":
+                _refused = _async_refused_fields(request)
+                if _refused:
                     raise HTTPException(
                         status_code=status.HTTP_400_BAD_REQUEST,
-                        detail="Async query only supported for semantic search mode",
+                        detail=_async_refusal_detail(_refused),
                     )
 
                 from code_indexer.server.services.search_event_recording import (
@@ -659,22 +769,25 @@ def register_query_routes(
                     writer_from_app,
                 )
 
+                _username = current_user.username
+
+                # ^ invariant job rows pass the sync post-search steps; test:test_rest_async_job_filters_like_sync
+                def _finish_async(results: dict[str, Any]) -> dict[str, Any]:
+                    return _rest_semantic_body(app, request, _username, results)
+
                 # Bug #2113: the job records this search when it completes,
                 # with the real result count; the submission records nothing.
                 _record_on_exit = False
                 job_id = semantic_query_manager.submit_query_job(
-                    username=current_user.username,
-                    query_text=request.query_text,
-                    repository_alias=request.repository_alias,
-                    limit=request.limit,
-                    min_score=request.min_score,
-                    file_extensions=request.file_extensions,
+                    username=_username,
                     search_event=PendingSearchEvent(
                         writer=writer_from_app(app),
                         context=_event_ctx,
                         correlation_id=get_correlation_id(),
                         origin=REST_QUERY_ORIGIN,
                     ),
+                    finish=_finish_async,
+                    **_rest_semantic_search_kwargs(request),
                 )
                 from fastapi.responses import JSONResponse
 
@@ -1147,33 +1260,14 @@ def register_query_routes(
                             current_user.username,
                             request.repository_alias,
                         ):
-                            semantic_results_raw = semantic_query_manager.query_user_repositories(
-                                username=current_user.username,
-                                query_text=request.query_text,
-                                repository_alias=request.repository_alias,
-                                limit=request.limit,
-                                min_score=request.min_score,
-                                file_extensions=request.file_extensions,
-                                # #2047: intersect with language, as FTS does.
-                                language=request.language,
-                                # Phase 1 parameters (Story #503)
-                                exclude_language=request.exclude_language,
-                                exclude_path=request.exclude_path,
-                                accuracy=request.accuracy,
-                                # Temporal parameters (Story #446)
-                                time_range=request.time_range,
-                                time_range_all=request.time_range_all,
-                                at_commit=request.at_commit,
-                                # Phase 3 temporal filtering parameters (Story #503)
-                                diff_type=request.diff_type,
-                                author=request.author,
-                                chunk_type=request.chunk_type,
-                                # Story #1108 (S4): per-request cache bypass
-                                no_embedding_cache_shortcut=request.no_embedding_cache_shortcut,
-                                # Story #1291 AC7/AC8: explicit embedder override
-                                temporal_embedder=request.temporal_embedder,
-                                # #2047: the budget shared with the FTS half
-                                extension_deadline=extension_deadline,
+                            semantic_results_raw = (
+                                semantic_query_manager.query_user_repositories(
+                                    username=current_user.username,
+                                    limit=request.limit,
+                                    # #2047: the budget shared with the FTS half
+                                    extension_deadline=extension_deadline,
+                                    **_rest_semantic_filter_kwargs(request),
+                                )
                             )
                         semantic_results_list = [
                             QueryResultItem(**result)
@@ -1289,22 +1383,6 @@ def register_query_routes(
                 )
 
             # Default semantic mode (backward compatibility)
-            # Bug #1209: when reranking is requested, overfetch so the reranker
-            # receives a larger candidate pool before trimming to requested_limit.
-            _requested_limit = request.limit
-            _fetch_limit = _requested_limit
-            if request.rerank_query:
-                _cfg_svc = get_config_service()
-                _rc = _cfg_svc.get_config().rerank_config
-                _overfetch_mul = (
-                    _rc.overfetch_multiplier
-                    if _rc
-                    else _REST_DEFAULT_OVERFETCH_MULTIPLIER
-                )
-                _fetch_limit = _rest_calculate_overfetch_limit(
-                    _requested_limit, _overfetch_mul
-                )
-
             # Codex Finding #7: wire the SAME activated-repo QueryTracker
             # refcount protection MCP search.py already has.
             #
@@ -1324,29 +1402,7 @@ def register_query_routes(
                 ):
                     results = semantic_query_manager.query_user_repositories(
                         username=current_user.username,
-                        query_text=request.query_text,
-                        repository_alias=request.repository_alias,
-                        limit=_fetch_limit,
-                        min_score=request.min_score,
-                        file_extensions=request.file_extensions,
-                        # #2047: intersect with language, as FTS does.
-                        language=request.language,
-                        # Phase 1 parameters (Story #503)
-                        exclude_language=request.exclude_language,
-                        exclude_path=request.exclude_path,
-                        accuracy=request.accuracy,
-                        # Temporal parameters (Story #446)
-                        time_range=request.time_range,
-                        time_range_all=request.time_range_all,
-                        at_commit=request.at_commit,
-                        # Phase 3 temporal filtering parameters (Story #503)
-                        diff_type=request.diff_type,
-                        author=request.author,
-                        chunk_type=request.chunk_type,
-                        # Story #1108 (S4): per-request cache bypass
-                        no_embedding_cache_shortcut=request.no_embedding_cache_shortcut,
-                        # Story #1291 AC7/AC8: explicit embedder override
-                        temporal_embedder=request.temporal_embedder,
+                        **_rest_semantic_search_kwargs(request),
                     )
                 _search_status = "success"
                 _search_results_count = len(results.get("results") or [])
@@ -1359,47 +1415,17 @@ def register_query_routes(
                     status=_search_status,
                 )
 
-            results["results"] = rest_rows_for_caller(
-                getattr(app.state, "access_filtering_service", None),
-                current_user.username,
-                results["results"],
-            )
-            results["total_results"] = len(results["results"])
-
-            # Bug #1209: apply reranking AFTER fusion and BEFORE truncation,
-            # mirroring the MCP _apply_rerank_and_filter pipeline order exactly.
-            # The reranker receives the full fused candidate set; it trims to
-            # _requested_limit internally.
-            if request.rerank_query:
-                results["results"], _rerank_meta = _rest_apply_reranking_sync(
-                    results=results["results"],
-                    rerank_query=request.rerank_query,
-                    rerank_instruction=request.rerank_instruction,
-                    content_extractor=_rest_extract_rerank_document,
-                    requested_limit=_requested_limit,
-                    config_service=get_config_service(),
-                )
-                results["total_results"] = len(results["results"])
-
-            # Apply payload truncation for consistency with MCP handlers
-            truncated_results = _apply_rest_semantic_truncation(
-                results["results"],
+            content = _rest_semantic_body(app, request, current_user.username, results)
+            content["results"] = _apply_rest_semantic_truncation(
+                content["results"],
                 payload_cache=getattr(app.state, "payload_cache", None),
                 owner=current_user.username,
             )
-
-            # Return as JSONResponse to support truncated fields
+            # ^ hazard handler-local imports make JSONResponse a local => import here or UnboundLocalError
             from fastapi.responses import JSONResponse
 
-            _delivered = list(truncated_results)
-            return JSONResponse(
-                content={
-                    "results": truncated_results,
-                    "total_results": results["total_results"],
-                    "query_metadata": results["query_metadata"],
-                    "warning": results.get("warning"),
-                }
-            )
+            _delivered = list(content["results"])
+            return JSONResponse(content=content)
 
         except HTTPException:
             # Re-raise HTTP exceptions as-is
@@ -1528,6 +1554,7 @@ def register_query_routes(
             username=current_user.username,
             is_admin=is_admin,
             config_service=get_config_service(),
+            app_state=raw_request.app.state,
         )
         if result["status"] == "not_found":
             return JSONResponse(result, status_code=404)

@@ -167,6 +167,7 @@ def handle_poll_search_job(args: Dict[str, Any], user: User) -> Dict[str, Any]:
         username=user.username,
         is_admin=is_admin,
         config_service=get_config_service(),
+        app_state=_utils.app_module.app.state,
     )
     if result["status"] == "completed":
         # Bug #2109: the caller's deferred temporal search is recorded when

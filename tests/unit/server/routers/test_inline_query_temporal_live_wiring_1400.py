@@ -262,6 +262,15 @@ def door(tmp_path):
     )
 
 
+def _assert_composite_refusal(detail, async_query, fields):
+    if not async_query:
+        assert detail == COMPOSITE_TEMPORAL_REFUSAL
+        return
+    assert detail.startswith(COMPOSITE_TEMPORAL_REFUSAL), detail
+    for field in fields:
+        assert field in detail
+
+
 def _cold_pod_with_composite_activation(tmp_path, alias, query_manager):
     return _build_app_and_client(
         query_manager, registered_composite_manager(tmp_path, alias)
@@ -271,7 +280,15 @@ def _cold_pod_with_composite_activation(tmp_path, alias, query_manager):
 class TestCompositeRepositoryRefusal:
     @pytest.mark.parametrize("async_query", [False, True], ids=["sync", "async"])
     @pytest.mark.parametrize(
-        "temporal_parameter", TEMPORAL_PARAMETERS, ids=temporal_parameter_id
+        "temporal_parameter",
+        [
+            *TEMPORAL_PARAMETERS,
+            pytest.param(
+                {"time_range_all": True, "search_mode": "fts", "regex": True},
+                id="time_range_all+search_mode+regex",
+            ),
+        ],
+        ids=temporal_parameter_id,
     )
     def test_temporal_search_of_registered_composite_is_refused_first(
         self, door, temporal_parameter, async_query
@@ -291,7 +308,9 @@ class TestCompositeRepositoryRefusal:
             response = door.client.post("/api/query", json=payload)
 
         assert response.status_code == 400
-        assert response.json()["detail"] == COMPOSITE_TEMPORAL_REFUSAL
+        _assert_composite_refusal(
+            response.json()["detail"], async_query, temporal_parameter
+        )
         mock_dispatch.assert_not_called()
         door.query_manager.submit_query_job.assert_not_called()
         door.activated_repo_manager.get_repository.assert_not_called()
@@ -344,7 +363,9 @@ class TestCompositeRepositoryRefusal:
             )
 
         assert response.status_code == 400
-        assert response.json()["detail"] == COMPOSITE_TEMPORAL_REFUSAL
+        _assert_composite_refusal(
+            response.json()["detail"], async_query, ("time_range", "time_range_all")
+        )
         mock_dispatch.assert_not_called()
         query_manager.submit_query_job.assert_not_called()
 
@@ -395,8 +416,11 @@ class TestCompositeRepositoryRefusal:
             json=_temporal_payload(repository_alias=alias, async_query=True),
         )
 
-        assert response.status_code == 202
-        query_manager.submit_query_job.assert_called_once()
+        # ^ invariant async refusal names the temporal fields, not the composite; #2429
+        assert response.status_code == 400
+        assert not response.json()["detail"].startswith(COMPOSITE_TEMPORAL_REFUSAL)
+        assert "time_range" in response.json()["detail"]
+        query_manager.submit_query_job.assert_not_called()
 
     def test_failed_registration_read_answers_the_routes_structured_error(self, door):
         door.activated_repo_manager.registration.side_effect = OSError(
@@ -431,7 +455,7 @@ class TestCompositeRepositoryRefusal:
         assert response.status_code == 200
         mock_dispatch.assert_called_once()
 
-    def test_async_temporal_search_of_ordinary_repository_is_still_submitted(
+    def test_async_temporal_search_of_ordinary_repository_gets_async_refusal(
         self, door
     ):
         door.activated_repo_manager.registration.return_value = {"is_composite": False}
@@ -441,8 +465,11 @@ class TestCompositeRepositoryRefusal:
             "/api/query", json=_temporal_payload(async_query=True)
         )
 
-        assert response.status_code == 202
-        door.query_manager.submit_query_job.assert_called_once()
+        # ^ invariant async refusal names the temporal fields, not the composite; #2429
+        assert response.status_code == 400
+        assert not response.json()["detail"].startswith(COMPOSITE_TEMPORAL_REFUSAL)
+        assert "time_range" in response.json()["detail"]
+        door.query_manager.submit_query_job.assert_not_called()
 
 
 if __name__ == "__main__":

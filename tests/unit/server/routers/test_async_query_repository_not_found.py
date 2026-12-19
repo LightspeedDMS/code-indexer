@@ -11,7 +11,7 @@ from __future__ import annotations
 import os
 from pathlib import Path
 from types import SimpleNamespace
-from typing import Any, Dict, Iterator, List, Tuple
+from typing import Any, Dict, Iterator, List, Optional, Tuple
 from unittest.mock import patch
 
 import pytest
@@ -32,7 +32,11 @@ from tests.unit.server.routers.test_inline_query_repo_access import (
     NON_ADMIN,
     _client,
 )
-from tests.utils.repository_config import write_repository_config
+from tests.utils.repository_config import (
+    SCHEMA_INVALID_CONFIG,
+    SYNTHETIC_CONFIG_PATH,
+    write_repository_config,
+)
 
 _NOT_FOUND = f"Repository '{OWN_ACTIVATION}' not found"
 
@@ -75,19 +79,35 @@ def _poll_search_job_text(env: QueryAccessEnv, job_id: str) -> str:
     return str(response["content"][0]["text"])
 
 
-def _failed_job_texts(env: QueryAccessEnv) -> List[str]:
+def _run_job(
+    env: QueryAccessEnv, strategy: Optional[str] = None
+) -> Tuple[str, Dict[str, Any]]:
+    # ^ hazard waiting outside the client context => job runs without the search boundary
     with _client(env, NON_ADMIN, None) as client:
-        submit = client.post(
-            "/api/query",
-            json={
-                "query_text": "find",
-                "repository_alias": OWN_ACTIVATION,
-                "async_query": True,
-            },
-        )
-        assert submit.status_code == 202, submit.text
-        job_id = submit.json()["job_id"]
-        assert env.wait_for_job(job_id, USER)["status"] == "failed"
+        if strategy is None:
+            submit = client.post(
+                "/api/query",
+                json={
+                    "query_text": "find",
+                    "repository_alias": OWN_ACTIVATION,
+                    "async_query": True,
+                },
+            )
+            assert submit.status_code == 202, submit.text
+            job_id = str(submit.json()["job_id"])
+        else:
+            job_id = env.query_manager.submit_query_job(
+                username=USER,
+                query_text="find",
+                repository_alias=OWN_ACTIVATION,
+                limit=10,
+                query_strategy=strategy,
+            )
+        return job_id, env.wait_for_job(job_id, USER)
+
+
+def _reader_texts(env: QueryAccessEnv, job_id: str) -> List[str]:
+    with _client(env, NON_ADMIN, None) as client:
         texts = [
             client.get(f"/api/jobs/{job_id}").text,
             client.get(f"/api/query/result/{job_id}").text,
@@ -95,11 +115,27 @@ def _failed_job_texts(env: QueryAccessEnv) -> List[str]:
     return texts + [_poll_search_job_text(env, job_id)]
 
 
+def _failed_job_texts(env: QueryAccessEnv) -> List[str]:
+    job_id, status = _run_job(env)
+    assert status["status"] == "failed"
+    return _reader_texts(env, job_id)
+
+
 class TestAsyncSemanticJobAnswersNotFoundWithoutServerPaths:
     @pytest.mark.parametrize(
         "config_text, mode",
-        [("{}", 0), ("{not json", 0o644)],
-        ids=["unreadable-config", "corrupt-config"],
+        [
+            ("{}", 0),
+            ("{not json", 0o644),
+            (SCHEMA_INVALID_CONFIG, 0o644),
+            ('{"proxy_mode": "invalid"}', 0o644),
+        ],
+        ids=[
+            "unreadable-config",
+            "corrupt-config",
+            "schema-invalid-config",
+            "invalid-proxy-mode-config",
+        ],
     )
     def test_failed_job_names_only_the_alias_on_every_reader(
         self, env, config_text, mode
@@ -109,11 +145,12 @@ class TestAsyncSemanticJobAnswersNotFoundWithoutServerPaths:
         config = write_repository_config(_activated_copy(env), config_text)
         config.chmod(mode)
         try:
-            texts = _failed_job_texts(env)
+            job_id, status = _run_job(env)
         finally:
             config.chmod(0o644)
 
-        for text in texts:
+        assert (status["status"], status["error"]) == ("failed", _NOT_FOUND)
+        for text in _reader_texts(env, job_id):
             assert _NOT_FOUND in text, text
             assert str(env.data_dir) not in text, text
             assert f"{os.sep}{USER}{os.sep}" not in text, text
@@ -123,6 +160,51 @@ class TestAsyncSemanticJobAnswersNotFoundWithoutServerPaths:
 
         for text in _failed_job_texts(env):
             assert "index unreadable" in text, text
+            assert _NOT_FOUND not in text, text
+
+
+@pytest.fixture
+def both_providers(
+    env: QueryAccessEnv, monkeypatch: pytest.MonkeyPatch
+) -> QueryAccessEnv:
+    monkeypatch.setenv("CO_API_KEY", "example-cohere-key")
+    monkeypatch.setenv("VOYAGE_API_KEY", "example-voyage-key")
+    # ^ why a closed loopback port, not a network guard; a provider call fails fast and offline
+    for name in ("HTTP_PROXY", "HTTPS_PROXY", "http_proxy", "https_proxy"):
+        monkeypatch.setenv(name, "http://127.0.0.1:9")
+    for name in ("NO_PROXY", "no_proxy"):
+        monkeypatch.delenv(name, raising=False)
+    return env
+
+
+class TestBothProvidersConfigured:
+    @pytest.mark.parametrize(
+        "strategy, config_text",
+        [(None, "{not json"), ("failover", SCHEMA_INVALID_CONFIG)],
+        ids=["parallel-corrupt-config", "failover-schema-invalid-config"],
+    )
+    def test_unusable_config_fails_not_found_before_any_provider(
+        self, both_providers, strategy, config_text
+    ):
+        env = both_providers
+        write_repository_config(_activated_copy(env), config_text)
+
+        job_id, status = _run_job(env, strategy)
+
+        assert (status["status"], status["error"]) == ("failed", _NOT_FOUND)
+        for text in _reader_texts(env, job_id):
+            assert _NOT_FOUND in text, text
+            assert str(env.data_dir) not in text, text
+            assert SYNTHETIC_CONFIG_PATH not in text, text
+
+    def test_readable_config_reaches_the_provider_strategies(self, both_providers):
+        env = both_providers
+        write_repository_config(_activated_copy(env), "{}")
+
+        job_id, status = _run_job(env)
+
+        assert status["status"] == "completed", status
+        for text in _reader_texts(env, job_id):
             assert _NOT_FOUND not in text, text
 
 

@@ -99,6 +99,7 @@ def poll_temporal_job_status(
     is_admin: bool,
     config_service: Optional[Any] = None,
     deadline_monotonic: Optional[float] = None,
+    app_state: Optional[Any] = None,
 ) -> Dict[str, Any]:
     """Resolve a single poll_search_job / GET .../result/{job_id} response.
 
@@ -179,13 +180,15 @@ def poll_temporal_job_status(
         job_result = job_status.get("result")
         is_temporal_job = job_status.get("operation_type") == _TEMPORAL_OPERATION_TYPE
         if isinstance(job_result, dict) and not is_temporal_job:
-            from code_indexer.server.services.cidx_meta_access.catalog_search import (
-                reproject_job_result,
+            from code_indexer.server.services.semantic_job_delivery import (
+                deliverable_job_result,
             )
 
             # Catalog rows of a stored result are re-checked on every read.
             response = dict(
-                reproject_job_result(job_result, username, access_filtering_service)
+                deliverable_job_result(
+                    job_status, username, access_filtering_service, app_state
+                )
             )
             response["status"] = "completed"
             response["continue_polling"] = False
