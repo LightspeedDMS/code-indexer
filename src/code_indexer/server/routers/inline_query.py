@@ -273,6 +273,7 @@ def _rest_semantic_filter_kwargs(request: "SemanticQueryRequest") -> dict[str, A
         "language": request.language,
         "exclude_language": request.exclude_language,
         "exclude_path": request.exclude_path,
+        "path_filter": request.path_filter,
         "accuracy": request.accuracy,
         "time_range": request.time_range,
         "time_range_all": request.time_range_all,
@@ -298,12 +299,8 @@ def _rest_semantic_search_kwargs(request: "SemanticQueryRequest") -> dict[str, A
             if rerank_config
             else _REST_DEFAULT_OVERFETCH_MULTIPLIER,
         )
-    # ^ why over-fetch limit and path_filter here, not in the hybrid leg; hybrid never reranks or path-filters its semantic half
-    return {
-        **_rest_semantic_filter_kwargs(request),
-        "limit": fetch_limit,
-        "path_filter": request.path_filter,
-    }
+    # ^ why over-fetch limit here, not in the hybrid leg; hybrid never reranks its semantic half
+    return {**_rest_semantic_filter_kwargs(request), "limit": fetch_limit}
 
 
 # ^ coupled untruncated rows with src/code_indexer/server/services/semantic_job_delivery.py:deliverable_job_result; each delivery truncates

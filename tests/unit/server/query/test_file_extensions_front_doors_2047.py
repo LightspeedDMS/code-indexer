@@ -227,6 +227,24 @@ def test_rest_async_job_filters_like_sync(rest, filters) -> None:
     )
 
 
+@pytest.mark.parametrize(
+    "filters", [pytest.param(f, id=cid) for cid, f in ASYNC_FILTER_CASES]
+)
+def test_rest_hybrid_semantic_leg_filters_like_semantic(rest, filters) -> None:
+    client, _ = rest
+    body = {"query_text": QUERY, "repository_alias": REPO_ALIAS, "limit": LIMIT}
+    semantic = client.post("/api/query", json={**body, **filters})
+    hybrid = client.post(
+        "/api/query", json={**body, **filters, "search_mode": "hybrid"}
+    )
+    assert semantic.status_code == 200, semantic.text
+    assert hybrid.status_code == 200, hybrid.text
+
+    expected = paths(semantic.json()["results"])
+    assert len(expected) == LIMIT
+    assert paths(hybrid.json()["semantic_results"]) == expected
+
+
 def test_rest_async_rerank_matches_sync(
     rest, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:

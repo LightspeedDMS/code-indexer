@@ -119,6 +119,9 @@ cidx query "user authentication" --fts --semantic --quiet --limit 5
   them.
 - The server merges the two lists with Reciprocal Rank Fusion when `search_mode` is `hybrid`
   (`SemanticQueryManager._merge_hybrid_results`).
+- On the server both halves apply the request's filters (`path_filter`, `exclude_path`, `language`,
+  `exclude_language`, `file_extensions`). Without `rerank_query`, the semantic half returns the same hits as a `semantic`
+  search with the same filters and limit; the hybrid semantic half is never reranked.
 - If the FTS index is missing, the CLI warns and runs the semantic search only.
 - The FTS half honours only the first `--language` value.
 

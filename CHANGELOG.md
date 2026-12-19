@@ -13,6 +13,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Server: a semantic search (synchronous or async_query) of a repository whose configuration cannot be read answers not found naming only the requested alias, whichever embedding provider strategy applies
 - Server: composite search no longer logs a "not a plain name" warning for each indexed directory inside a member (such as the member's SCIP index directory); a member entry that is not safe is still refused and logged, and an entry containing a backslash now fails the search too (it was logged and ignored before).
 - Server: an unknown repository on a temporal search answers 404 not found
+- Server: REST hybrid search applies path_filter to its semantic results too
 
 ## [12.112.0] - 2026-12-18
 

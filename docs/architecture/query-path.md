@@ -155,8 +155,8 @@ routing and searches each member in process, one after another, with the same si
   are cut to `limit`. MCP rows and REST semantic rows also carry `source_repo`; REST full-text rows and both
   legs of REST hybrid carry only the member-prefixed `path`. Path filters apply inside each member (`src/*`,
   not `backend-repo/src/*`);
-  as for any repository, the semantic search of REST `/api/query` (sync and `async_query`) applies both `path_filter`
-  and `exclude_path`.
+  as for any repository, the semantic search of REST `/api/query` (sync, `async_query` and the semantic half of
+  hybrid) applies both `path_filter` and `exclude_path`.
 - **All or error.** Any member failure fails the whole search: a missing index, an index that cannot answer, or no
   embedding provider answering. In REST full-text and hybrid mode an invalid regex answers 400, and an index that cannot
   be opened or read answers 500 (a timeout 504). A temporal search is refused ("Temporal queries are not supported for
