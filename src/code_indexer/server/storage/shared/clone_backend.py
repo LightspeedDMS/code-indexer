@@ -47,7 +47,9 @@ from cidx_sdk.seams.clone import (
 # distribution (packages/backends/cidx-backend-workspace) and are selected by
 # the seam resolver under their mode's name; re-exported for existing imports.
 from cidx_backend_workspace.clone import (
+    CloneRegistrationConflictError as CloneRegistrationConflictError,
     CowDaemonBackend as CowDaemonBackend,
+    CowDaemonReleaseUnsupportedError as CowDaemonReleaseUnsupportedError,
     LocalCloneBackend as LocalCloneBackend,
     OntapCloneBackend as OntapCloneBackend,
     reflink_copy_into_new_directory as reflink_copy_into_new_directory,
@@ -83,7 +85,9 @@ __all__ = [
     "CloneBackend",
     "CloneBackendFactory",
     "CloneDestinationExistsError",
+    "CloneRegistrationConflictError",
     "CowDaemonBackend",
+    "CowDaemonReleaseUnsupportedError",
     "DelegatedCloneBackend",
     "LocalCloneBackend",
     "OntapCloneBackend",

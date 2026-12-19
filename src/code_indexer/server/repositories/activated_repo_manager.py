@@ -24,7 +24,9 @@ from code_indexer.server.storage.shared.snapshot_manager import (
 )
 from code_indexer.server.storage.shared.clone_backend import (
     CloneDestinationExistsError,
+    CloneRegistrationConflictError,
     CowDaemonBackend,
+    CowDaemonReleaseUnsupportedError,
     OntapCloneBackend,
 )
 from code_indexer.server.services.clone_backend_plugin import local_clone_backend
@@ -130,11 +132,6 @@ def _keeps_copy(err: Optional[BaseException]) -> bool:
     # ^ security these release refusals mean the copy may be live or still registered => keep it, never purge (#2430)
     if err is None:
         return False
-    from cidx_backend_workspace.clone import (
-        CloneRegistrationConflictError,
-        CowDaemonReleaseUnsupportedError,
-    )
-
     return isinstance(
         err, (CloneRegistrationConflictError, CowDaemonReleaseUnsupportedError)
     )
@@ -3231,8 +3228,6 @@ class ActivatedRepoManager:
             return []
         if not isinstance(backend, CowDaemonBackend):
             return [functools.partial(backend.delete_clone, p) for p in clone_paths]
-        from cidx_backend_workspace.clone import CloneRegistrationConflictError
-
         plan: List[Callable[[], bool]] = []
         for clone_path in clone_paths:
             # ^ security a symlinked entry translates to the live copy it points at => never released (#2430)

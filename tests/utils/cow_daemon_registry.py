@@ -8,7 +8,7 @@ from typing import Any, Callable, Dict, List, Optional, Set, Tuple
 
 import requests as real_requests
 
-# ^ external cow-storage-daemon 0.4.0 clone_manager + docs/api/clone-release.md; POST 409 for a registered identity
+# ^ external cow-storage-daemon 0.4.0 POST /api/v1/clones/{identity}/release; registered identity => POST 409; doc:cow-storage-daemon/docs/api/clone-release.md
 _PREFIX = "/api/v1/"
 _EPOCH = datetime(2026, 1, 1, tzinfo=timezone.utc)
 _UNSUPPORTED_BODIES = {
