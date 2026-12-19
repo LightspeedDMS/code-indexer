@@ -6,7 +6,6 @@ from code_indexer.config import Config, ConfigManager
 from code_indexer.server.query.semantic_query_manager import (
     SearchRepositoryNotFoundError,
 )
-from code_indexer.utils.index_store import index_root
 
 if TYPE_CHECKING:
     from code_indexer.server.repositories.activated_repo_manager import (
@@ -32,12 +31,11 @@ def load_repository_config(alias: str, repo_path: Path) -> Config:
         raise repository_not_found(alias, f"{type(exc).__name__}: {exc}") from exc
 
 
-# ^ security config.json present but unloadable => alias-only not-found; absent => index skip; test:test_unusable_config_fails_not_found_before_any_provider
+# ^ security config.json present but unloadable => alias-only not-found; test:test_unusable_config_fails_not_found_before_any_provider
+# ^ invariant caller proved config.json present; semantic_query_manager.py:SemanticQueryManager._is_composite_repository
 def unreadable_config_error(
     alias: str, repo_path: str
 ) -> Optional[SearchRepositoryNotFoundError]:
-    if not (index_root(Path(repo_path)) / "config.json").exists():
-        return None
     # ^ why the search's own cached load, not a second disk read; the primary search reads it next
     from code_indexer.server.services.search_service import _load_repo_config
 

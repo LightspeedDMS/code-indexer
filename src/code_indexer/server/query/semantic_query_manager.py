@@ -20,7 +20,17 @@ import os
 import time
 import uuid
 from pathlib import Path
-from typing import TYPE_CHECKING, Any, Callable, Dict, List, Optional, Tuple, Union
+from typing import (
+    TYPE_CHECKING,
+    Any,
+    Callable,
+    Dict,
+    List,
+    Optional,
+    Tuple,
+    Union,
+    overload,
+)
 
 if TYPE_CHECKING:
     from code_indexer.server.services.search_event_recording import (
@@ -650,15 +660,28 @@ class SemanticQueryManager:
         shard_ownership = getattr(self, "_shard_ownership", None)
         return shard_ownership is None or shard_ownership.owns(repository_alias)
 
-    def _is_composite_repository(self, repo_path: Path) -> bool:
+    @overload
+    def _is_composite_repository(self, repo_path: Path) -> bool: ...
+
+    @overload
+    def _is_composite_repository(
+        self, repo_path: Path, *, if_absent: None
+    ) -> Optional[bool]: ...
+
+    def _is_composite_repository(
+        self, repo_path: Path, *, if_absent: Optional[bool] = False
+    ) -> Optional[bool]:
         """
         Check if repository is in proxy mode (composite).
 
         Args:
             repo_path: Path to the repository
+            if_absent: Returned when the repository has no config.json;
+                None lets a caller tell "no config" from proxy_mode=false.
 
         Returns:
-            True if repository is composite (proxy_mode=true), False otherwise
+            True if repository is composite (proxy_mode=true), False otherwise,
+            if_absent when the config file does not exist
 
         Raises:
             json.JSONDecodeError: If config file contains invalid JSON
@@ -669,7 +692,7 @@ class SemanticQueryManager:
                 f"Config file not found at {config_file}, defaulting to single repository mode",
                 extra={"correlation_id": get_correlation_id()},
             )
-            return False
+            return if_absent
 
         try:
             config = json.loads(config_file.read_text())
@@ -2056,9 +2079,12 @@ class SemanticQueryManager:
         ordinary_semantic = search_mode == "semantic" and not (
             is_composite_member or has_temporal
         )
+        config_present = False
         if not is_composite:
             try:
-                is_composite = self._is_composite_repository(Path(repo_path))
+                composite = self._is_composite_repository(
+                    Path(repo_path), if_absent=None
+                )
             except Exception as e:
                 from .repository_not_found import repository_not_found
 
@@ -2066,6 +2092,9 @@ class SemanticQueryManager:
                 config_error = repository_not_found(
                     repository_alias, f"{type(e).__name__}: {e}"
                 )
+            else:
+                config_present = composite is not None
+                is_composite = bool(composite)
             if is_composite and ordinary_semantic:
                 from .repository_not_found import unreadable_config_error
 
@@ -2106,7 +2135,8 @@ class SemanticQueryManager:
                 _effective_strategy_out=_effective_strategy_out,
             )
 
-        if config_error is None and ordinary_semantic:
+        # ^ why the detection's presence answer, not a second exists() probe; absent config => search proceeds; test:test_readable_config_reaches_the_provider_strategies
+        if config_error is None and ordinary_semantic and config_present:
             from .repository_not_found import unreadable_config_error
 
             config_error = unreadable_config_error(repository_alias, repo_path)
