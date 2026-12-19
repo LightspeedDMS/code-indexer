@@ -81,6 +81,41 @@ def test_meta_hits_carry_only_allow_listed_fields_and_projected_text(
     assert len(alpha["code_snippet"].split("\n")) == 4
 
 
+@pytest.mark.parametrize(
+    ("score", "kept"), [(0.5, True), ("0.5", False), (True, False)]
+)
+def test_rerank_score_survives_projection_only_as_a_number(
+    fx: CidxMetaFixture, score: object, kept: bool
+) -> None:
+    hit = {**_hit(fx, f"{ALPHA}.md", 6, 1), "rerank_score": score}
+    (row,) = project_meta_hits([hit], _scope(fx))
+    assert row.get("rerank_score", "absent") == (score if kept else "absent")
+
+
+def test_rerank_score_dropped_when_reprojection_changes_scored_text(
+    fx: CidxMetaFixture,
+) -> None:
+    team = fx.group_manager.get_group_by_name("fixture-team")
+    assert team is not None
+    for repo in (CANARY, GAMMA):
+        fx.group_manager.grant_repo_access(repo, team.id, granted_by="test")
+    try:
+        hits = [_hit(fx, f"{ALPHA}.md", 3, 1), _hit(fx, f"{ALPHA}.md", 6, 1)]
+        scored = [
+            {**row, "rerank_score": 0.7} for row in project_meta_hits(hits, _scope(fx))
+        ]
+        assert CANARY in scored[0]["code_snippet"]
+        fx.group_manager.revoke_repo_access(CANARY, team.id)
+        redacted, unchanged = project_meta_hits(scored, _scope(fx))
+    finally:
+        for repo in (CANARY, GAMMA):
+            fx.group_manager.revoke_repo_access(repo, team.id)
+    assert CANARY not in redacted["code_snippet"]
+    assert "rerank_score" not in redacted
+    assert unchanged["code_snippet"] == scored[1]["code_snippet"]
+    assert unchanged["rerank_score"] == 0.7
+
+
 def test_projection_is_idempotent(fx: CidxMetaFixture) -> None:
     scope = _scope(fx)
     hits = [

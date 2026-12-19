@@ -5,7 +5,7 @@ its file. DESCRIPTION and TRANSFORM hits get their text rebuilt from the
 projected lines of the hit's own range (``MetaProjector.project_chunk``, so
 a hit never shows more than its current document); a line the projection
 removed becomes an empty line, so line numbers stay valid. A catalog hit
-carries only ``CATALOG_HIT_FIELDS``: a field added to a hit shape later is
+carries only ``CATALOG_HIT_FIELDS`` (plus a numeric ``rerank_score`` while its text is unchanged): a field added to a hit shape later is
 dropped, never passed through. A full-text hit must still match on what
 the caller sees (``TextRematch``): a literal query is judged on the whole
 shown document and nothing else (``CatalogScope.shown_match``, once per
@@ -92,6 +92,7 @@ CATALOG_HIT_FIELDS: FrozenSet[str] = frozenset(
         "wiki_url",
     }
 )
+_RERANK_SCORE = "rerank_score"
 _PATH_KEYS = ("file_path", "path")
 _LINE_KEYS = ("line_number", "line_start")
 _TEXT_KEYS = ("code_snippet", "snippet", "content")
@@ -429,6 +430,15 @@ def _rebuild(hit: Any, updates: Dict[str, Optional[str]]) -> Any:
     the hit carries: a dataclass never gains a field it does not declare."""
     if isinstance(hit, dict):
         kept = {k: v for k, v in hit.items() if k in CATALOG_HIT_FIELDS}
+        score = hit.get(_RERANK_SCORE)
+        unchanged = all(hit.get(key) == value for key, value in updates.items())
+        # ^ security rerank_score kept only as a number over unchanged text; test:test_rerank_score_dropped_when_reprojection_changes_scored_text
+        if (
+            unchanged
+            and isinstance(score, (int, float))
+            and not isinstance(score, bool)
+        ):
+            kept[_RERANK_SCORE] = score
         for key, value in updates.items():
             if value is None:
                 kept.pop(key, None)
