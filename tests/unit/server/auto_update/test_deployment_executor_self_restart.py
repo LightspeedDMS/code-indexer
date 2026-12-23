@@ -10,7 +10,16 @@ import pytest
 from unittest.mock import Mock, patch, mock_open
 import json
 
+from code_indexer.server.auto_update import python_runtime
 from code_indexer.server.auto_update.deployment_executor import DeploymentExecutor
+from tests.unit.server.auto_update import test_main_ordering as _main_ordering
+
+_Guard = _main_ordering.TestSmokeTestGuard
+
+
+def _succeed(cmd, **kwargs):
+    asks_owner = python_runtime._PACKAGE_DIRECTORY_PROBE in cmd
+    return Mock(returncode=0, stdout=_Guard._OWNER_ANSWER if asks_owner else "Success")
 
 
 class TestAutoUpdateHashCalculation:
@@ -178,11 +187,19 @@ class TestAutoUpdateSelfRestartDetection:
     @pytest.fixture(autouse=True)
     def successful_checkout(self, monkeypatch):
         monkeypatch.setattr(DeploymentExecutor, "git_pull", lambda self: True)
+        monkeypatch.setattr(
+            python_runtime.pwd, "getpwuid", lambda uid: _Guard._OWNER_ACCOUNT
+        )
+        monkeypatch.setattr(
+            python_runtime,
+            "service_user_prefix",
+            lambda user: _Guard._UPDATER_COMMAND[:-1],
+        )
 
     @patch("subprocess.run")
     def test_execute_detects_auto_update_code_change(self, mock_run):
         """execute() should detect when auto_update code itself changes."""
-        mock_run.return_value = Mock(returncode=0, stdout="Success")
+        mock_run.side_effect = _succeed
 
         executor = DeploymentExecutor(repo_path=Path("/tmp/test-repo"))
 
@@ -244,7 +261,7 @@ class TestAutoUpdateSelfRestartDetection:
     @patch("subprocess.run")
     def test_execute_writes_pending_restart_status_before_restart(self, mock_run):
         """execute() should write pending_restart status before restarting."""
-        mock_run.return_value = Mock(returncode=0, stdout="Success")
+        mock_run.side_effect = _succeed
 
         executor = DeploymentExecutor(repo_path=Path("/tmp/test-repo"))
 
@@ -263,7 +280,7 @@ class TestAutoUpdateSelfRestartDetection:
     @patch("subprocess.run")
     def test_self_restart_creates_redeploy_marker(self, mock_run):
         """execute() should create PENDING_REDEPLOY_MARKER before self-restart."""
-        mock_run.return_value = Mock(returncode=0, stdout="Success")
+        mock_run.side_effect = _succeed
 
         executor = DeploymentExecutor(repo_path=Path("/tmp/test-repo"))
 
@@ -284,7 +301,7 @@ class TestAutoUpdateSelfRestartDetection:
     @patch("subprocess.run")
     def test_self_restart_handles_marker_creation_failure(self, mock_run):
         """execute() should handle marker creation failure gracefully."""
-        mock_run.return_value = Mock(returncode=0, stdout="Success")
+        mock_run.side_effect = _succeed
 
         executor = DeploymentExecutor(repo_path=Path("/tmp/test-repo"))
 

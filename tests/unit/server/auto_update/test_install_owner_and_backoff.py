@@ -60,7 +60,13 @@ def test_a_venv_is_owned_through_its_purelib():
 def test_a_user_install_is_owned_through_the_user_site(tmp_path):
     def as_home(cmd, timeout):
         return python_runtime.run_command(
-            ["/usr/bin/env", "-u", "PYTHONPATH", f"HOME={tmp_path}", *cmd], timeout
+            [
+                "/usr/bin/env",
+                *("-u", "PYTHONPATH", "-u", "PYTHONUSERBASE"),
+                f"HOME={tmp_path}",
+                *cmd,
+            ],
+            timeout,
         )
 
     with pytest.raises(python_runtime.RuntimeProvisionError, match=SYSTEM_PYTHON):
