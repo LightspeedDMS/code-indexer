@@ -39,6 +39,7 @@
 - [Bound every agent run](feedback_bound_every_agent_run.md) - every brief carries a time budget + check-ins
 - [Netns shares host PIDs](feedback_netns_shares_host_pids.md) - never kill by pgrep name (hits the dev server)
 - [No gates during edits](feedback_no_gates_while_worker_edits.md) - never run full gates while an agent edits the tree
+- [Package regression passes](feedback_package_regression_passes.md) - full lanes ONCE per package, by one integrator; never between items
 - [Probes isolate HOME](feedback_probes_must_isolate_server_home.md) - importing the server app writes the real ~/.cidx-server; point HOME at scratch
 - [Dispatch cap](feedback_parallel_dispatch_cap_4_on_20x.md) - parallel agent cap and polling rules (local only)
 - [Local-only memories](feedback_local_only_memories.md) - package/session state and environment, credential or business detail stay gitignored, never pushed
@@ -156,6 +157,7 @@
 - [Backlog paused 08-27](project_backlog_session_paused_2026_08_27.md) - older sweep state (local only; supersedes [VM migration pause](project_backlog_session_paused_for_vm_migration.md))
 - [pytest tmp](project_pytest_tmp_accumulates_unbounded.md) - clean pytest tmp dirs >15 min old
 - [Test host storage](local_test_host_storage.md) - test host disks are slow; size test lanes by sync contention (local only)
+- [Unit lane prerequisites](local_unit_lane_environment.md) - 3.10 venv, test PostgreSQL running, isolated git identity before any lane (local only)
 
 ## External References
 - [Staging MFA](project_staging_cluster_mfa_is_self_serviceable.md) - cluster staging MFA is ours to complete
