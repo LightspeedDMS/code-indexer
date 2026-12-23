@@ -78,7 +78,8 @@ git -C third_party/hnswlib rev-parse HEAD
 
 ## Rebuild into an environment
 
-This is the procedure the auto-updater runs (`DeploymentExecutor.build_custom_hnswlib`). From the repository
+The auto-updater runs the same installs (`DeploymentExecutor.build_custom_hnswlib`), but builds in a temporary copy of
+the fork's build inputs. This manual procedure builds in the checkout and leaves build files there. From the repository
 checkout, with the target interpreter as `python3` (prefix with `sudo` for a system-wide interpreter):
 
 ```bash

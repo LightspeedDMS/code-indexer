@@ -7,6 +7,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- Server: `python_bridge.py` moves a host that is still on the Python 3.9 bridge release, because its heal does not succeed, to the supported runtime in one step, from a separate checkout of the new release. See "Moving a host in one step" in `docs/server/auto-update.md`.
+
+### Fixed
+
+- Server: the auto-updater's Python runtime heal accepts units that use `EnvironmentFile=`. It stops only when a file sets `PATH`, or cannot be checked, and names the file without showing its content. A unit change that was recorded as verified is no longer reported as failed when only the reply was lost.
+- Server: deployment installs run as the owner of the environment's package directory instead of the unit's account. The custom hnswlib fork is built in a temporary copy, so build files left by another account no longer fail it. When pip is refused permission, the updater logs the environment, its owner and the account pip ran as, and waits an hour before retrying the failed deployment; restart requests, forced redeploys and new commits are still handled at once.
+- Server: a new Python runtime is verified by counting tokens with the Voyage and Cohere tokenizers, so an incompatible `tokenizers` release fails the provisioning instead of the running server. The runtime is installed with the release's pinned dependency versions.
+
 ## [12.113.0] - 2026-12-19
 
 ### Upgrade notes

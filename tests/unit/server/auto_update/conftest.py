@@ -142,11 +142,21 @@ class SystemdUnits:
             for line in content.splitlines()
             if line.startswith("Environment=")
         )
+        environment_files = "".join(
+            f"EnvironmentFiles={value.lstrip('-')} "
+            f"(ignore_errors={'yes' if value.startswith('-') else 'no'})\n"
+            for value in (
+                line.split("=", 1)[1]
+                for line in content.splitlines()
+                if line.startswith("EnvironmentFile=")
+            )
+        )
         output = (
             f"LoadState=loaded\nFragmentPath={path}\n"
             f"DropInPaths={' '.join(map(str, drop_ins))}\nUser={os.geteuid()}\n"
             f"ExecStart={{ path={command} ; argv[]={command} -m sample ; ignore_errors=no ; pid=0 }}\n"
             f"Environment={environment}\nMainPID={self.main_pid if name == 'cidx-server' else 0}\n"
+            f"{environment_files}"
         )
 
         def show(cmd, timeout):

@@ -10,6 +10,8 @@ from __future__ import annotations
 
 # ^ invariant 3.9-parseable, standard library only: install-cidx-server.sh runs it with system python3; test:test_existing_installer_checks_with_the_outgoing_helper
 import argparse
+import importlib.util
+import json
 import logging
 import os
 import pwd
@@ -268,8 +270,12 @@ class EffectiveUnit:
     user: str
     fragment: Path
     drop_ins: Tuple[Path, ...]
-    external_environment: bool = False
+    # ^ invariant variable names UnsetEnvironment= or PassEnvironment= decide instead of Environment=
+    external_names: Tuple[str, ...] = ()
     main_pid: int = 0
+    environment_files: Tuple[Tuple[str, bool], ...] = ()
+    home: Optional[str] = None
+    data_dir: Optional[str] = None
 
 
 def executable_as(executable: str, run: Runner) -> bool:
@@ -337,9 +343,10 @@ def read_effective_unit(service: str, run: Runner = run_command) -> EffectiveUni
         SYSTEMD_OP_TIMEOUT_SECONDS,
         f"read effective {service}",
     )
-    values = dict(
+    properties_shown = [
         line.split("=", 1) for line in result.stdout.splitlines() if "=" in line
-    )
+    ]
+    values = {key: value for key, value in properties_shown}
     if values.get("LoadState") != "loaded" or not values.get("FragmentPath"):
         raise ValueError(f"{service} has no loaded unit")
     matches = list(_SHOW_EXEC.finditer(values.get("ExecStart", "")))
@@ -356,13 +363,14 @@ def read_effective_unit(service: str, run: Runner = run_command) -> EffectiveUni
         if "=" in item
     )
     path = environment.get("PATH")
-    external = (
-        bool(values.get("EnvironmentFiles"))
-        or any(
-            item.split("=", 1)[0] == "PATH"
-            for item in shlex.split(values.get("UnsetEnvironment", ""))
-        )
-        or (path is None and "PATH" in values.get("PassEnvironment", "").split())
+    external = {
+        item.split("=", 1)[0]
+        for item in shlex.split(values.get("UnsetEnvironment", ""))
+    }
+    external.update(
+        name
+        for name in values.get("PassEnvironment", "").split()
+        if name not in environment
     )
     user = values.get("User") or "root"
     try:
@@ -389,8 +397,172 @@ def read_effective_unit(service: str, run: Runner = run_command) -> EffectiveUni
         user,
         Path(values["FragmentPath"]),
         tuple(Path(item) for item in shlex.split(values.get("DropInPaths", ""))),
-        external,
+        tuple(sorted(external)),
         int(values.get("MainPID") or 0),
+        # ^ external systemctl show prints one EnvironmentFiles= line per file
+        tuple(
+            _environment_file(value)
+            for key, value in properties_shown
+            if key == "EnvironmentFiles" and value
+        ),
+        environment.get("HOME"),
+        environment.get("CIDX_DATA_DIR"),
+    )
+
+
+def _environment_file(shown: str) -> Tuple[str, bool]:
+    path, marker, ignore_errors = shown.rpartition(" (ignore_errors=")
+    return (path, ignore_errors == "yes)") if marker else (shown, False)
+
+
+# ^ security the worker prints file names, variable names and reasons only; the files hold API keys; test:test_failed_check_reports_no_worker_output
+# ^ external states follow systemd parse_env_file_internal; an escaped newline continues a comment before v254 and ends it since; both readings are checked
+_ENVIRONMENT_FILE_WORKER = r"""
+import glob
+import json
+import os
+import sys
+
+def assigned(text, names, comment_continues):
+    state, key = "line", ""
+    for char in text:
+        newline = char in "\r\n"
+        if state == "line":
+            if char in "#;":
+                state = "comment"
+            elif not char.isspace():
+                state, key = "key", char
+        elif state == "key":
+            if newline:
+                state = "line"
+            elif char == "=":
+                if key.rstrip(" \t") in names:
+                    return key.rstrip(" \t")
+                state = "before"
+            else:
+                key += char
+        elif state in ("before", "value"):
+            if newline:
+                state = "line"
+            elif char == "\\":
+                state = "escape"
+            elif state == "before" and char in "\"'":
+                state = char
+            elif char not in " \t":
+                state = "value"
+        elif state == "escape":
+            state = "value"
+        elif state == "comment":
+            if newline:
+                state = "line"
+            elif char == "\\" and comment_continues:
+                state = "comment escape"
+        elif state == "comment escape":
+            state = "comment"
+        elif state == "quoted escape":
+            state = '"'
+        elif char == state:
+            state = "before"
+        elif state == '"' and char == "\\":
+            state = "quoted escape"
+    return None
+
+def expand(pattern):
+    # ^ hazard glob.glob alone reports an unlistable directory as no match
+    if not glob.has_magic(pattern):
+        return [pattern]
+    parent, name = os.path.split(pattern)
+    found = []
+    for directory in expand(parent):
+        path = os.path.join(directory, name)
+        try:
+            if glob.has_magic(name):
+                os.listdir(directory)
+                found += glob.glob(os.path.join(glob.escape(directory), name))
+            else:
+                os.lstat(path)
+                found.append(path)
+        except (FileNotFoundError, NotADirectoryError):
+            pass
+    return sorted(found)
+
+def problem(pattern, optional, names):
+    path = pattern
+    try:
+        paths = expand(pattern)
+        if not paths and not optional:
+            return pattern, "missing", None
+        for path in paths:
+            try:
+                with open(path, encoding="latin-1", newline="") as stream:
+                    text = stream.read()
+            except FileNotFoundError:
+                if not optional:
+                    return path, "missing", None
+                continue
+            name = assigned(text, names, True) or assigned(text, names, False)
+            if name:
+                return path, "sets", name
+    except OSError as e:
+        return e.filename or path, os.strerror(e.errno or 0), None
+    return None
+
+files, names = map(json.loads, sys.argv[1:])
+found = (problem(*item, names) for item in files)
+print(json.dumps(next((item for item in found if item), None)))
+"""
+
+
+def require_unit_controls(
+    unit: EffectiveUnit, names: Sequence[str], run: Runner
+) -> None:
+    """Raise unless the unit's Environment= decides what the service gets for `names`.
+
+    `run` needs the privileges that read the unit's environment files."""
+    unit_name = unit.fragment.name
+    for name in names:
+        if name in unit.external_names:
+            raise ValueError(
+                f"{unit_name}: {name} can be overridden outside Environment=: remove "
+                f"{name} from UnsetEnvironment= and PassEnvironment="
+            )
+    if not unit.environment_files:
+        return
+    wanted = " and ".join(names)
+    files = ", ".join(path for path, _ in unit.environment_files)
+    result = run(
+        [
+            "/usr/bin/python3",
+            "-I",
+            "-c",
+            _ENVIRONMENT_FILE_WORKER,
+            json.dumps(unit.environment_files),
+            json.dumps(list(names)),
+        ],
+        SYSTEMD_OP_TIMEOUT_SECONDS,
+    )
+    if result.returncode != 0:
+        raise RuntimeProvisionError(
+            f"{unit_name}: cannot check whether environment files set {wanted} "
+            f"(rc={result.returncode}): {files}"
+        )
+    found = json.loads(result.stdout)
+    if found is None:
+        return
+    path, reason, name = found
+    if reason == "sets":
+        raise ValueError(
+            f"{unit_name}: environment file {path} sets {name}, which overrides the "
+            f"unit; move {name} to Environment= in the unit or delete it from the file"
+        )
+    if reason == "missing":
+        raise ValueError(
+            f"{unit_name}: environment file {path} is missing, so {wanted} cannot be "
+            "checked; create it or remove its EnvironmentFile= line"
+        )
+    raise ValueError(
+        f"{unit_name}: cannot read {path} to check whether an environment file sets "
+        f"{wanted}: {reason}"
     )
 
 
@@ -431,6 +603,85 @@ def run_as_user(user: str, run: Runner = run_command) -> Runner:
     return as_user
 
 
+@dataclass(frozen=True)
+class PackageOwner:
+    directory: str
+    uid: int
+    name: str
+
+
+# ^ invariant run without -I; isolated mode hides the user site
+_PACKAGE_DIRECTORY_PROBE = """
+import json, os, site, sys, sysconfig
+from importlib import metadata
+
+if sys.prefix != sys.base_prefix:
+    directory = sysconfig.get_path("purelib")
+else:
+    user_site = [site.getusersitepackages()] if site.ENABLE_USER_SITE else []
+    directory = next(
+        (
+            path
+            for path in user_site + site.getsitepackages()
+            if any(True for _ in metadata.distributions(name="code-indexer", path=[path]))
+        ),
+        None,
+    )
+if directory is None:
+    sys.exit("code-indexer is not installed in the user site or the system site-packages")
+print(json.dumps({"directory": directory, "uid": os.stat(directory).st_uid}))
+"""
+
+
+def package_owner(python: str, run: Runner) -> PackageOwner:
+    """Owner of the directory holding the packages of `python`'s environment.
+
+    `run` runs as the account that uses the environment, so a user install is
+    found in that account's home."""
+    what = f"cannot tell who owns the environment of {python}"
+    result = _run_checked(
+        run, [python, "-c", _PACKAGE_DIRECTORY_PROBE], PROBE_TIMEOUT_SECONDS, what
+    )
+    try:
+        found = json.loads(result.stdout)
+        uid = int(found["uid"])
+        return PackageOwner(str(found["directory"]), uid, pwd.getpwuid(uid).pw_name)
+    except (ValueError, KeyError, TypeError) as e:
+        raise RuntimeProvisionError(f"{what}: {e}") from e
+
+
+def require_root_environment(python: str, owner: PackageOwner) -> None:
+    """Raise unless root owns both the packages and the interpreter's directory.
+
+    `owner` was reported by a process of another account, which could name any
+    directory; a pip run as root must not rest on that answer alone."""
+    for directory in (owner.directory, str(Path(python).parent)):
+        try:
+            uid = os.stat(directory).st_uid
+        except OSError as e:
+            raise RuntimeProvisionError(
+                f"cannot confirm that root owns {directory}, so pip does not run as "
+                f"root for {python}: {e.strerror}"
+            ) from e
+        if uid != 0:
+            raise RuntimeProvisionError(
+                f"{directory} does not belong to root, so pip does not run as root for "
+                f"{python}; give the interpreter and its packages one owner"
+            )
+
+
+# ^ why not any mention of a refusal; warnings, compiler notes and a git remote's publickey refusal do not end an install
+_FATAL_PERMISSION_LINE = re.compile(
+    r"^\s*(?:ERROR:|error:|PermissionError:).*"
+    r"(?:\[Errno 13\]|Permission denied(?! \())",
+    re.MULTILINE,
+)
+
+
+def is_permission_failure(stderr: str) -> bool:
+    return _FATAL_PERMISSION_LINE.search(stderr) is not None
+
+
 _UNIT_BACKUP_SUFFIX = ".python-runtime-backup"
 
 
@@ -440,6 +691,12 @@ def unit_backup_path(path: Path) -> Path:
 
 def unit_commit_path(unit_dir: Path) -> Path:
     return unit_dir / ".cidx-python-runtime-committed"
+
+
+def unit_transaction_pending(unit_dir: Path) -> bool:
+    return unit_commit_path(unit_dir).exists() or any(
+        unit_backup_path(unit_dir / name).exists() for name in MANAGED_UNIT_NAMES
+    )
 
 
 def unit_file_transaction(unit_dir: Path) -> str:
@@ -582,6 +839,14 @@ print(int(same))
     )
 
 
+def runs_from_venv(executables: Sequence[str], venv_dir: Path, run: Runner) -> bool:
+    """Whether a service on a supported Python runs from `venv_dir`.
+
+    Such a venv is live: verify it (`reuse_live`), never install into it."""
+    python = str(venv_dir / "bin/python")
+    return any(same_python_environment(item, python, run) for item in executables)
+
+
 def probe_interpreter_version(python: str, run: Runner) -> Tuple[int, ...]:
     result = _run_checked(
         run,
@@ -693,8 +958,64 @@ def smoke_import(python: str, run: Runner) -> None:
     )
 
 
+# ^ why seeded files in a scratch HOME; both tokenizers then load offline, and a fallback count cannot equal the seeded one
+TOKENIZER_PROBE = r"""
+import json, os, sys, tempfile
+from importlib import metadata
+from pathlib import Path
+
+WORD = "seededtokenizerprobeword"
+with tempfile.TemporaryDirectory() as home:
+    os.environ.update(HOME=home, HF_HOME=home + "/hf", HF_HUB_OFFLINE="1")
+    seeds = (
+        "hf/hub/models--voyageai--voyage-code-3/snapshots/seeded",
+        ".cache/cidx/tokenizers/cohere-embed-v4.0",
+    )
+    for seed in seeds:
+        path = Path(home, seed, "tokenizer.json")
+        path.parent.mkdir(parents=True)
+        path.write_text(json.dumps({
+            "version": "1.0",
+            "added_tokens": [],
+            "pre_tokenizer": {"type": "Whitespace"},
+            "model": {
+                "type": "WordLevel",
+                "vocab": {"[UNK]": 0, WORD: 1},
+                "unk_token": "[UNK]",
+            },
+        }))
+    from code_indexer.services.embedded_cohere_tokenizer import count_tokens
+    from code_indexer.services.embedded_voyage_tokenizer import VoyageTokenizer
+
+    texts = [WORD + " " + WORD]
+    counters = (
+        ("Voyage", lambda: VoyageTokenizer.count_tokens(texts, "voyage-code-3")),
+        ("Cohere", lambda: count_tokens(texts, "embed-v4.0")),
+    )
+    library = "tokenizers " + metadata.version("tokenizers")
+    for name, count in counters:
+        try:
+            found = count()
+        except Exception as e:
+            sys.exit(f"{library}: {name} cannot use a cached tokenizer: {type(e).__name__}: {e}")
+        if found != 2:
+            sys.exit(f"{library}: {name} counted {found} tokens where its tokenizer gives 2")
+"""
+
+
+def probe_tokenizers(python: str, run: Runner) -> None:
+    """Count tokens with both embedded tokenizers in `python`'s environment."""
+    _run_checked(
+        run,
+        [python, "-I", "-c", TOKENIZER_PROBE],
+        PROBE_TIMEOUT_SECONDS,
+        f"{python} token counting with its installed tokenizers package",
+    )
+
+
 def verify_runtime(python: str, run: Runner) -> None:
     smoke_import(python, run)
+    probe_tokenizers(python, run)
     cli = [str(Path(python).with_name("cidx")), "--version"]
     _run_checked(run, cli, PROBE_TIMEOUT_SECONDS, "cidx --version")
     version = probe_interpreter_version(python, run)
@@ -702,6 +1023,26 @@ def verify_runtime(python: str, run: Runner) -> None:
         raise RuntimeProvisionError(
             f"{python} is Python {format_version(version)}, not {TARGET_PYTHON}"
         )
+
+
+def _constraint_args(repo: Path) -> List[str]:
+    """pip's constraint arguments, from the release_install.py of `repo`."""
+    # ^ why load by path from `repo`, not import; install-cidx-server.sh runs this file as a lone copy
+    source = repo / "src/code_indexer/server/auto_update/release_install.py"
+    try:
+        spec = importlib.util.spec_from_file_location("cidx_release_install", source)
+        if spec is None or spec.loader is None:
+            raise ImportError("no loader for it")
+        module = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(module)
+        option, constraints = module.constraint_args(repo)
+    except Exception as e:
+        raise RuntimeProvisionError(
+            f"cannot read the dependency constraints from {source}: {e}"
+        ) from e
+    if not Path(constraints).is_file():
+        raise RuntimeProvisionError(f"constraints file {constraints} is missing")
+    return [option, constraints]
 
 
 def provision_runtime(
@@ -718,6 +1059,7 @@ def provision_runtime(
     Returns the venv's python. Idempotent: an existing venv of the target
     version is reused. Raises RuntimeProvisionError on any failure; it never
     touches a unit file."""
+    constraints = _constraint_args(repo)
     base = _base_interpreter(pkg_mgr, run, which)
     run = runtime_run or run
     python = str(venv_dir / "bin" / "python")
@@ -730,7 +1072,7 @@ def provision_runtime(
             run, create + [str(venv_dir)], VENV_TIMEOUT_SECONDS, "venv creation"
         )
     # ^ why no timeout: native dependency builds use the same policy as deployment pip
-    pip = [python, "-m", "pip", "install", "-e", f"{repo}[cluster]"]
+    pip = [python, "-m", "pip", "install", *constraints, "-e", f"{repo}[cluster]"]
     _run_checked(run, pip, None, "pip install")
     verify_runtime(python, run)
     return python

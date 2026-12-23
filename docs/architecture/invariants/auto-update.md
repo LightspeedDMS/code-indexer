@@ -25,6 +25,21 @@ requests and pace-maker modes: [Auto-Update](../../server/auto-update.md). Index
 - The installer and updater share Python 3.11 provisioning. They verify the venv as its service account before
   unit publication. A failed heal is recorded separately from deployment status. The release gate still runs
   when a deploy is due, and provisioning retries at most once an hour after failure.
+- The heal reads `EnvironmentFile=` content only to learn whether it assigns `PATH`, by the comment rules of old and new
+  systemd, at the three points that rely on the unit's `PATH`. File content never reaches a log or an error, because these files hold
+  credentials. An unreadable file must not block an ordinary deploy.
+- Runtime verification counts tokens with both embedded tokenizers on seeded files, so an incompatible `tokenizers`
+  release fails the provisioning. Provisioning installs with the checkout's constraints and never without them.
+- Every deployment install, and its `--break-system-packages` probe, runs as the owner of the environment's package
+  directory (`python_runtime.package_owner`). An undetermined owner is an error. Pip runs as root on another account's
+  answer only after the updater has confirmed that root owns the package and interpreter directories. The hnswlib fork
+  is built in a temporary copy, never in the checkout. A permission failure delays the failed-deploy
+  retry by an hour and never delays restart requests, forced redeploys or new commits.
+- `python_bridge.py` moves a host in one step by calling the updater's own heal
+  (`DeploymentExecutor.prepare_python_runtime`). Its first stage uses only the standard library, and its heal requires
+  a deployment lock it really holds, while the timer's own runs proceed without one when it cannot be created.
+- A venv that a unit on a supported Python runs from is only verified (`python_runtime.runs_from_venv`). Once the unit
+  commit marker exists, the publication is a success whatever the commit call returned.
 - The updater exports the exact fetched commit. Each unit account uses its own interpreter's pip in a
   private temporary directory. An admission failure leaves HEAD and the installed environments intact.
 - The running updater's major and minor Python version must match its configured interpreter. Before a new

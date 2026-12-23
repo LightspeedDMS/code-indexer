@@ -11,10 +11,13 @@ Validates that:
 
 import json
 from pathlib import Path
+from types import SimpleNamespace
 from typing import cast
 from unittest.mock import MagicMock, patch
 
 import pytest
+
+from code_indexer.server.auto_update import python_runtime
 
 
 # ---------------------------------------------------------------------------
@@ -216,6 +219,11 @@ class TestSmokeTestGuard:
         "--",
         "/example/bridge/bin/python",
     ]
+    _OWNER_PROBE = [*_UPDATER_COMMAND, "-c", python_runtime._PACKAGE_DIRECTORY_PROBE]
+    _OWNER_ANSWER = json.dumps(
+        {"directory": "/example/bridge/site-packages", "uid": 1001}
+    )
+    _OWNER_ACCOUNT = SimpleNamespace(pw_name="update-account")
 
     @staticmethod
     def _setup_repo(tmp_path: Path) -> tuple:
@@ -266,6 +274,8 @@ class TestSmokeTestGuard:
                 result.returncode = pip_returncode
                 result.stderr = "ResolutionImpossible" if pip_returncode else ""
                 return result
+            if cmd == TestSmokeTestGuard._OWNER_PROBE:
+                result.stdout = TestSmokeTestGuard._OWNER_ANSWER
             if cmd[:2] == ["git", "rev-parse"]:
                 result.stdout = sha
             if cmd[:2] == ["git", "merge"]:
@@ -348,6 +358,7 @@ class TestSmokeTestGuard:
                 "code_indexer.server.auto_update.python_runtime.service_user_prefix",
                 side_effect=service_prefix,
             ),
+            patch("pwd.getpwuid", return_value=TestSmokeTestGuard._OWNER_ACCOUNT),
             patch("subprocess.run", side_effect=router),
             patch(
                 "code_indexer.server.auto_update.deployment_executor"

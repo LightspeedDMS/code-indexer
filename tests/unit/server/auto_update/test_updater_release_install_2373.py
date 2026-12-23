@@ -47,6 +47,8 @@ def _run_stale_updater_execute(
         if cmd == _UPDATER_VERSION_PROBE:
             installed = any(_Guard._is_release_install(c) for c in calls)
             result.stdout = versions[installed]
+        elif cmd == _Guard._OWNER_PROBE:
+            result.stdout = _Guard._OWNER_ANSWER
         elif cmd[:2] == ["git", "rev-parse"]:
             result.stdout = "a" * 40
         return result
@@ -76,6 +78,7 @@ def _run_stale_updater_execute(
             "code_indexer.server.auto_update.python_runtime.service_user_prefix",
             return_value=_Guard._UPDATER_COMMAND[:-1],
         ),
+        patch("pwd.getpwuid", return_value=_Guard._OWNER_ACCOUNT),
         patch("subprocess.run", side_effect=router),
         patch(f"{_MODULE}.AUTO_UPDATE_STATUS_FILE", status_file),
         patch(f"{_MODULE}.PENDING_REDEPLOY_MARKER", marker_path),

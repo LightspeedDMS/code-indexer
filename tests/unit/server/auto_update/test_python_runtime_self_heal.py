@@ -28,7 +28,13 @@ Environment="PATH=/usr/local/bin:/usr/bin"
 ExecStart={python} -m uvicorn code_indexer.server.app:app --host 0.0.0.0 --port 8000
 Restart=always
 """
+FAKE_VALUE = "example-value-that-must-not-appear"
 NO_FORK_HNSWLIB = 'case "$*" in *hnswlib*) exit 1;; esac'
+
+
+def _unit_with(files: List[str], python: Path) -> str:
+    lines = "".join(f"EnvironmentFile={name}\n" for name in files)
+    return UNIT.format(python=python).replace("[Service]\n", f"[Service]\n{lines}")
 
 
 def _provisions(result: Path, calls: List[Path]):
@@ -768,3 +774,104 @@ def test_cli_path_update_honours_heal_backoff(
     assert executor._ensure_python_runtime(allow_provision=True) is True
     assert systemd_units.unit("cidx-server").path.startswith(f"{server.parent}:")
     assert systemd_units.reloads == 1
+
+
+@pytest.mark.parametrize("lost", ["timeout", "error"])
+def test_a_lost_commit_response_does_not_undo_or_deny_the_publication(
+    tmp_path, systemd_units, make_interpreter, monkeypatch, lost
+):
+    systemd_units.server_unit.write_text(UNIT.format(python=make_interpreter("3.9.25")))
+    new = make_interpreter("3.11.9", name="venv")
+    monkeypatch.setattr(python_runtime, "provision_runtime", _provisions(new, []))
+    executor = _executor(tmp_path, systemd_units)
+
+    def operation(cmd, **kwargs):
+        result = systemd_units.operation(cmd, **kwargs)
+        if cmd[-1] != "commit":
+            return result
+        assert result.returncode == 0
+        if lost == "timeout":
+            raise subprocess.TimeoutExpired(cmd, 120)
+        return subprocess.CompletedProcess(cmd, 1, "", "connection lost")
+
+    monkeypatch.setattr(executor, "_run_systemd_op_with_retry", operation)
+
+    assert executor._ensure_python_runtime() is True
+    assert systemd_units.unit("cidx-server").executable == str(new)
+    assert not python_runtime.unit_transaction_pending(systemd_units.directory)
+
+
+def test_heal_proceeds_when_no_environment_file_sets_path(
+    tmp_path, systemd_units, make_interpreter, monkeypatch
+):
+    settings = tmp_path / "cidx-server.env"
+    settings.write_text(f"VOYAGE_API_KEY={FAKE_VALUE}\n")
+    files = [f"-{settings}", f"-{tmp_path / 'absent.env'}"]
+    systemd_units.server_unit.write_text(_unit_with(files, make_interpreter("3.9.25")))
+    new = make_interpreter("3.11.9", name="venv")
+    monkeypatch.setattr(python_runtime, "provision_runtime", _provisions(new, []))
+    executor = _executor(tmp_path, systemd_units)
+
+    assert executor._ensure_python_runtime() is True
+    assert systemd_units.unit("cidx-server").executable == str(new)
+
+
+def test_heal_names_the_first_of_two_files_that_sets_path_and_no_value(
+    tmp_path, systemd_units, make_interpreter, monkeypatch, caplog
+):
+    setting = tmp_path / "first.env"
+    setting.write_text(f"API_KEY={FAKE_VALUE}\nPATH=/{FAKE_VALUE}\n")
+    other = tmp_path / "second.env"
+    other.write_text("A=1\n")
+    original = _unit_with([str(setting), str(other)], make_interpreter("3.9.25"))
+    systemd_units.server_unit.write_text(original)
+    monkeypatch.setattr(python_runtime, "provision_runtime", _refuses)
+
+    with caplog.at_level("DEBUG"):
+        assert _executor(tmp_path, systemd_units)._ensure_python_runtime() is False
+
+    assert f"{setting} sets PATH" in caplog.text
+    assert "move PATH to Environment=" in caplog.text
+    assert FAKE_VALUE not in caplog.text
+    assert systemd_units.server_unit.read_text() == original
+
+
+def test_publication_restores_units_when_a_file_starts_setting_path(
+    tmp_path, systemd_units, make_interpreter, monkeypatch, caplog
+):
+    setting = tmp_path / "server.env"
+    setting.write_text("A=1\n")
+    original = _unit_with([str(setting)], make_interpreter("3.9.25"))
+    systemd_units.server_unit.write_text(original)
+    new = make_interpreter("3.11.9", name="venv")
+
+    def provision(*args, **kwargs):
+        setting.write_text("PATH=/other\n")
+        return str(new)
+
+    monkeypatch.setattr(python_runtime, "provision_runtime", provision)
+
+    assert _executor(tmp_path, systemd_units)._ensure_python_runtime() is False
+    assert f"{setting} sets PATH" in caplog.text
+    assert systemd_units.server_unit.read_text() == original
+
+
+def test_cli_path_update_refuses_a_file_that_sets_path(
+    tmp_path, systemd_units, make_interpreter, caplog
+):
+    server = make_interpreter("3.11.9", "server")
+    legacy = make_interpreter("3.9.25", "legacy")
+    for interpreter in (server, legacy):
+        entrypoint = interpreter.with_name("cidx")
+        entrypoint.write_text(f"#!{interpreter}\n")
+        entrypoint.chmod(0o755)
+    setting = tmp_path / "server.env"
+    setting.write_text("PATH=/other\n")
+    original = _unit_with([str(setting)], server).replace(
+        "/usr/local/bin:/usr/bin", f"{legacy.parent}:{server.parent}:/usr/bin"
+    )
+    systemd_units.server_unit.write_text(original)
+
+    assert _executor(tmp_path, systemd_units)._ensure_python_runtime() is False
+    assert f"{setting} sets PATH" in caplog.text
+    assert systemd_units.server_unit.read_text() == original

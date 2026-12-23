@@ -90,7 +90,8 @@ every node because each upgrades independently. Before raising the Python floor,
 [Python runtime verification](auto-update.md#verify-the-bridge-on-each-node) for both services.
 Every node must run a bridge-containing release before the release that raises the Python floor: a node that
 skips the bridge deploys that release ungated on its old interpreter and its server no longer starts. A bridge host that has
-not healed yet keeps polling, and its gate refuses a release that its current interpreters cannot install.
+not healed yet keeps polling, and its gate refuses a release that its current interpreters cannot install. If its
+heal does not succeed, follow [Moving a host in one step](auto-update.md#moving-a-host-in-one-step).
 
 ## Rolling back
 

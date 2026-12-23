@@ -8,8 +8,9 @@ from code_indexer.server.git.git_subprocess_env import build_non_interactive_git
 from code_indexer.server.utils.ripgrep_installer import RipgrepInstaller
 from datetime import datetime
 from pathlib import Path
-from typing import Any, Optional, Union, cast
+from typing import Any, Optional, Sequence, Union, cast
 import hashlib
+import inspect
 import json
 import subprocess
 import logging
@@ -46,6 +47,7 @@ from code_indexer.server.utils.config_manager import (
     _SERVER_WORKERS_MIN,
     _SERVER_WORKERS_MAX,
 )
+from code_indexer.utils import process_group
 from code_indexer.utils.atomic_json import write_json_atomic
 
 logger = logging.getLogger(__name__)
@@ -138,6 +140,64 @@ _LAUNCH_DEFAULT_HOST, _LAUNCH_DEFAULT_PORT, _LAUNCH_DEFAULT_WORKERS = (
 # Note: Using /var/tmp/ instead of /tmp/ because systemd PrivateTmp=yes isolates /tmp
 HNSWLIB_FALLBACK_PATH = Path("/var/tmp/cidx-hnswlib")
 HNSWLIB_REPO_URL = "https://github.com/LightspeedDMS/hnswlib.git"
+HNSWLIB_BUILD_TIMEOUT_SECONDS = 300
+HNSWLIB_BUILD_TIMED_OUT = 124
+# ^ why the account that runs pip copies, builds and cleans up; a build in the checkout leaves files another account cannot replace
+# ^ why the helper's source, not an import; the target interpreter may not have or be able to read this package
+# ^ coupled INPUTS = what third_party/hnswlib setup.py and MANIFEST.in name; old compiler output can sit under any other path
+HNSWLIB_BUILD_WORKER = (
+    inspect.getsource(process_group)
+    + f"\nTIMED_OUT = {HNSWLIB_BUILD_TIMED_OUT}\n"
+    + """
+import glob, os, shutil, signal, stat, subprocess, sys, tempfile
+
+INPUTS = {
+    "LICENSE",
+    "MANIFEST.in",
+    "hnswlib/hnswlib.h",
+    "pyproject.toml",
+    "python_bindings/bindings.cpp",
+    "setup.py",
+}
+
+def stage(source, copy):
+    for name in sorted(INPUTS.union(glob.glob("hnswlib/*.h"))):
+        path = os.path.realpath(os.path.join(source, name))
+        if os.path.commonpath([source, path]) != source:
+            sys.exit(f"error: build input {name} leads outside {source}")
+        try:
+            mode = os.stat(path).st_mode
+        except (FileNotFoundError, NotADirectoryError):
+            sys.exit(f"error: build input {name} is missing from {source}")
+        if not stat.S_ISREG(mode):
+            sys.exit(f"error: build input {name} in {source} is not a regular file")
+        target = os.path.join(copy, name)
+        os.makedirs(os.path.dirname(target), exist_ok=True)
+        shutil.copyfile(path, target)
+
+signal.signal(signal.SIGTERM, lambda *_: sys.exit(143))
+work = tempfile.mkdtemp(prefix="cidx-hnswlib-")
+build = None
+try:
+    copy = os.path.join(work, "hnswlib")
+    stage(os.path.realpath(os.getcwd()), copy)
+    build = subprocess.Popen(
+        [sys.executable, *sys.argv[2:]],
+        cwd=copy,
+        env={**os.environ, "TMPDIR": work},
+        start_new_session=True,
+    )
+    try:
+        code = build.wait(timeout=float(sys.argv[1]))
+    except subprocess.TimeoutExpired:
+        code = TIMED_OUT
+finally:
+    if build is not None and build.poll() is None:
+        terminate_process_group(build)
+    shutil.rmtree(work)
+sys.exit(code)
+"""
+)
 # Bug #1392: quick `python -c` probe for check_integrity/repair_orphans,
 # same budget as the existing _hnswlib_importable() import probe.
 HNSWLIB_CAPABILITY_PROBE_TIMEOUT_SECONDS = 10
@@ -313,6 +373,8 @@ class DeploymentExecutor:
         self.drain_poll_interval = drain_poll_interval
         self._release_server_unit: Optional[python_runtime.EffectiveUnit] = None
         self._release_cli_python: Optional[str] = None
+        self._pip_owner: Optional[python_runtime.PackageOwner] = None
+        self._install_denied = False
         self.awaiting_self_restart = False
 
     def _resolve_jwt_postgres_dsn(self) -> Optional[str]:
@@ -887,6 +949,15 @@ class DeploymentExecutor:
             unit.path if unit.path is not None else python_runtime.systemd_search_path()
         )
 
+    def _require_unit_controls_path(self, unit: python_runtime.EffectiveUnit) -> None:
+        python_runtime.require_unit_controls(
+            unit,
+            ["PATH"],
+            lambda cmd, timeout: self._run_systemd_op_with_retry(
+                ["sudo", *cmd], timeout=int(timeout or SYSTEMD_OP_TIMEOUT_SECONDS)
+            ),
+        )
+
     def _server_cli_path_update(
         self, server: python_runtime.EffectiveUnit
     ) -> Optional[tuple[Path, str, str, str]]:
@@ -899,8 +970,7 @@ class DeploymentExecutor:
             python_runtime.probe_interpreter_version(cli_python, run)
         ):
             return None
-        if server.external_environment:
-            raise ValueError("server PATH can be overridden outside Environment=")
+        self._require_unit_controls_path(server)
         server_bin = Path(server.executable).parent
         preferred_path = f"{server_bin}:{search_path}"
         preferred_python = self._get_cli_python_interpreter(
@@ -958,11 +1028,8 @@ class DeploymentExecutor:
             contents = {
                 name: self._editable_python_unit(name, units[name]) for name in pending
             }
-            if (
-                self.service_name in pending
-                and units[self.service_name].external_environment
-            ):
-                raise ValueError("server PATH can be overridden outside Environment=")
+            if self.service_name in pending:
+                self._require_unit_controls_path(units[self.service_name])
             runtimes: dict[int, str] = {}
             updates = {}
             if self.service_name not in pending:
@@ -975,10 +1042,14 @@ class DeploymentExecutor:
                 if account.pw_uid not in runtimes:
                     runtime_run = python_runtime.run_as_user(unit.user)
                     venv = Path(account.pw_dir) / python_runtime.VENV_RELATIVE_DIR
-                    new_python = str(venv / "bin/python")
-                    active = any(
-                        other.executable == new_python and other_name not in pending
-                        for other_name, other in units.items()
+                    active = python_runtime.runs_from_venv(
+                        [
+                            other.executable
+                            for other_name, other in units.items()
+                            if other_name not in pending
+                        ],
+                        venv,
+                        runtime_run,
                     )
                     new_python = python_runtime.provision_runtime(
                         self.repo_path,
@@ -1027,8 +1098,10 @@ class DeploymentExecutor:
             )
             return False
 
-    def prepare_python_runtime(self) -> bool:
-        """Heal both runtimes when needed. The caller deploys either way."""
+    def prepare_python_runtime(self, retry_now: bool = False) -> bool:
+        """Heal both runtimes when needed. The caller deploys either way.
+
+        `retry_now` skips the wait after a recorded heal failure."""
         failed_at = 0.0
         try:
             failed_at = float(
@@ -1043,7 +1116,7 @@ class DeploymentExecutor:
                 e,
             )
         now = time.time()
-        allow = now - failed_at >= PYTHON_HEAL_RETRY_SECONDS
+        allow = retry_now or now - failed_at >= PYTHON_HEAL_RETRY_SECONDS
         healed = self._ensure_python_runtime(allow_provision=allow)
         if healed or allow:
             state: dict[str, Union[str, float]] = (
@@ -1386,7 +1459,7 @@ class DeploymentExecutor:
             return False
 
     def _pip_supports_break_system_packages(
-        self, python_path: str, use_sudo: bool = False
+        self, python_path: str, use_sudo: bool = False, run_as: Sequence[str] = ()
     ) -> bool:
         """Return True if the pip that will run the install supports --break-system-packages.
 
@@ -1405,6 +1478,7 @@ class DeploymentExecutor:
             python_path: Path to the Python interpreter whose pip to probe.
             use_sudo: When True, prefix the pip --version probe with ``sudo`` so
                       the probe resolves the same pip binary the install will use.
+            run_as: Command prefix of an install that runs as another account.
 
         Returns:
             True if pip version >= 23.0.1, False otherwise or on any error.
@@ -1412,7 +1486,7 @@ class DeploymentExecutor:
             the flag is silently omitted rather than breaking the install.
         """
         try:
-            cmd = (["sudo"] if use_sudo else []) + [
+            cmd = (["sudo"] if use_sudo else list(run_as)) + [
                 python_path,
                 "-m",
                 "pip",
@@ -2084,41 +2158,10 @@ class DeploymentExecutor:
                     )
                     return True
 
-            # Bug #1243: pass TMPDIR through sudo via the `env` utility so pip can find
-            # a writable temp dir under systemd PrivateTmp=yes.  sudo's env_reset strips
-            # inherited env vars but does NOT strip vars set by a child `env` command, so
-            # `sudo env TMPDIR=<dir> python3 -m pip install ...` receives a usable TMPDIR.
-            tmpdir = self._deploy_tmpdir()
-            # Bug #1245: Use sudo only for system installs. For a user-install layout
-            # (code-indexer in ~/.local), sudo would target /root/.local — the wrong
-            # site-packages and read-only on immutable hosts.
-            prefix = self._server_python_prefix(python_path)
-            use_sudo = not prefix and not self._is_user_install(python_path)
-            # Bug #1234: Probe with use_sudo matching the install so we test the SAME
-            # pip binary (system pip for sudo installs, user pip for user installs).
-            break_sys_pkg = not prefix and self._pip_supports_break_system_packages(
-                python_path, use_sudo=use_sudo
-            )
+            pip_base = self._pip_install_base(python_path, self._deploy_tmpdir())
 
             # Install pybind11 first - required because setup.py imports it at module level.
-            # Bug #1243: For sudo installs, env TMPDIR= passes the temp dir through
-            # sudo's env_reset. For user installs, the environment is inherited as-is.
-            pybind11_cmd = (
-                [
-                    "sudo",
-                    "env",
-                    f"TMPDIR={tmpdir}",
-                    python_path,
-                    "-m",
-                    "pip",
-                    "install",
-                ]
-                if use_sudo
-                else [*prefix, python_path, "-m", "pip", "install"]
-            )
-            if break_sys_pkg:
-                pybind11_cmd.append("--break-system-packages")
-            pybind11_cmd.append("pybind11")
+            pybind11_cmd = [*pip_base, "pybind11"]
             pybind_result = subprocess.run(
                 pybind11_cmd,
                 capture_output=True,
@@ -2145,11 +2188,12 @@ class DeploymentExecutor:
                 )
 
             if pybind_result.returncode != 0:
-                logger.error(
-                    format_error_log(
-                        "DEPLOY-GENERAL-047",
-                        f"pybind11 installation failed: {pybind_result.stderr}",
-                    )
+                self._log_install_failure(
+                    "DEPLOY-GENERAL-047",
+                    "pybind11 installation failed",
+                    python_path,
+                    pybind11_cmd,
+                    pybind_result.stderr,
                 )
                 return False
 
@@ -2157,30 +2201,26 @@ class DeploymentExecutor:
                 "pybind11 installed successfully",
                 extra={"correlation_id": get_correlation_id()},
             )
-            # Bug #1243: For sudo installs, env TMPDIR= passes the temp dir through
-            # sudo's env_reset. For user installs, the environment is inherited as-is.
-            hnswlib_cmd = (
-                [
-                    "sudo",
-                    "env",
-                    f"TMPDIR={tmpdir}",
-                    python_path,
-                    "-m",
-                    "pip",
-                    "install",
-                ]
-                if use_sudo
-                else [*prefix, python_path, "-m", "pip", "install"]
-            )
-            if break_sys_pkg:
-                hnswlib_cmd.append("--break-system-packages")
-            hnswlib_cmd.extend(["--force-reinstall", "--no-deps", "."])
+            target = pip_base.index(python_path) + 1
+            hnswlib_cmd = [
+                *pip_base[:target],
+                "-I",
+                "-c",
+                HNSWLIB_BUILD_WORKER,
+                str(HNSWLIB_BUILD_TIMEOUT_SECONDS),
+                *pip_base[target:],
+                "--force-reinstall",
+                "--no-deps",
+                ".",
+            ]
+            # ^ order the worker's own timeout first, so that it removes its copy
+            timeout = HNSWLIB_BUILD_TIMEOUT_SECONDS + 60
             result = subprocess.run(
                 hnswlib_cmd,
                 cwd=hnswlib_path,
                 capture_output=True,
                 text=True,
-                timeout=300,  # 5 minute timeout for compilation
+                timeout=timeout,
             )
 
             # Belt-and-suspenders: if pip still rejects the flag, retry without it.
@@ -2199,7 +2239,12 @@ class DeploymentExecutor:
                     cwd=hnswlib_path,
                     capture_output=True,
                     text=True,
-                    timeout=300,
+                    timeout=timeout,
+                )
+
+            if result.returncode == HNSWLIB_BUILD_TIMED_OUT:
+                raise subprocess.TimeoutExpired(
+                    python_path, HNSWLIB_BUILD_TIMEOUT_SECONDS
                 )
 
             if result.returncode != 0:
@@ -2220,11 +2265,12 @@ class DeploymentExecutor:
                         )
                     )
                     return True
-                logger.error(
-                    format_error_log(
-                        "DEPLOY-GENERAL-042",
-                        f"Custom hnswlib build failed: {result.stderr}",
-                    )
+                self._log_install_failure(
+                    "DEPLOY-GENERAL-042",
+                    "Custom hnswlib build failed",
+                    python_path,
+                    hnswlib_cmd,
+                    result.stderr,
                 )
                 return False
 
@@ -2343,13 +2389,16 @@ class DeploymentExecutor:
             logger.warning("Could not read effective server interpreter: %s", e)
             return sys.executable
 
-    def _server_python_prefix(self, python: str) -> list[str]:
+    def _server_account(self, python: str) -> Optional[str]:
+        """The server unit's user when that unit or its CLI runs on *python*."""
         unit = self._release_server_unit
-        if unit is not None and (
-            self._release_cli_python == python or (unit.executable == python)
-        ):
-            return python_runtime.service_user_prefix(unit.user)
-        return []
+        if unit is None or python not in (unit.executable, self._release_cli_python):
+            return None
+        return unit.user
+
+    def _server_python_prefix(self, python: str) -> list[str]:
+        user = self._server_account(python)
+        return [] if user is None else python_runtime.service_user_prefix(user)
 
     def _read_service_file(self, service_path: Path) -> Optional[str]:
         """Read systemd service file content.
@@ -2517,7 +2566,7 @@ class DeploymentExecutor:
         self._unit_file_operation("restore", files)
         if not self._reload_systemd_daemon():
             raise python_runtime.RuntimeProvisionError("restore daemon-reload failed")
-        self._unit_file_operation("commit", files)
+        self._commit_python_units(files)
         self._unit_file_operation("accept", files)
 
     def _restore_unfinished_python_units(self) -> None:
@@ -2530,14 +2579,28 @@ class DeploymentExecutor:
         else:
             self._restore_python_units(files)
 
+    def _commit_python_units(self, files: dict[str, str]) -> None:
+        """Record that the loaded units are verified; the marker decides, not the reply."""
+        try:
+            self._unit_file_operation("commit", files)
+        except (
+            OSError,
+            subprocess.TimeoutExpired,
+            python_runtime.RuntimeProvisionError,
+        ) as e:
+            if not python_runtime.unit_commit_path(SYSTEMD_UNIT_DIR).exists():
+                raise
+            logger.warning(
+                "The unit commit was recorded but its reply was lost (%s)",
+                type(e).__name__,
+                extra={"correlation_id": get_correlation_id()},
+            )
+
     def _publish_python_units(
         self, updates: dict[str, tuple[Path, str, str, str]]
     ) -> bool:
         files = {str(path): content for path, content, _, _ in updates.values()}
-        if python_runtime.unit_commit_path(SYSTEMD_UNIT_DIR).exists() or any(
-            python_runtime.unit_backup_path(SYSTEMD_UNIT_DIR / name).exists()
-            for name in python_runtime.MANAGED_UNIT_NAMES
-        ):
+        if python_runtime.unit_transaction_pending(SYSTEMD_UNIT_DIR):
             logger.error(
                 format_error_log(
                     "DEPLOY-GENERAL-231", "A unit transaction is pending recovery"
@@ -2556,15 +2619,15 @@ class DeploymentExecutor:
                     user,
                 ):
                     raise ValueError(f"{name} did not load the verified interpreter")
-                if name == self.service_name and (
-                    unit.external_environment
-                    or not unit.path
-                    or unit.path.split(":")[0] != str(Path(executable).parent)
-                ):
-                    raise ValueError(
-                        f"{name} effective PATH did not retain the runtime"
-                    )
-            self._unit_file_operation("commit", files)
+                if name == self.service_name:
+                    self._require_unit_controls_path(unit)
+                    if not unit.path or unit.path.split(":")[0] != str(
+                        Path(executable).parent
+                    ):
+                        raise ValueError(
+                            f"{name} effective PATH did not retain the runtime"
+                        )
+            self._commit_python_units(files)
         except (
             OSError,
             ValueError,
@@ -3094,31 +3157,86 @@ class DeploymentExecutor:
         Returns:
             The full pip install command as a list of argv tokens.
         """
-        prefix = self._install_prefix(python_path, service_user)
-        use_sudo = (
-            service_user is None
-            and not prefix
-            and not self._is_user_install(python_path)
+        return [
+            *self._pip_install_base(python_path, tmpdir, service_user=service_user),
+            *release_install.pip_install_args(self.repo_path),
+        ]
+
+    def _environment_owner(
+        self, python_path: str, service_user: Optional[str]
+    ) -> Optional[python_runtime.PackageOwner]:
+        """Owner of *python_path*'s environment, None when no unit uses it."""
+        user = service_user or self._server_account(python_path)
+        if user is None:
+            return None
+        owner = python_runtime.package_owner(
+            python_path, python_runtime.run_as_user(user)
         )
-        pip_cmd = (
-            [
-                "sudo",
-                "env",
-                f"TMPDIR={tmpdir}",
-                python_path,
-                "-m",
-                "pip",
-                "install",
-            ]
-            if use_sudo
-            else [*prefix, python_path, "-m", "pip", "install"]
+        if owner.uid == 0 and python_runtime.service_account(user).pw_uid != 0:
+            python_runtime.require_root_environment(python_path, owner)
+        return owner
+
+    def _pip_install_base(
+        self, python_path: str, tmpdir: str, *, service_user: Optional[str] = None
+    ) -> list[str]:
+        """`pip install` for *python_path*, run as the owner of its environment."""
+        owner = self._environment_owner(python_path, service_user)
+        self._pip_owner = owner
+        if owner is None:
+            prefix: list[str] = []
+            use_sudo = not self._is_user_install(python_path)
+        else:
+            prefix = python_runtime.service_user_prefix(owner.name)
+            use_sudo = bool(prefix) and owner.uid == 0
+        # ^ why `sudo env TMPDIR`; sudo's env_reset drops the deploy's TMPDIR and PrivateTmp hides /tmp
+        if use_sudo:
+            prefix = ["sudo", "env", f"TMPDIR={tmpdir}"]
+        cmd = [*prefix, python_path, "-m", "pip", "install"]
+        if use_sudo or not prefix:
+            supported = self._pip_supports_break_system_packages(
+                python_path, use_sudo=use_sudo
+            )
+        else:
+            supported = self._pip_supports_break_system_packages(
+                python_path, run_as=prefix
+            )
+        if supported:
+            cmd.append("--break-system-packages")
+        return cmd
+
+    def _install_identity(self, python_path: str, pip_cmd: list) -> tuple[str, ...]:
+        """Environment of the last install, its owner and the account pip ran as."""
+        owner = self._pip_owner
+        if owner is not None:
+            return owner.directory, owner.name, owner.name
+        pip_user = (
+            "root"
+            if pip_cmd[0] == "sudo"
+            else python_runtime.service_account(str(os.geteuid())).pw_name
         )
-        if not prefix and self._pip_supports_break_system_packages(
-            python_path, use_sudo=use_sudo
-        ):
-            pip_cmd.append("--break-system-packages")
-        pip_cmd.extend(release_install.pip_install_args(self.repo_path))
-        return pip_cmd
+        return python_path, "an account no unit names", pip_user
+
+    def _log_install_failure(
+        self, code: str, what: str, python_path: str, pip_cmd: list, stderr: str
+    ) -> None:
+        """Log a failed install; a permission failure also delays the next retry."""
+        if not python_runtime.is_permission_failure(stderr):
+            logger.error(format_error_log(code, f"{what}: {stderr}"))
+            return
+        environment, owned_by, pip_user = self._install_identity(python_path, pip_cmd)
+        # ^ why the first is the only error; the standalone hnswlib build repeats the same refusal
+        level = logging.WARNING if self._install_denied else logging.ERROR
+        self._install_denied = True
+        logger.log(
+            level,
+            format_error_log(
+                code,
+                f"{what}: permission denied in {environment}, which belongs to "
+                f"{owned_by}, or at the path pip names below; pip ran as "
+                f"{pip_user}; a failed deployment is retried "
+                f"in {PYTHON_HEAL_RETRY_SECONDS}s: {stderr[-MAX_ERROR_SNIPPET_LENGTH:]}",
+            ),
+        )
 
     def _install_prefix(self, python_path: str, service_user: str | None) -> list:
         if service_user is None:
@@ -3216,6 +3334,8 @@ class DeploymentExecutor:
         Returns:
             True if successful, False otherwise
         """
+        # ^ why the reset; an earlier CLI sync failure is not what fails the deployment
+        self._install_denied = False
         return self._pip_install_into(self._get_server_python())
 
     def _pip_install_into(
@@ -3235,11 +3355,12 @@ class DeploymentExecutor:
             result = self._run_pip_install_cmd(pip_cmd)
 
             if result.returncode != 0:
-                logger.error(
-                    format_error_log(
-                        "DEPLOY-GENERAL-012",
-                        f"Pip install failed: {result.stderr}",
-                    )
+                self._log_install_failure(
+                    "DEPLOY-GENERAL-012",
+                    "Pip install failed",
+                    python_path,
+                    pip_cmd,
+                    result.stderr,
                 )
                 return False
             if not self._verify_release_install(python_path, service_user=service_user):
@@ -3296,11 +3417,16 @@ class DeploymentExecutor:
             result = self._run_pip_install_cmd(pip_cmd)
 
             if result.returncode != 0:
+                environment, owned_by, pip_user = self._install_identity(
+                    cli_python, pip_cmd
+                )
                 logger.warning(
                     format_error_log(
                         "DEPLOY-GENERAL-211",
                         f"Failed to sync CLI Python environment ({cli_python}) "
-                        f"dependencies via pip install -e .: {result.stderr}",
+                        f"dependencies via pip install -e . in {environment}, which "
+                        f"belongs to {owned_by}; pip ran as {pip_user}: "
+                        f"{result.stderr}",
                     )
                 )
                 return False
@@ -4345,12 +4471,14 @@ class DeploymentExecutor:
                 except ImportError:
                     pass
 
-            status_data = {
+            status_data: dict[str, Union[str, float]] = {
                 "status": status,
                 "version": version,
                 "timestamp": datetime.now().isoformat(),
                 "details": details,
             }
+            if status == "failed" and self._install_denied:
+                status_data["retry_after"] = time.time() + PYTHON_HEAL_RETRY_SECONDS
 
             AUTO_UPDATE_STATUS_FILE.parent.mkdir(parents=True, exist_ok=True)
             with open(AUTO_UPDATE_STATUS_FILE, "w") as f:
@@ -4395,7 +4523,8 @@ class DeploymentExecutor:
         status from a previous run (e.g., after auto-updater self-restart).
 
         Returns:
-            True if status is pending_restart or failed, False otherwise
+            True if status is pending_restart or failed, False otherwise and
+            while a permission failure's retry wait lasts
         """
         status_data = self._read_status_file()
 
@@ -4403,6 +4532,20 @@ class DeploymentExecutor:
             return False
 
         status = status_data.get("status")
+        retry_after = status_data.get("retry_after")
+        # ^ why the upper bound; a clock moved back must not stretch the wait
+        if (
+            status == "failed"
+            and isinstance(retry_after, (int, float))
+            and 0 < retry_after - time.time() <= PYTHON_HEAL_RETRY_SECONDS
+        ):
+            logger.info(
+                "Failed deployment waits %.0fs before its retry: an install was "
+                "refused permission",
+                retry_after - time.time(),
+                extra={"correlation_id": get_correlation_id()},
+            )
+            return False
         return status in ("pending_restart", "failed")
 
     def _restart_auto_update_service(self) -> bool:

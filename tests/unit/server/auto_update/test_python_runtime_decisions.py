@@ -159,6 +159,26 @@ def _is_version_probe(argv: List[str]) -> bool:
     return argv[1:] == ["-I", "-c", python_runtime.VERSION_PROBE]
 
 
+def _make_checkout(tmp_path: Path) -> Path:
+    """A checkout whose release_install names its constraints file."""
+    repo = tmp_path / "repo"
+    source = repo / "src/code_indexer/server/auto_update/release_install.py"
+    source.parent.mkdir(parents=True)
+    pins = repo / "constraints" / "server-py311.txt"
+    pins.parent.mkdir()
+    pins.touch()
+    source.write_text(
+        "def constraint_args(repo):\n"
+        "    return ['-c', str(repo / 'constraints' / 'server-py311.txt')]\n"
+    )
+    return repo
+
+
+@pytest.fixture
+def checkout(tmp_path) -> Path:
+    return _make_checkout(tmp_path)
+
+
 def _provision_rules(make_interpreter, base: str, pip_rc: int = 0, cidx_rc: int = 0):
     def create_venv(argv: List[str]) -> subprocess.CompletedProcess:
         bin_dir = Path(argv[-1]) / "bin"
@@ -177,7 +197,8 @@ def _provision_rules(make_interpreter, base: str, pip_rc: int = 0, cidx_rc: int 
         (lambda a: a[1:4] == ["-m", "pip", "install"], _done(rc=pip_rc)),
         (
             lambda a: a[1:3] == ["-I", "-c"]
-            and a[3:] == [python_runtime.RUNTIME_IMPORTS],
+            and a[3:]
+            in ([python_runtime.RUNTIME_IMPORTS], [python_runtime.TOKENIZER_PROBE]),
             _done(),
         ),
         (lambda a: a[1:] == ["--version"], _done(rc=cidx_rc, out="cidx 12.103.0")),
@@ -199,7 +220,7 @@ def _provision_rules(make_interpreter, base: str, pip_rc: int = 0, cidx_rc: int 
     ],
 )
 def test_provision_installs_interpreter_then_builds_and_verifies_venv(
-    tmp_path, make_interpreter, pkg_mgr, install_cmds
+    tmp_path, checkout, make_interpreter, pkg_mgr, install_cmds
 ):
     base = "/usr/bin/python3.11"
     installed: List[bool] = []
@@ -218,7 +239,7 @@ def test_provision_installs_interpreter_then_builds_and_verifies_venv(
     venv_dir = tmp_path / "venv-3.11"
 
     result = python_runtime.provision_runtime(
-        tmp_path / "repo", venv_dir, pkg_mgr, run=runner, which=which
+        checkout, venv_dir, pkg_mgr, run=runner, which=which
     )
 
     venv_python = str(venv_dir / "bin" / "python")
@@ -230,14 +251,17 @@ def test_provision_installs_interpreter_then_builds_and_verifies_venv(
         "-m",
         "pip",
         "install",
+        "-c",
+        str(checkout / "constraints" / "server-py311.txt"),
         "-e",
-        f"{tmp_path / 'repo'}[cluster]",
+        f"{checkout}[cluster]",
     ] in (runner.calls)
     assert [venv_python, "-I", "-c", python_runtime.RUNTIME_IMPORTS] in runner.calls
+    assert [venv_python, "-I", "-c", python_runtime.TOKENIZER_PROBE] in runner.calls
     assert [str(venv_dir / "bin" / "cidx"), "--version"] in runner.calls
 
 
-def test_provision_reuses_an_existing_target_venv(tmp_path, make_interpreter):
+def test_provision_reuses_an_existing_target_venv(tmp_path, checkout, make_interpreter):
     venv_dir = tmp_path / "venv-3.11"
     (venv_dir / "bin").mkdir(parents=True)
     (venv_dir / "bin" / "python").symlink_to(make_interpreter("3.11.9"))
@@ -248,7 +272,7 @@ def test_provision_reuses_an_existing_target_venv(tmp_path, make_interpreter):
     )
 
     python_runtime.provision_runtime(
-        tmp_path / "repo", venv_dir, "dnf", run=runner, which=lambda n: base
+        checkout, venv_dir, "dnf", run=runner, which=lambda n: base
     )
 
     assert not any("venv" in call for call in runner.calls)
@@ -271,7 +295,7 @@ def test_provision_reuses_an_existing_target_venv(tmp_path, make_interpreter):
     ],
 )
 def test_provision_failures_raise(
-    tmp_path, make_interpreter, pip_rc, cidx_rc, pkg_mgr, base, reason
+    tmp_path, checkout, make_interpreter, pip_rc, cidx_rc, pkg_mgr, base, reason
 ):
     runner = RecordingRunner(
         [(lambda a: a[0] == "sudo", _done())]
@@ -279,21 +303,93 @@ def test_provision_failures_raise(
     )
     with pytest.raises(python_runtime.RuntimeProvisionError, match=reason):
         python_runtime.provision_runtime(
-            tmp_path / "repo", tmp_path / "v", pkg_mgr, run=runner, which=lambda n: base
+            checkout, tmp_path / "v", pkg_mgr, run=runner, which=lambda n: base
         )
 
 
-def test_failed_package_install_raises_naming_the_package_manager(tmp_path):
+def test_failed_package_install_raises_naming_the_package_manager(tmp_path, checkout):
     runner = RecordingRunner([(lambda a: a[0] == "sudo", _done(rc=1))])
     with pytest.raises(python_runtime.RuntimeProvisionError, match="dnf"):
         python_runtime.provision_runtime(
-            tmp_path / "repo", tmp_path / "v", "dnf", run=runner, which=lambda n: None
+            checkout, tmp_path / "v", "dnf", run=runner, which=lambda n: None
         )
 
 
+@pytest.mark.parametrize("fault", ["no file", "no function", "no constraints"])
+def test_provision_without_readable_constraints_runs_no_command(
+    tmp_path, checkout, fault
+):
+    source = checkout / "src/code_indexer/server/auto_update/release_install.py"
+    named = source
+    if fault == "no file":
+        source.unlink()
+    elif fault == "no function":
+        source.write_text("")
+    else:
+        named = checkout / "constraints" / "server-py311.txt"
+        named.unlink()
+    runner = RecordingRunner([])
+
+    with pytest.raises(python_runtime.RuntimeProvisionError, match=str(named)):
+        python_runtime.provision_runtime(
+            checkout, tmp_path / "v", "dnf", run=runner, which=lambda n: None
+        )
+    assert runner.calls == []
+
+
+WORKING_TOKENIZER = """
+from types import SimpleNamespace
+
+class Tokenizer:
+    @staticmethod
+    def from_file(path):
+        return Tokenizer()
+
+    def no_truncation(self):
+        pass
+
+    def encode_batch(self, texts):
+        return [SimpleNamespace(ids=text.split()) for text in texts]
+"""
+
+
+@pytest.mark.parametrize(
+    "library,problem",
+    [
+        (None, None),
+        (WORKING_TOKENIZER, None),
+        (WORKING_TOKENIZER.replace("no_truncation", "disable_truncation"), "Voyage"),
+        (
+            WORKING_TOKENIZER.replace(
+                "return Tokenizer()", "return 'cohere' not in path and Tokenizer()"
+            ),
+            "Cohere",
+        ),
+    ],
+)
+def test_tokenizer_probe_rejects_counts_the_seeded_tokenizers_did_not_produce(
+    tmp_path, library, problem
+):
+    if library is not None:
+        (tmp_path / "tokenizers.py").write_text(library)
+    source = MODULE_PATH.parents[3]
+
+    def with_library(cmd, timeout):
+        # ^ why drop -I; isolated mode ignores PYTHONPATH, which carries the stand-in library
+        plain = [part for part in cmd if part != "-I"]
+        return python_runtime.run_command(
+            ["/usr/bin/env", f"PYTHONPATH={tmp_path}:{source}", *plain], timeout
+        )
+
+    if problem is None:
+        python_runtime.probe_tokenizers(sys.executable, with_library)
+    else:
+        with pytest.raises(python_runtime.RuntimeProvisionError, match=problem):
+            python_runtime.probe_tokenizers(sys.executable, with_library)
+
+
 def _select(tmp_path: Path, current: Path, pkg_mgr: str, env=None):
-    repo = tmp_path / "repo"
-    repo.mkdir()
+    repo = _make_checkout(tmp_path)
     (repo / "pyproject.toml").write_text('[project]\nrequires-python = ">=3.9,<3.13"\n')
     return subprocess.run(
         [sys.executable, str(MODULE_PATH), "select", "--current", str(current)]
@@ -364,3 +460,86 @@ def test_path_rewrite_refuses_unrepresentable_existing_assignment():
     original = '[Service]\nEnvironment="PATH=/quote\\"directory:/usr/bin"\n'
     with pytest.raises(ValueError, match="escaping"):
         python_runtime.prepend_unit_path(original, "/opt/venv/bin")
+
+
+def _with_files(*files: "Tuple[str, bool]") -> python_runtime.EffectiveUnit:
+    return python_runtime.EffectiveUnit(
+        "/x/python",
+        "/x/python",
+        "/x",
+        "svc",
+        Path("/x.service"),
+        (),
+        environment_files=files,
+    )
+
+
+@pytest.mark.parametrize(
+    "content,sets_path",
+    [
+        ("PATH=/a\n", True),
+        ("  PATH = /a", True),
+        ("PATH=", True),
+        ("A='one\ntwo' \nPATH=/a\n", True),
+        ('A="x\\"\ny"\nPATH=/a\n', True),
+        # ^ external systemd 252 continues a comment over an escaped newline, 254 ends it; either reading refuses
+        ("#a\\\nA='x\nPATH=/x\n'\n", True),
+        ("#a\\\nPATH=/x\n", True),
+        ("#a\\b\nB=1\n", False),
+        ("PATH\nB=1\n", False),
+        ("export PATH=/a\n", False),
+        ("#PATH=/a\n ;PATH=/a\n", False),
+        ("A=1 \\\nPATH=/a\n", False),
+        ("A='one\nPATH=/a\n'\n", False),
+        ('A="one\nPATH=/a\n"\n', False),
+        ("MYPATH=/a\nPATHS=/a\nA=PATH=/a\n", False),
+    ],
+)
+def test_assignment_follows_systemd_environment_file_rules(
+    tmp_path, content, sets_path
+):
+    (tmp_path / "10-server.env").write_text(content)
+    unit = _with_files((str(tmp_path / "*.env"), False))
+
+    if sets_path:
+        with pytest.raises(ValueError, match="10-server.env sets PATH"):
+            python_runtime.require_unit_controls(
+                unit, ["PATH"], python_runtime.run_command
+            )
+    else:
+        python_runtime.require_unit_controls(unit, ["PATH"], python_runtime.run_command)
+
+
+@pytest.mark.parametrize("optional", [True, False])
+def test_absent_and_unreadable_environment_files_are_told_apart(tmp_path, optional):
+    def check(pattern: Path) -> None:
+        python_runtime.require_unit_controls(
+            _with_files((str(pattern), optional)), ["PATH"], python_runtime.run_command
+        )
+
+    for absent in ("absent.env", "*.env", "absent/*.env", "*/absent.env"):
+        if optional:
+            check(tmp_path / absent)
+        else:
+            with pytest.raises(ValueError, match="is missing, so PATH cannot"):
+                check(tmp_path / absent)
+
+    # ^ why a directory and a symlink loop, not chmod 000; root reads any mode
+    (tmp_path / "loop").symlink_to("loop")
+    for pattern, named in ((".", ""), ("loop/*.env", "loop"), ("loop/a.env", "loop")):
+        with pytest.raises(ValueError, match=f"cannot read {tmp_path / named}"):
+            check(tmp_path / pattern)
+
+
+def test_failed_check_reports_no_worker_output():
+    secret = "example-value-that-must-not-appear"
+
+    def failing(cmd, timeout):
+        return subprocess.CompletedProcess(cmd, 1, secret, secret)
+
+    with pytest.raises(python_runtime.RuntimeProvisionError) as error:
+        python_runtime.require_unit_controls(
+            _with_files(("/x.env", False)), ["PATH"], failing
+        )
+    assert "/x.env" in str(error.value)
+    assert secret not in repr(error.value)

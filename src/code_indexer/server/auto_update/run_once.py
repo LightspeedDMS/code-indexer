@@ -112,6 +112,20 @@ def _consume_redeploy_marker(identity_before: Optional[Tuple[int, int]]) -> None
         )
 
 
+def heal_python_runtime(repo_path: Path) -> bool:
+    """Only the Python runtime heal, without its retry wait, for python_bridge.py."""
+    lock_file = get_default_lock_path()
+    lock = DeploymentLock(lock_file=lock_file)
+    if not lock.acquire(required=True):
+        raise ValueError(f"another deployment holds {lock_file}")
+    try:
+        return DeploymentExecutor(repo_path=repo_path).prepare_python_runtime(
+            retry_now=True
+        )
+    finally:
+        lock.release()
+
+
 def main():
     """Execute one auto-update polling iteration.
 

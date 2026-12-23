@@ -61,7 +61,10 @@ failure. `run_once.main()` evaluates these cases in order and handles the first 
 
 1. **Retry.** If `~/.cidx-server/auto-update-status.json` says `pending_restart` or `failed`, run a full deployment
    (below) and restart the server. A run that fails writes `failed` again, so a failing deployment is retried every
-   timer interval until it succeeds.
+   timer interval until it succeeds. The exception is an install that pip was refused permission to write: the
+   status file then carries `retry_after`, and this case is skipped for an hour (a redeploy marker that already exists
+   still causes one more attempt first). The other cases still apply during
+   that hour, so a restart request, a forced redeploy or a new commit is handled at once.
 2. **Restart request.** If `~/.cidx-server/restart.signal` exists and is younger than 120 seconds, delete it, apply
    the target launch settings (see [Restart requests and launch settings](#restart-requests-and-launch-settings)),
    restart the server, and write `applied_launch.json`. An older signal is deleted without a restart.
@@ -88,12 +91,12 @@ The server app loads the installed packages when it uses their capabilities.
 |---|---------------|-----------------|-------|
 | 0 | `TMPDIR` | Sets `TMPDIR` for all child processes (the unit runs with `PrivateTmp=yes`) | - |
 | 1 | `git_pull()` | Fetch the exact commit, check it with each unit's pip, check the running interpreters, then fast-forward to the verified commit (see [Publishing a release](#publishing-a-release)) | yes |
-| 1.1 | self-restart | If the fast-forward changed the auto-updater's own code, installs the release (see [Installing the release](#installing-the-release)) using the updater unit's Python and account, then import-tests the new `run_once` with the same identity. On success it writes status `pending_restart` and the `pending-redeploy` marker, restarts `cidx-auto-update`, and returns. The next run (case 1) finishes the deployment on the new code. If the install or smoke import fails, the status becomes `failed` and nothing restarts. The same step also runs when the updater's own code did not change but its unit uses a different interpreter path from the server unit and that interpreter, probed as the updater unit's account, does not report the checkout's `code-indexer` version or runs in-repo package code that differs from the checkout (a node whose updater was never given the release, or was given a stale copy). When both units use the same interpreter this check is skipped, because step 2 installs the release into it. A failed updater install (DEPLOY-GENERAL-235, which includes a post-install check failure, DEPLOY-GENERAL-237), or a release that still differs after the install (DEPLOY-GENERAL-236), ends the run with status `failed` and no restart, so a broken install cannot restart the updater on every run. The checkout has already advanced, so the deployment is retried only when the next commit arrives or on a forced redeploy (case 3) | - |
+| 1.1 | self-restart | If the fast-forward changed the auto-updater's own code, installs the release (see [Installing the release](#installing-the-release)) using the updater unit's Python, as the account that owns its environment (see [Which account runs pip](#which-account-runs-pip)), then import-tests the new `run_once` as the updater unit's account. On success it writes status `pending_restart` and the `pending-redeploy` marker, restarts `cidx-auto-update`, and returns. The next run (case 1) finishes the deployment on the new code. If the install or smoke import fails, the status becomes `failed` and nothing restarts. The same step also runs when the updater's own code did not change but its unit uses a different interpreter path from the server unit and that interpreter, probed as the updater unit's account, does not report the checkout's `code-indexer` version or runs in-repo package code that differs from the checkout (a node whose updater was never given the release, or was given a stale copy). When both units use the same interpreter this check is skipped, because step 2 installs the release into it. A failed updater install (DEPLOY-GENERAL-235, which includes a post-install check failure, DEPLOY-GENERAL-237), or a release that still differs after the install (DEPLOY-GENERAL-236), ends the run with status `failed` and no restart, so a broken install cannot restart the updater on every run. The next run retries the deployment (case 1) | - |
 | 1.5 | `git_submodule_update()` | `third_party/hnswlib` submodule is initialized (falls back to a standalone clone under `/var/tmp/cidx-hnswlib`) | no |
 | 1.6 | `_build_hnswlib_with_fallback()` | The custom hnswlib fork is built into the server's Python (skipped when the submodule commit equals the last built one) | yes |
 | 1.7 | `_ensure_cli_hnswlib_capability()` | Verifies or repairs the custom fork in a separate Python environment used by bare `cidx` on the server's PATH (see [Custom hnswlib Build](hnswlib-custom-build.md)) | no |
 | 1.8 | `_ensure_cli_dependencies_synced()` | Installs the release (see [Installing the release](#installing-the-release)) into that separate CLI environment. A failed install or post-install check (DEPLOY-GENERAL-237) is logged and the deploy continues. Step 2 handles a shared server and CLI environment | no |
-| 2 | `pip_install()` | Installs the release (see [Installing the release](#installing-the-release)) using the server unit's Python and account. If the post-install check finds an in-repo package that differs from the checkout (DEPLOY-GENERAL-237), the deploy fails before any restart, so the server never restarts onto stale code. The installer uses the same install and check | yes |
+| 2 | `pip_install()` | Installs the release (see [Installing the release](#installing-the-release)) using the server unit's Python, as the account that owns its environment. If the post-install check finds an in-repo package that differs from the checkout (DEPLOY-GENERAL-237), the deploy fails before any restart, so the server never restarts onto stale code. The installer uses the same install and check | yes |
 | 3 | `_ensure_launch_config("DEPLOY")` | `cidx-server` `ExecStart` `--host/--port/--workers` match `applied_launch.json`; when that file is missing the live `ExecStart` is preserved | no |
 | 4 | `_ensure_cidx_repo_root()` | `CIDX_REPO_ROOT` in the `cidx-server` unit | no |
 | 5 | `_ensure_git_safe_directory()` | git `safe.directory` entry for the `cidx-server` unit's `WorkingDirectory` (the checkout), for the unit's `User=` | no |
@@ -180,7 +183,10 @@ If either unit's interpreter is below 3.10, the updater uses the installer's Pyt
    Debian and Ubuntu use `python3.11`, `python3.11-venv` and `python3.11-dev`.
 2. Build or reuse `~/.cidx-python/venv-3.11` under the affected unit's service account and install
    `<checkout>[cluster]`. That account imports the server app with temporary data, runs `cidx --version`,
-   and checks the interpreter version. The updater also checks the custom hnswlib fork.
+   checks the interpreter version, and counts tokens with the Voyage and Cohere tokenizers on small seeded files,
+   without network access. The updater also checks the custom hnswlib fork. The install uses the versions pinned in
+   the checkout's constraints file; a checkout without that file is refused before anything is installed. A venv
+   that a unit on a supported Python already runs from is only verified, never installed into or cleared.
 3. Atomically replace the managed unit files and retain their backups through daemon reload and verification of
    the effective interpreter, account and server PATH. An interrupted unverified publication is restored. Once
    verification is recorded, any remaining backup cleanup can be retried. The next timer invocation starts on
@@ -191,6 +197,14 @@ The updater logs a heal failure with `DEPLOY-GENERAL-231` and records it in
 retry and polling logic each tick. After a failure it waits an hour before trying expensive provisioning again.
 For an ExecStart drop-in override or an unsupported PATH override, the journal identifies the setting to review.
 
+Units may use `EnvironmentFile=`. The heal reads each file, with the same privileges as the unit files, only to learn
+whether it assigns `PATH`, because that would override the `PATH` the heal writes to the unit. If one does, the heal
+stops and names the file: move `PATH` to `Environment=` in the unit, or delete it from the file. A file that cannot
+be read, a pattern whose directory cannot be listed, or a missing file without the `-` prefix also stops the heal.
+systemd changed how a comment line that ends in a backslash continues, so the heal stops if either reading assigns
+`PATH`. The journal never shows a file's content.
+Ordinary deployments do not read these files.
+
 The updater also checks the `cidx` selected by the server's PATH. When an already-supported server still
 launches a below-floor CLI, the updater verifies the CLI in the server's Python bin directory and prepends
 that directory to the service PATH. The update schedules a redeploy so the running server picks up the new PATH.
@@ -198,6 +212,61 @@ This PATH update follows the same one-hour wait after a heal failure as provisio
 A separate CLI on a supported interpreter keeps its hnswlib and dependency sync in steps 1.7 and 1.8. A CLI
 sharing the server environment uses the server's build and install steps. For interactive use on a migrated
 host, use the `cidx` in the server venv.
+
+### Which account runs pip
+
+Deployment installs run as the owner of the directory that holds the environment's packages: the venv's
+site-packages, or for an install outside a venv the user site or system site-packages that contains
+`code-indexer`. An updater that does not run as root uses `sudo` for a root-owned environment; a root updater installs
+into it directly. Unless the unit's account is root itself, the interpreter's own directory must belong to root too. If the owner cannot be determined, the install fails with a message instead of guessing. Checks
+that only read run as the unit's account.
+
+The custom hnswlib fork is built by the same account in a temporary copy of only the files the build needs, so
+anything an earlier build left in the checkout does not matter.
+
+If pip is still refused permission, the updater logs an error with the environment, its owner, the account pip ran as
+and pip's own text, and waits an hour before retrying (see [What one run does](#what-one-run-does)). Correct the
+ownership or permissions of the named environment, or of the path in pip's text. To retry sooner, create
+`pending-redeploy` in the updater's data directory (`CIDX_DATA_DIR` of its unit, `~/.cidx-server` by default).
+
+### Moving a host in one step
+
+This command is for a host that is still on the Python 3.9 bridge release because its [heal](#python-runtime) does not
+succeed. First read the `DEPLOY-GENERAL-231` message in the journal and correct its cause: the command runs the heal
+of the new release, which needs the same units and accounts.
+
+A host that never took the bridge release has no release gate, so its updater would deploy the new release on the old
+interpreter. Stop its timer before the release reaches its branch, and start it again only after this command.
+
+Before starting:
+
+- The release must already be on the branch the updater tracks.
+- Clone the release into a new directory, separate from the live checkout. The service accounts of both units must be
+  able to read it; the command checks this first.
+- `HOME` and `CIDX_DATA_DIR` of the updater need no setting: they default to its account's home and `~/.cidx-server`.
+  An override belongs in `Environment=` of its unit. The command refuses one in an environment file.
+- Install Python 3.11, then stop the timer with `sudo systemctl stop cidx-auto-update.timer` and let a running
+  `cidx-auto-update.service` finish. The command refuses to continue while either is active.
+- Run the command once at a time; two operators must not run it on the same host together.
+
+```bash
+sudo python3.11 <new checkout>/src/code_indexer/server/auto_update/python_bridge.py
+```
+
+The command builds the Python 3.11 runtime of the updater's account from the new checkout, then runs the heal described
+above with it, as that account, with the updater's data directory and under the deployment lock. If both services
+already run a supported Python it says so and changes nothing.
+
+On a failure it exits non-zero and names what failed. The running server is not restarted. A failure before the heal
+leaves both units as they were. After a failed heal the message states which interpreter each unit is set to, and
+whether a unit change is unfinished; the next run of the command or of the updater completes or undoes that change.
+Correct the cause and run the command again: it does not wait for the updater's hourly retry. The timer stays stopped
+until you start it.
+
+On success, run `sudo systemctl start cidx-auto-update.timer`. The command does not restart the server. The next tick
+moves it to the new interpreter, possibly only restarting it on the current checkout first
+(`DEPLOY-GENERAL-234`); a later tick then deploys the release. The new runtime uses the new checkout until that
+deployment reinstalls it from the live one, so keep the new checkout until the deployment has succeeded.
 
 ### Publishing a release
 
@@ -427,10 +496,11 @@ Do not:
 |---------|-------|
 | Node never advances to the new version | `systemctl list-timers cidx-auto-update.timer`; `systemctl show cidx-auto-update.service -p Environment` for the tracked branch |
 | Same deployment repeats every minute | `~/.cidx-server/auto-update-status.json` says `failed`; the journal shows the failing step and its `DEPLOY-GENERAL-*` code |
+| Failed deployment is not retried | `auto-update-status.json` has `retry_after`: pip was refused permission. See [Which account runs pip](#which-account-runs-pip) |
 | `Could not obtain auth token for maintenance mode` | The JWT secret is not readable by the unit's user, or (cluster) `postgres_dsn` is missing; the restart still happens |
 | `cannot resolve cidx-server URL` | Neither `applied_launch.json` nor a `cidx-server` unit with `--host/--port` exists; re-run the installer |
 | Web UI restart does nothing | The timer is not running, or the signal aged past 120 seconds before a run picked it up |
-| `DEPLOY-GENERAL-231` | Read the journal for the failed provisioning, verification or unit operation. Check `python-runtime-status.json` for the last heal result. |
+| `DEPLOY-GENERAL-231` | Read the journal for the failed provisioning, verification or unit operation, or for an environment file that sets `PATH`. Check `python-runtime-status.json` for the last heal result. |
 | `DEPLOY-GENERAL-232` | The checkout stayed at its current revision. Read the Git, pip or interpreter error in the journal. |
 | `DEPLOY-GENERAL-234` | The running server needs to restart on the current checkout before a new commit can be published. |
 | `DEPLOY-GENERAL-237` | An in-repo package installed in the named interpreter differs from the checkout; the message lists the files. See [Installing the release](#installing-the-release). |

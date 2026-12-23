@@ -48,8 +48,12 @@ class DeploymentLock:
         except OSError:
             return False
 
-    def acquire(self) -> bool:
+    def acquire(self, required: bool = False) -> bool:
         """Attempt to acquire deployment lock.
+
+        Args:
+            required: Raise when the lock file cannot be created, instead of
+                proceeding without a lock.
 
         Returns:
             True if lock acquired, False if another deployment is in progress
@@ -113,6 +117,8 @@ class DeploymentLock:
             )
             return True
         except OSError as e:
+            if required:
+                raise
             # Fail-soft: under systemd PrivateTmp=yes the lock file path may be
             # unwritable (EACCES/PermissionError).  Losing best-effort mutual
             # exclusion is strictly better than a permanently un-updatable node —
