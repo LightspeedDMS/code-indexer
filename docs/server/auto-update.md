@@ -249,8 +249,9 @@ the release. No manual step is needed.
 `constraints/server-py311.txt` names the exact version of every third-party package of a server environment, as
 validated for the release. `pyproject.toml` keeps version ranges, because the `cidx` CLI installs into arbitrary
 environments. Every server install applies the file with pip's `-c`: the installs above, the
-[Python runtime](#python-runtime) heal and the `Dockerfile`. A later upstream release therefore does not change what
-an install of an existing release gets. The file does not pin `code-indexer` and the in-repo `cidx-*` packages
+[Python runtime](#python-runtime) heal and the `Dockerfile`. The CI `test` job applies it too, so its Python 3.11 leg
+runs the smoke tests on the server versions (this file does not pin the `dev` tools). A later upstream release
+therefore does not change what an install of an existing release gets. The file does not pin `code-indexer` and the in-repo `cidx-*` packages
 (installed from the checkout), `hnswlib` (installed from the git commit pinned in `pyproject.toml`), `pip`,
 `setuptools` or `pybind11` (the build tool step 1.6 installs when it rebuilds hnswlib).
 
@@ -312,7 +313,8 @@ step 3. To refresh every version, start at step 1. Run the commands with bash in
 4. Run `tests/unit/server/auto_update/test_server_constraints.py`. It fails when a requirement declared by the root
    project, its `cluster` extra or an in-repo package has no pin, or a pin outside its range. It does not see
    transitive dependencies; step 3 does.
-5. Run the test gates and validate the release on staging. Only then does the change reach production.
+5. Run the test gates and validate the release on staging. Only then does the change reach production. When the
+   CI `test` job runs, it installs with the file and runs `pip check`; it does not make the comparison of step 3.
 
 ### Verify the bridge on each node
 

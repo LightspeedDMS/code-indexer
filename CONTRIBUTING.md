@@ -67,7 +67,8 @@ python3 -m pip install -e ".[dev,cluster]" packages/...    # also PostgreSQL dri
 
 `packages/...` stands for the `$(...)` package list from [Setup](#setup).
 
-CI installs `".[dev,cluster]"` plus `third_party/hnswlib` in editable mode. End-user installation is described in
+CI installs `".[dev,cluster]"` plus `third_party/hnswlib` in editable mode; the `test` job adds
+`-c constraints/server-py311.txt`. End-user installation is described in
 [docs/getting-started/installation.md](docs/getting-started/installation.md).
 
 ## Pre-commit hooks
@@ -196,7 +197,7 @@ RFC 5737 addresses). Never put credentials, hostnames or personal data in a comm
 | Job | Runs |
 |-----|------|
 | `lint` | `./lint.sh` on Python 3.10, with `ruff==0.14.1` (the version `.pre-commit-config.yaml` pins) and `mypy==1.18.2` (the pre-commit hook pins mypy v1.13.0, so the two can disagree). |
-| `test` | Three smoke-test files on Python 3.10, 3.11 and 3.12. Not the full suite. |
+| `test` | `pip check` and three smoke-test files on Python 3.10, 3.11 and 3.12. Not the full suite. The 3.11 leg runs the [pinned server versions](docs/server/auto-update.md#pinned-third-party-versions). |
 | `rust` | The full Rust test suite and clippy, with the toolchain pinned to match `rust/rust-toolchain.toml`. |
 | `create-tag` | On `development`, when `src/code_indexer/__init__.py` changed in the pushed commit and the jobs above passed. |
 | `create-release` | On `master`, under the same conditions: builds the package and creates the GitHub release `vX.Y.Z` with it (or uploads the build to that release if it already exists). |

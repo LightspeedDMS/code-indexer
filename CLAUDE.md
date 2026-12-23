@@ -227,11 +227,11 @@ What CI runs (`.github/workflows/main.yml`, the only workflow):
 | Job | What it runs | Real gate? |
 |-----|--------------|-----------|
 | `lint` | full `./lint.sh` (ruff check + format + mypy over `src/` AND `tests/`, + AC15), Python 3.10 | YES |
-| `test` | SMOKE only -- 3 files across a 4-version matrix | NO |
+| `test` | SMOKE only -- `pip check` + 3 files on Python 3.10, 3.11 and 3.12; the 3.11 leg installs the server pins (`constraints/server-py311.txt`) | NO |
 | `rust` | FULL Rust workspace: `cargo test --workspace` (447) + `cargo clippy -D warnings` | YES (complete suite) |
 | `create-tag` / `create-release` | gated on `[check-version, lint, test, rust]` | tag cannot be cut from a red tree |
 
-**A green CI badge does NOT mean the Python suite passed** -- for Python it means lint + 3 smoke files. The real Python gates are LOCAL (`fast-`, `server-fast-`, `e2e-automation.sh`). Rust is the exception: CI's `rust` job IS the full gate; `rust-automation.sh` is its local mirror.
+**A green CI badge does NOT mean the Python suite passed** -- for Python it means lint + `pip check` + 3 smoke files. The real Python gates are LOCAL (`fast-`, `server-fast-`, `e2e-automation.sh`). Rust is the exception: CI's `rust` job IS the full gate; `rust-automation.sh` is its local mirror.
 
 Three CI sync constraints, all learned by breaking them:
 1. `lint` pins `ruff`/`mypy` to the exact `.pre-commit-config.yaml` versions (pyproject only FLOORS them; an unpinned newer ruff formatter reddens a clean tree).
