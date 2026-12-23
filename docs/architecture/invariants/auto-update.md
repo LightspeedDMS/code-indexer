@@ -42,6 +42,20 @@ requests and pace-maker modes: [Auto-Update](../../server/auto-update.md). Index
   supported server runtime. A separate supported CLI is synced independently, and a shared environment
   receives only the server build and install steps.
 
+## Dependency pins
+
+- Every server install path passes `-c constraints/server-py311.txt`: `release_install.constraint_args` supplies it to
+  the deployment, the installer and the Python runtime heal, and the `Dockerfile` names the file. A new install path
+  must do the same, or its environment gets versions no gate has run. The one exception is the build tool `pybind11`,
+  installed unpinned when the hnswlib fork is rebuilt.
+- Exact versions live only in that file. `pyproject.toml` keeps ranges, because the CLI installs into arbitrary
+  environments.
+- Every pin carries the marker `python_version == "3.11"`, so one unconditional `-c` is correct on every interpreter.
+  Servers on 3.10 or 3.12 install unpinned.
+- A new third-party requirement needs a pin in the same change
+  (`tests/unit/server/auto_update/test_server_constraints.py`). Procedure:
+  [Regenerating the constraints file](../../server/auto-update.md#regenerating-the-constraints-file).
+
 ## Launch settings
 
 - `host`, `port`, `workers` and `log_level` are runtime settings in the database, not bootstrap keys.

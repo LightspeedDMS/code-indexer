@@ -61,6 +61,7 @@ printf '%s\\n' "$*" >> "{log}"
 case "$*" in
   *" install "*) exit 1 ;;
   "-c import code_indexer"*) echo "{site}/code_indexer/__init__.py" ;;
+  *sysconfig*) echo '{{"directory": "{site}", "uid": {uid}}}' ;;
 esac
 exit 0
 """
@@ -81,7 +82,7 @@ def test_pending_deployment_reaches_dependency_install_without_path_distribution
     (site / "code_indexer").mkdir(parents=True)
     log = tmp_path / "shim.log"
     shim = tmp_path / "server-python"
-    shim.write_text(_SHIM.format(log=log, site=site))
+    shim.write_text(_SHIM.format(log=log, site=site, uid=os.geteuid()))
     shim.chmod(0o755)
     (data_dir / "auto-update-status.json").write_text(
         json.dumps({"status": "pending_restart"})
@@ -113,9 +114,11 @@ def test_pending_deployment_reaches_dependency_install_without_path_distribution
     )
 
     recorded = log.read_text().splitlines() if log.exists() else []
-    assert "-m pip install -e .[cluster] packages/demo-feature" in recorded, (
-        child.stderr
-    )
+    constraints = repo / "constraints" / "server-py311.txt"
+    assert (
+        f"-m pip install -c {constraints} -e .[cluster] packages/demo-feature"
+        in recorded
+    ), child.stderr
     assert json.loads((data_dir / "python-runtime-status.json").read_text()) == {
         "status": "ok"
     }

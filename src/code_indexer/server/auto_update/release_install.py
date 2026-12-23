@@ -14,6 +14,7 @@ from urllib.parse import unquote, urlparse
 
 ROOT_EXTRAS: Tuple[str, ...] = ("cluster",)
 ROOT_INSTALL_ARGS: Tuple[str, ...] = ("-e", f".[{','.join(ROOT_EXTRAS)}]")
+CONSTRAINTS_FILE = Path("constraints/server-py311.txt")
 _TABLE_HEADER = re.compile(r"\s*(\[\[?)\s*([^\[\]]+?)\s*\]\]?\s*(#.*)?$")
 _KEY_VALUE = re.compile(r"\s*(\"[^\"]*\"|'[^']*'|[A-Za-z0-9_.-]+)\s*=\s*")
 _PROJECT_EXTRAS_KEY = re.compile(r"\s*[\"']?optional-dependencies[\"']?\s*[.=]")
@@ -127,12 +128,18 @@ def _local_directory(url: str, root: Path) -> Optional[Path]:
     return None
 
 
+def constraint_args(repo: Path) -> List[str]:
+    # ^ why absolute, not relative to the checkout; the Python runtime heal does not run pip there
+    return ["-c", str(repo.resolve() / CONSTRAINTS_FILE)]
+
+
 def pip_install_args(repo: Path) -> List[str]:
     root = repo.resolve()
     # ^ why name each package directory, not only the root's `name @ file:` reference; pip <= 26.1 installs that reference from a wheel cached by URL, ignoring changed code (#2377)
     # ^ why not --no-cache-dir; it re-downloads every build backend, measured 35-42 s against 25 s
     # ^ why not -e per package; pip refuses an editable next to the root's non-editable reference (ResolutionImpossible)
     return [
+        *constraint_args(repo),
         *ROOT_INSTALL_ARGS,
         *(d.relative_to(root).as_posix() for _, d in in_repo_packages(repo)),
     ]

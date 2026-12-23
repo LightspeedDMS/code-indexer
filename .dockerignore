@@ -5,7 +5,7 @@
 # on a developer machine that has run `cargo build` is hundreds of MB to a few
 # GB of intermediate artifacts that NO stage copies (no stage builds Rust).
 # Nothing below is consumed by any COPY in the Dockerfile; the build inputs
-# are pyproject.toml, README.md, src/ and packages/.
+# are pyproject.toml, README.md, src/, packages/ and constraints/.
 #
 # Measured on one checkout with no rust/target/ present, the caches below
 # alone were ~111MiB of a 212MiB tree (.mypy_cache 40MB, __pycache__ 69MiB

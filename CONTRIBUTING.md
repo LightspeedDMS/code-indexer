@@ -52,9 +52,11 @@ packages non-editable from the checkout; it does not replace the setup command a
 
 ## Dependencies
 
-All dependencies are declared in `pyproject.toml`, the only source of truth: `[project.dependencies]` for the base
-install and `[project.optional-dependencies]` for the `cluster`, `cohere` and `dev` extras. There is no
-`requirements.txt`.
+All dependencies are declared in `pyproject.toml`, as version ranges: `[project.dependencies]` for the base
+install and `[project.optional-dependencies]` for the `cluster` and `dev` extras. There is no
+`requirements.txt`. The exact versions servers install are pinned in `constraints/server-py311.txt`. When you add or
+change a dependency outside the `dev` extra, update that file in the same change:
+[Regenerating the constraints file](docs/server/auto-update.md#regenerating-the-constraints-file).
 
 The in-repo distributions under `packages/` are root dependencies too; install them as shown in [Setup](#setup):
 

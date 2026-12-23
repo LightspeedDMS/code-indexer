@@ -18,6 +18,9 @@ from code_indexer.server.auto_update.deployment_executor import DeploymentExecut
 from code_indexer.server.auto_update.release_install import (
     pip_install_args as _checkout_pip_install_args,
 )
+from tests.unit.server.auto_update.test_server_constraints import (
+    declared_requirements,
+)
 from tests.unit.server.auto_update.test_updater_release_install_2373 import (
     _run_stale_updater_execute,
 )
@@ -60,6 +63,9 @@ class _World:
             _ROOT_PYPROJECT.format(feature_uri=self.feature.as_uri())
         )
         (self.feature / "pyproject.toml").write_text(_FEATURE_PYPROJECT)
+        constraints = self.repo / release_install.CONSTRAINTS_FILE
+        constraints.parent.mkdir(parents=True, exist_ok=True)
+        constraints.write_text("")
         self.write_feature("v1")
         self.wheels = tmp_path / "wheels"
         self.tmpdir = tmp_path / "pip-tmp"
@@ -211,14 +217,7 @@ def test_a_module_missing_from_the_install_is_reported(
 
 
 def test_the_release_install_names_every_in_repo_package_of_this_repository() -> None:
-    import tomllib
-
-    project = tomllib.loads((_REPO / "pyproject.toml").read_text())["project"]
-    declared = project["dependencies"] + [
-        d
-        for extra in release_install.ROOT_EXTRAS
-        for d in project["optional-dependencies"][extra]
-    ]
+    declared = declared_requirements(_REPO, release_install.ROOT_EXTRAS)
     path_dependencies = sorted(
         d.split(" @ ")[0] for d in declared if " @ {root:uri}/" in d
     )
@@ -228,6 +227,8 @@ def test_the_release_install_names_every_in_repo_package_of_this_repository() ->
     assert sorted(name for name, _ in packages) == path_dependencies
     assert all((directory / "pyproject.toml").is_file() for _, directory in packages)
     assert release_install.pip_install_args(_REPO) == [
+        "-c",
+        str(_REPO / "constraints" / "server-py311.txt"),
         "-e",
         ".[cluster]",
         *(directory.relative_to(_REPO).as_posix() for _, directory in packages),
@@ -285,7 +286,7 @@ dev = ["dev-only @ {root:uri}/packages/dev-only"]
 """
 
     assert _package_names(tmp_path, pyproject) == ["core", "dup", "extra-feature"]
-    assert release_install.pip_install_args(tmp_path)[2:] == [
+    assert release_install.pip_install_args(tmp_path)[4:] == [
         "packages/core",
         "packages/dup",
         "packages/extra-feature",

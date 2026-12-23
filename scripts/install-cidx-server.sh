@@ -507,7 +507,6 @@ install_python_deps() {
     local release_helper="${INSTALL_DIR}/${RELEASE_INSTALL_HELPER_PATH}"
     if [[ "${DRY_RUN}" == "true" ]]; then
         echo "  [dry-run] cd ${INSTALL_DIR} && ${PYTHON} -m pip install --break-system-packages \$(python3 ${release_helper} pip-args --repo ${INSTALL_DIR})"
-        echo "  [dry-run] ${PYTHON} -m pip install --break-system-packages \"psycopg[binary]\" psycopg-pool requests numpy"
         echo "  [dry-run] ${PYTHON} ${release_helper} verify --repo ${INSTALL_DIR}"
         return 0
     fi
@@ -524,7 +523,6 @@ install_python_deps() {
     mapfile -t release_args <<< "${release_args_text}"
     cd "${INSTALL_DIR}"
     "${PYTHON}" -m pip install "${pip_flags[@]}" "${release_args[@]}" 2>&1 | tail -5
-    "${PYTHON}" -m pip install "${pip_flags[@]}" "psycopg[binary]" psycopg-pool requests numpy 2>&1 | tail -3
     "${PYTHON}" "${release_helper}" verify --repo "${INSTALL_DIR}" \
         || die "In-repo packages installed in ${PYTHON} do not match the checkout ${INSTALL_DIR}"
 

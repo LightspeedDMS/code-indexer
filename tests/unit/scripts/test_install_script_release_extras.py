@@ -97,8 +97,8 @@ def test_installer_installs_every_in_repo_package_from_the_checkout(
     calls = _installer_calls(install_dir, scratch)
 
     root_installs = [c for c in calls if "-e" in c]
-    assert [c[c.index("-e") :] for c in root_installs] == [
-        executor_cmd[executor_cmd.index("-e") :]
+    assert [c[c.index("-c") :] for c in root_installs] == [
+        executor_cmd[executor_cmd.index("-c") :]
     ]
     assert executor_cmd[-1] == "packages/demo-feature"
     assert [str(install_dir / _HELPER), "verify", "--repo", str(install_dir)] in calls

@@ -223,7 +223,7 @@ new in-tree packages, and its executor installs them as described in
 
 Every install of the project, by the updater (steps 1.1, 1.8 and 2) and by the installer, runs the arguments
 `src/code_indexer/server/auto_update/release_install.py` builds from the checkout's `pyproject.toml`:
-`pip install -e '.[cluster]'` followed by the directory of every in-repo package the root project depends on
+`pip install -c <checkout>/constraints/server-py311.txt -e '.[cluster]'` followed by the directory of every in-repo package the root project depends on
 by path, in `[project] dependencies` or in the installed `cluster` extra (`packages/cidx-sdk`, the backends and
 the feature add-ons). It reads `pyproject.toml` with a small TOML subset (Python 3.9 has no `tomllib`). If
 `[project]` writes its optional dependencies in another form (a dotted `optional-dependencies.*` key, an inline
@@ -243,6 +243,76 @@ logged as `DEPLOY-GENERAL-237` and the install counts as failed.
 A node that was deployed with stale package copies heals on its next deployment: step 2 rebuilds every in-repo
 package from the checkout, and step 1.1 treats an updater interpreter with stale package code like one lacking
 the release. No manual step is needed.
+
+#### Pinned third-party versions
+
+`constraints/server-py311.txt` names the exact version of every third-party package of a server environment, as
+validated for the release. `pyproject.toml` keeps version ranges, because the `cidx` CLI installs into arbitrary
+environments. Every server install applies the file with pip's `-c`: the installs above, the
+[Python runtime](#python-runtime) heal and the `Dockerfile`. A later upstream release therefore does not change what
+an install of an existing release gets. The file does not pin `code-indexer` and the in-repo `cidx-*` packages
+(installed from the checkout), `hnswlib` (installed from the git commit pinned in `pyproject.toml`), `pip`,
+`setuptools` or `pybind11` (the build tool step 1.6 installs when it rebuilds hnswlib).
+
+**The pins apply to the supported Python 3.11 runtime only.** Each one carries the marker
+`python_version == "3.11"`, and pip skips a constraint whose marker does not match. A server on Python 3.10 or 3.12
+installs unpinned, with no message: a new environment gets the newest versions the ranges in `pyproject.toml` allow
+on that day, and an existing one keeps each installed version that is still in range.
+
+An environment whose versions drifted returns to the pinned ones at its next install with the file, because pip
+replaces an installed version that does not satisfy a constraint. For the server and a separate CLI environment that
+is the next deployment. If the file is missing, pip fails and so does the install.
+
+An updater with its own Python environment is different: step 1.1 installs into it only when the updater's code
+changed, or when its installed release or in-repo packages differ from the checkout. Drifted third-party versions
+alone do not trigger that install, so such an environment converges at the next deployment of a new version. A forced
+redeploy of the same version does not converge it.
+
+The first deployment that brings the file is started by the previous release's updater code, so step 1.1 installs into
+a separate updater environment without the pins; the next new version applies them. The server and a separate CLI
+environment converge in the first deployment, which the restarted updater finishes on the new code.
+
+#### Regenerating the constraints file
+
+Update the file on `development` in the same change as the dependency. To move one package, edit its pin and go to
+step 3. To refresh every version, start at step 1. Run the commands with bash in a clean checkout.
+
+1. Install the release without constraints into a fresh Python 3.11 environment:
+
+   ```bash
+   helper=src/code_indexer/server/auto_update/release_install.py
+   python3.11 -m venv ~/.tmp/cidx-pins
+   ~/.tmp/cidx-pins/bin/python -m pip install -e '.[cluster]' \
+     $(python3 $helper pip-args --repo . | grep '^packages/')
+   ~/.tmp/cidx-pins/bin/python -m pip check
+   ```
+
+2. Print the pins with their marker, and replace the pin lines of `constraints/server-py311.txt` with them. Keep the
+   header:
+
+   ```bash
+   ~/.tmp/cidx-pins/bin/python -m pip freeze | grep -E '^[A-Za-z0-9._-]+==' \
+     | sed 's/$/; python_version == "3.11"/'
+   ```
+
+3. Install with the constraints into a second fresh environment, and compare the result with the file. The comparison
+   must print nothing. A line that starts with `>` is an installed package without that pin, usually a new transitive
+   dependency: add it. A line that starts with `<` is a pin nothing installs: remove it.
+
+   ```bash
+   helper=src/code_indexer/server/auto_update/release_install.py
+   python3.11 -m venv ~/.tmp/cidx-pins-check
+   ~/.tmp/cidx-pins-check/bin/python -m pip install $(python3 $helper pip-args --repo .)
+   ~/.tmp/cidx-pins-check/bin/python -m pip check
+   diff <(grep -v '^#' constraints/server-py311.txt | sort) \
+     <(~/.tmp/cidx-pins-check/bin/python -m pip freeze | grep -E '^[A-Za-z0-9._-]+==' \
+       | sed 's/$/; python_version == "3.11"/' | sort)
+   ```
+
+4. Run `tests/unit/server/auto_update/test_server_constraints.py`. It fails when a requirement declared by the root
+   project, its `cluster` extra or an in-repo package has no pin, or a pin outside its range. It does not see
+   transitive dependencies; step 3 does.
+5. Run the test gates and validate the release on staging. Only then does the change reach production.
 
 ### Verify the bridge on each node
 

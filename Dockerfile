@@ -35,7 +35,8 @@ WORKDIR /build
 COPY pyproject.toml README.md ./
 COPY src ./src
 COPY packages ./packages
-RUN pip install ".[cluster,cohere]"
+COPY constraints ./constraints
+RUN pip install -c constraints/server-py311.txt ".[cluster]"
 
 # ^ invariant deployments needing optional delegate plugins => install them in their own derived image layer
 

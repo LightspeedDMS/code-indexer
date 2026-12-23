@@ -44,7 +44,7 @@ DRIVER_REGEX = r"prepareStatement"
 #
 # Why this file in particular needs it. Every test here is autouse-gated on
 # tree_sitter_languages, which ships only in cidx's `xray` extra -- and CI
-# installs `.[dev,cluster,cohere]`. Left as a bare importorskip, this file
+# installs `.[dev,cluster]`. Left as a bare importorskip, this file
 # goes from "proves a missing binary can never look like a clean empty scan"
 # to "0 tests collected" with NO signal at all, which is strictly worse than
 # not listing it in the smoke job: the job stays green while the regression

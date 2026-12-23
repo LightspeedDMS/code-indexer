@@ -47,7 +47,6 @@ The VoyageAI and Cohere embedding clients are part of the base install: both cal
 | Extra | Installs | Needed for |
 |-------|----------|-----------|
 | `cluster` | `psycopg[binary]`, `psycopg-pool` | Running the server in cluster mode (PostgreSQL). Not needed for the CLI. |
-| `cohere` | the `cohere` SDK | Nothing in CIDX imports it; Cohere embeddings work without it. |
 | `dev` | pytest, mypy, ruff, pre-commit and type stubs | Contributing. See [CONTRIBUTING.md](../../CONTRIBUTING.md). |
 
 ```bash
