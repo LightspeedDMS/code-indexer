@@ -28,6 +28,12 @@ CLI_PYTHON = "/srv/example/bin/python3-cli"
 ROOT_OWNED = python_runtime.PackageOwner("/srv/example/root-packages", 0, "root")
 OTHER_OWNED = python_runtime.PackageOwner("/srv/example/site-packages", 65534, "nobody")
 DENIED = "ERROR: Could not install packages: [Errno 13] Permission denied: '/example'"
+REFUSED_PATH = f"/srv/example/{'nested-directory/' * 15}bin/cidx"
+PIP_REFUSAL = f"""ERROR: Could not install packages due to an OSError: [Errno 13] Permission denied: '{REFUSED_PATH}'
+Check the permissions.
+
+[notice] A new release of pip available: 22.3.1 -> 26.3.1
+[notice] To update, run: /srv/example/bin/python -m pip install --upgrade pip"""
 
 
 def _unit(python: str, user: str = "") -> python_runtime.EffectiveUnit:
@@ -315,7 +321,7 @@ def test_an_undetermined_owner_fails_the_install_without_running_pip(deploying, 
 def test_permission_failure_is_one_error_and_waits_while_ticks_still_poll(
     deploying, tmp_path, monkeypatch, caplog
 ):
-    executor = deploying(DENIED)
+    executor = deploying(PIP_REFUSAL)
     now = 10000.0
     monkeypatch.setattr(f"{MODULE}.time.time", lambda: now)
 
@@ -324,6 +330,7 @@ def test_permission_failure_is_one_error_and_waits_while_ticks_still_poll(
     errors = [r.getMessage() for r in caplog.records if r.levelname == "ERROR"]
     account = python_runtime.service_account(str(os.geteuid())).pw_name
     assert len(errors) == 1
+    assert f"[Errno 13] Permission denied: '{REFUSED_PATH}'" in errors[0]
     assert "/opt/example" in errors[0]
     assert f"belongs to {account}, or at the path pip names" in errors[0]
     assert f"pip ran as {account}" in errors[0]
@@ -367,6 +374,29 @@ def test_permission_failure_is_one_error_and_waits_while_ticks_still_poll(
 )
 def test_only_the_fatal_diagnostic_decides_a_permission_failure(stderr, refused):
     assert python_runtime.is_permission_failure(stderr) is refused
+
+
+def test_a_refusal_log_caps_lines_not_characters_and_hides_credentials(
+    tmp_path, caplog
+):
+    def refusals(userinfo: str, key: str) -> List[str]:
+        return [
+            f"ERROR: https://{userinfo}@example.com/{i} BUILD_API_KEY={key} "
+            f"[Errno 13] Permission denied: '{REFUSED_PATH}/{i}'"
+            for i in range(7)
+        ]
+
+    DeploymentExecutor(tmp_path)._log_install_failure(
+        "DEPLOY-GENERAL-012",
+        "Pip install failed",
+        "/x/python",
+        ["/x/python"],
+        "\n".join(["Collecting example", *refusals("name:word", "example-value")]),
+    )
+
+    [record] = caplog.records
+    logged = record.getMessage().partition(f"in {PYTHON_HEAL_RETRY_SECONDS}s: ")[2]
+    assert logged.splitlines() == [*refusals("***", "***")[:5], "(2 more like these)"]
 
 
 def test_any_other_install_failure_retries_on_the_next_tick(deploying, tmp_path):

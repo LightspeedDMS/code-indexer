@@ -49,6 +49,7 @@ from code_indexer.server.utils.config_manager import (
 )
 from code_indexer.utils import process_group
 from code_indexer.utils.atomic_json import write_json_atomic
+from code_indexer.utils.credential_redaction import redact_command_output
 
 logger = logging.getLogger(__name__)
 
@@ -3227,6 +3228,9 @@ class DeploymentExecutor:
         # ^ why the first is the only error; the standalone hnswlib build repeats the same refusal
         level = logging.WARNING if self._install_denied else logging.ERROR
         self._install_denied = True
+        refusal = redact_command_output(
+            python_runtime.permission_failure_text(stderr), pip_cmd
+        )
         logger.log(
             level,
             format_error_log(
@@ -3234,7 +3238,7 @@ class DeploymentExecutor:
                 f"{what}: permission denied in {environment}, which belongs to "
                 f"{owned_by}, or at the path pip names below; pip ran as "
                 f"{pip_user}; a failed deployment is retried "
-                f"in {PYTHON_HEAL_RETRY_SECONDS}s: {stderr[-MAX_ERROR_SNIPPET_LENGTH:]}",
+                f"in {PYTHON_HEAL_RETRY_SECONDS}s: {refusal}",
             ),
         )
 

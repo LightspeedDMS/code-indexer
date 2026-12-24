@@ -673,13 +673,22 @@ def require_root_environment(python: str, owner: PackageOwner) -> None:
 # ^ why not any mention of a refusal; warnings, compiler notes and a git remote's publickey refusal do not end an install
 _FATAL_PERMISSION_LINE = re.compile(
     r"^\s*(?:ERROR:|error:|PermissionError:).*"
-    r"(?:\[Errno 13\]|Permission denied(?! \())",
+    r"(?:\[Errno 13\]|Permission denied(?! \()).*",
     re.MULTILINE,
 )
+MAX_REFUSAL_LINES = 5
 
 
 def is_permission_failure(stderr: str) -> bool:
     return _FATAL_PERMISSION_LINE.search(stderr) is not None
+
+
+def permission_failure_text(stderr: str) -> str:
+    lines = [m.group().strip() for m in _FATAL_PERMISSION_LINE.finditer(stderr)]
+    shown = lines[:MAX_REFUSAL_LINES]
+    if len(lines) > len(shown):
+        shown.append(f"({len(lines) - len(shown)} more like these)")
+    return "\n".join(shown)
 
 
 _UNIT_BACKUP_SUFFIX = ".python-runtime-backup"

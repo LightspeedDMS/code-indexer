@@ -225,8 +225,9 @@ The custom hnswlib fork is built by the same account in a temporary copy of only
 anything an earlier build left in the checkout does not matter.
 
 If pip is still refused permission, the updater logs an error with the environment, its owner, the account pip ran as
-and pip's own text, and waits an hour before retrying (see [What one run does](#what-one-run-does)). Correct the
-ownership or permissions of the named environment, or of the path in pip's text. To retry sooner, create
+and the lines in which pip names the refusal (at most five, each in full), and waits an hour before retrying (see
+[What one run does](#what-one-run-does)). Correct the ownership or permissions of the named environment, or of the path
+in those lines. To retry sooner, create
 `pending-redeploy` in the updater's data directory (`CIDX_DATA_DIR` of its unit, `~/.cidx-server` by default).
 
 ### Moving a host in one step
