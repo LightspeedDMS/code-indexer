@@ -7,6 +7,22 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [12.114.0] - 2026-12-24
+
+### Upgrade notes
+
+- A host still running the Python 3.9 bridge release (12.106.0) is moved once by hand: stop the auto-updater timer, run `python_bridge.py` as root from a separate checkout of this release, and re-enable the timer only after it reports success. The procedure is "Moving a host in one step" in `docs/server/auto-update.md`. Hosts already on Python 3.11 upgrade normally.
+- Server installs now use exact third-party versions on Python 3.11 only; servers on Python 3.10 or 3.12 still install from the version ranges.
+- No new settings.
+
+### Changed
+
+- Server: the installer, the auto-updater, the Python runtime heal and the `Dockerfile` install third-party packages with the exact versions in `constraints/server-py311.txt`, so every install of a release gets the versions validated for it. `pyproject.toml` keeps version ranges for the CLI. See "Pinned third-party versions" in `docs/server/auto-update.md`.
+
+### Removed
+
+- The `cohere` extra. Nothing imports the Cohere SDK; Cohere embeddings work without it.
+
 ### Added
 
 - Server: `python_bridge.py` moves a host that is still on the Python 3.9 bridge release, because its heal does not succeed, to the supported runtime in one step, from a separate checkout of the new release. See "Moving a host in one step" in `docs/server/auto-update.md`.
